@@ -1,0 +1,55 @@
+# Rust / Cargo / WASM
+/target/
+**/target/
+**/*.rs.bk
+**/pkg/
+**/*.wasm
+
+# Node / Vite / Web
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vite/
+**/.vite/
+*.tsbuildinfo
+*.local
+
+# Python
+__pycache__/
+**/__pycache__/
+.venv/
+**/.venv/
+.pytest_cache/
+**/.pytest_cache/
+*.pyc
+.uv-cache/
+
+# Large model weights, caches, and local test recordings
+*.safetensors
+*.bin
+*.onnx
+*.gguf
+*.pt
+*.pth
+*.mpk
+*.wav
+*.mp3
+*.flac
+*.ogg
+models/
+**/models/
+weights/
+**/weights/
+checkpoints/
+**/checkpoints/
+recordings/
+**/recordings/
+
+# OS / IDE / Environment
+.DS_Store
+.env
+.env.*
+!.env.example
+*.swp
+*.swo

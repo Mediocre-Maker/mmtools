@@ -1,0 +1,61 @@
+# mmtools
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Contributions: Issues Only](https://img.shields.io/badge/Contributions-Issues%20Only-informational.svg)](./CONTRIBUTING.md)
+
+[한국어 (Korean)](README.ko.md)
+
+Mediocre Maker's public MIT open-source monorepo for **software tools, AI utilities, and interactive web demos**.
+Physical hardware prototypes, parametric CAD assemblies, and 3D-printable mechanisms live separately in [`Mediocre-Maker/mmgadget`](https://github.com/Mediocre-Maker/mmgadget).
+
+Browser-ready demos are published on [mediocremaker.org](https://mediocremaker.org), while engineering deep dives, model comparisons, and optimization results are shared on Mediocre Maker YouTube.
+
+## Public Ecosystem
+
+| Repository | Focus |
+| --- | --- |
+| [`Mediocre-Maker/mmcad`](https://github.com/Mediocre-Maker/mmcad) | Lightweight pure-Rust 3D/CAD engine & DFM gate |
+| [`Mediocre-Maker/mmsim`](https://github.com/Mediocre-Maker/mmsim) | Pure-Rust physics simulation & physically-derived acoustics |
+| [`Mediocre-Maker/mmgadget`](https://github.com/Mediocre-Maker/mmgadget) | Physical hardware prototypes, `gadget.toml` & 3D-printable builds |
+| **[`Mediocre-Maker/mmtools`](https://github.com/Mediocre-Maker/mmtools)** | **Software tools, AI utilities & interactive web demos (including `voice-clone`)** |
+
+## Tools
+
+| # | Tool | Status | Stack | Docs |
+| --- | --- | --- | --- | --- |
+| 1 | [`tools/voice-clone/`](./tools/voice-clone/) | Concept / Design | Rust + Burn `v0.22` (WebGPU + CPU fallback), WASM, Vite + TypeScript | [DESIGN.md](./tools/voice-clone/DESIGN.md) · [ROADMAP.md](./tools/voice-clone/ROADMAP.md) |
+
+- **`tools/voice-clone/`**: Zero-shot TTS voice cloning web demo planned in Rust + Burn `v0.22` with browser WebGPU acceleration and CPU fallback. Users record a short Korean or English prompt in the browser, clone their voice locally, and synthesize arbitrary target sentences.
+
+## Repository Structure
+
+```text
+mmtools/
+├── LICENSE
+├── .gitignore
+├── CONTRIBUTING.md
+├── CLAUDE.md
+├── README.md
+├── README.ko.md
+└── tools/
+    └── voice-clone/   # Tool #1: Zero-shot TTS voice cloning web demo (Rust + Burn v0.22)
+        ├── DESIGN.md
+        └── ROADMAP.md
+```
+
+## Principles & Two-Tier License Policy
+
+- **Web-First Local Execution**: Interactive web tools target direct in-browser execution via WebGPU (with a CPU fallback) so users can run demos privately on their own devices.
+- **Two-Tier Model & Asset License Policy**:
+  - **Shipped Web Demos (`mediocremaker.org`)**: Strictly use permissive open-license models, weights, and dependencies without commercial or redistribution restrictions (e.g., **Apache 2.0 / MIT**).
+  - **Local Benchmarks & Comparison Videos**: Models with restrictive licenses (e.g., Open RAIL-M or non-commercial terms) are never shipped in web demos and are used strictly for local comparisons and benchmark videos.
+
+## Contributing
+
+Bug reports, tool ideas, and feedback are welcome via **GitHub Issues**.
+To keep maintenance simple and focused, **external Pull Requests are not accepted**. See [CONTRIBUTING.md](./CONTRIBUTING.md) for details.
+
+## License
+
+Source code and documentation in this repository are licensed under the [MIT License](./LICENSE).
+External AI/TTS model weights and third-party assets referenced by tools remain subject to their respective upstream licenses.
