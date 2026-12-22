@@ -3,9 +3,10 @@
 Progress is driven by fast validation and measurable milestones rather than heavy upfront design.
 
 ## M0. Local Baseline Benchmarks & First Porting Target Selection
-- [ ] Prepare a shared Korean/English reading prompt set (3–10 seconds) and evaluation sentence set
-- [ ] Re-verify Korean voice-cloning quality, speed, memory footprint, and original license terms in a local Python (`uv`) environment for candidate models (`Qwen3-TTS-12Hz-0.6B-Base`, `M5-TTS-50M-VoiceClone`, `Fun-CosyVoice3-0.5B`, and as needed `Chatterbox`, `VoxCPM2`, `Supertonic 3`)
-- [ ] Finalize the primary web-deployment porting target (e.g., high-quality `Qwen3-TTS-0.6B` or ultra-lightweight `M5-TTS-50M`) and the model roster for video comparison demos
+- [ ] Prepare a shared Korean/English reading prompt set (3–10 seconds), a 1-minute reference narration recording set (for the `GPT-SoVITS` 5-second zero-shot vs. 1-minute few-shot fine-tuning comparison), and an evaluation sentence set
+- [ ] Re-verify Korean voice-cloning quality, speed, memory footprint, and original license terms in a local Python (`uv`) environment for candidate models (`Qwen3-TTS-12Hz-0.6B-Base`, `M5-TTS-50M-VoiceClone`, `Fun-CosyVoice3-0.5B`, `GPT-SoVITS` (`v2ProPlus` and `v4`/`v5`), and as needed `Chatterbox`, `VoxCPM2`, `Supertonic 3`)
+- [ ] Run the `GPT-SoVITS` (`v2ProPlus` and `v4`/`v5`) local Python (`uv`) benchmark and audit, explicitly verifying: (a) Korean 5-second zero-shot vs. 1-minute few-shot fine-tuning quality ceiling for local desktop and offline video-narration comparisons, (b) non-ZH component footprint (whether `hfl/chinese-roberta-wwm-ext-large` can be omitted at load time for Korean/English-only inference, plus `v2Pro`/`v2ProPlus` Q4 footprint and multi-stage Burn + pure-Rust Korean G2P porting complexity), and (c) upstream sub-model and Korean G2P (`g2pk2`/MeCab, excluding GPLv3+ `eunjeon` and auditing `ko-pron`) redistribution licenses
+- [ ] Finalize the primary web-deployment porting target (e.g., high-quality single-backbone `Qwen3-TTS-0.6B`, ultra-lightweight `M5-TTS-50M`, or multi-stage `GPT-SoVITS v2Pro`/`v2ProPlus`) and the model roster for local quality-ceiling and video comparison demos
 - [ ] Generate reference inputs, intermediate tensors, and output WAV fixtures for Golden tests
 
 ## M1. Rust/Burn Workspace Scaffolding & Native Inference Bring-up
