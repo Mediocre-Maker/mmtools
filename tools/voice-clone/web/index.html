@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Voice Clone Studio — Local WebGPU &amp; WASM</title>
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand-group">
+          <div class="brand-mark" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <div class="brand-copy">
+            <h1 id="app-title">Voice Clone Studio</h1>
+            <p id="app-subtitle" class="subtitle">
+              Local browser zero-shot TTS via Rust + Burn WebGPU &amp; WASM
+            </p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="backend-badge" class="pill pill-idle">Backend: Idle</span>
+          <div class="lang-toggle" role="group" aria-label="UI language">
+            <button id="lang-btn-en" class="lang-btn active" type="button" data-ui-lang="en">
+              EN
+            </button>
+            <button id="lang-btn-ko" class="lang-btn" type="button" data-ui-lang="ko">
+              한국어
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <section class="card model-panel" aria-labelledby="model-section-title">
+        <div class="section-head">
+          <div>
+            <h2 id="model-section-title">Model &amp; Runtime</h2>
+            <p id="model-section-desc" class="muted">
+              Stream SHA-256 content-addressed shards once and reuse the shared 12Hz codec across models.
+            </p>
+          </div>
+          <div id="cache-badges" class="badge-row">
+            <span id="cache-hit-badge" class="pill pill-neutral">Cache: Not loaded</span>
+            <span id="shared-codec-badge" class="pill pill-neutral">12Hz Codec: Pending</span>
+          </div>
+        </div>
+
+        <div id="model-grid" class="model-grid" role="list">
+          <article class="model-card active" role="listitem" data-model-id="m5-tts-50m">
+            <div class="model-card-top">
+              <div>
+                <h3 class="model-name">M5-TTS-50M-VoiceClone</h3>
+                <p id="m5-meta" class="model-meta">50M params · EN / KO · WebGPU &amp; CPU</p>
+              </div>
+              <span id="m5-status-pill" class="pill pill-ok">Active</span>
+            </div>
+            <div class="variant-row">
+              <label id="variant-label" for="variant-select">Precision</label>
+              <select id="variant-select" class="select-input">
+                <option value="q4">Q4 (default)</option>
+                <option value="q8" disabled>Q8 (unavailable)</option>
+                <option value="f16" disabled>F16 (unavailable)</option>
+              </select>
+            </div>
+          </article>
+
+          <article class="model-card upcoming" role="listitem" data-model-id="qwen3-tts-0.6b">
+            <div class="model-card-top">
+              <div>
+                <h3 class="model-name">Qwen3-TTS-12Hz-0.6B-Base</h3>
+                <p id="qwen-meta" class="model-meta">600M params · Higher naturalness</p>
+              </div>
+              <span id="qwen-status-pill" class="pill pill-upcoming">Upcoming</span>
+            </div>
+            <p id="qwen-note" class="model-note">
+              Shares the exact 12Hz audio codec cache (0 MB codec re-download).
+            </p>
+          </article>
+
+          <article class="model-card upcoming" role="listitem" data-model-id="gpt-sovits-v2proplus">
+            <div class="model-card-top">
+              <div>
+                <h3 class="model-name">GPT-SoVITS v2ProPlus</h3>
+                <p id="sovits-meta" class="model-meta">1-min fine-tuned custom voices</p>
+              </div>
+              <span id="sovits-status-pill" class="pill pill-upcoming">Upcoming</span>
+            </div>
+            <p id="sovits-note" class="model-note">
+              Custom checkpoint loader hook (.ckpt / .safetensors slot reserved).
+            </p>
+          </article>
+        </div>
+
+        <div class="loader-controls">
+          <div class="field field-grow">
+            <label id="model-base-label" for="model-base-input">Manifest Base URL</label>
+            <input
+              id="model-base-input"
+              class="text-input"
+              type="text"
+              spellcheck="false"
+              placeholder="./model"
+            />
+          </div>
+          <div class="field">
+            <label id="backend-select-label" for="backend-select">Backend</label>
+            <select id="backend-select" class="select-input">
+              <option value="auto">Auto (WebGPU -> CPU)</option>
+              <option value="webgpu">WebGPU</option>
+              <option value="cpu">CPU (WASM)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label id="storage-select-label" for="storage-select">Cache Store</label>
+            <select id="storage-select" class="select-input">
+              <option value="auto">Auto (Cache API -> IDB)</option>
+              <option value="cache-api">Cache API</option>
+              <option value="indexeddb">IndexedDB</option>
+            </select>
+          </div>
+          <div class="loader-buttons">
+            <button id="load-model-btn" class="btn btn-primary" type="button">
+              Load Model
+            </button>
+            <button id="clear-cache-btn" class="btn btn-secondary" type="button">
+              Clear Cache
+            </button>
+          </div>
+        </div>
+
+        <div class="progress-panel">
+          <div class="progress-meta">
+            <span id="load-status-text">Model not loaded yet.</span>
+            <span id="load-progress-detail" class="mono muted">0 / 0 shards · 0.0 / 0.0 MiB</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="load-progress-track">
+            <div id="load-progress-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+        <div id="error-banner" class="error-banner hidden" role="alert"></div>
+      </section>
+
+      <main class="studio-grid">
+        <section class="card" aria-labelledby="ref-section-title">
+          <div class="section-head">
+            <div>
+              <span class="step-tag">01</span>
+              <h2 id="ref-section-title">Reference Voice</h2>
+            </div>
+            <span id="ref-format-badge" class="pill pill-neutral mono">24 kHz · Mono</span>
+          </div>
+
+          <div class="field">
+            <label id="preset-label" for="ref-preset-select">Reading Prompt Preset (3–10 s)</label>
+            <select id="ref-preset-select" class="select-input"></select>
+          </div>
+
+          <div class="field">
+            <label id="ref-text-label" for="ref-text-input">Reference Transcript</label>
+            <textarea
+              id="ref-text-input"
+              class="textarea-input"
+              rows="2"
+              placeholder="Exact words spoken in the reference clip."
+            ></textarea>
+          </div>
+
+          <div class="ref-actions">
+            <button id="mic-btn" class="btn btn-secondary" type="button">
+              Record Mic
+            </button>
+            <span id="mic-timer" class="mono muted hidden">00:00.0</span>
+            <label class="btn btn-secondary file-label" for="ref-file-input">
+              <span id="upload-btn-text">Upload Audio</span>
+              <input
+                id="ref-file-input"
+                type="file"
+                accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac,.webm"
+                class="sr-only"
+              />
+            </label>
+          </div>
+
+          <details class="collapsible sample-url-details">
+            <summary id="sample-url-summary">Load reference from URL</summary>
+            <div class="sample-url-row">
+              <input
+                id="sample-url-input"
+                class="text-input"
+                type="text"
+                spellcheck="false"
+                placeholder="https://example.com/ref.wav"
+              />
+              <button id="load-sample-url-btn" class="btn btn-secondary" type="button">
+                Load URL
+              </button>
+            </div>
+          </details>
+
+          <div class="waveform-card">
+            <div class="waveform-head">
+              <span id="ref-wave-label" class="muted">Reference Waveform</span>
+              <span id="ref-duration-label" class="mono muted">No audio loaded</span>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="ref-waveform-canvas" height="92"></canvas>
+            </div>
+            <div class="trim-controls">
+              <label class="checkbox-label">
+                <input id="auto-trim-checkbox" type="checkbox" checked />
+                <span id="auto-trim-label">Auto-trim silence</span>
+              </label>
+              <span id="ref-source-info" class="mono muted"></span>
+            </div>
+            <div class="trim-sliders">
+              <div class="slider-field">
+                <div class="slider-label-row">
+                  <label id="trim-start-label" for="trim-start-range">Trim Start</label>
+                  <span id="trim-start-val" class="mono">0.00 s</span>
+                </div>
+                <input
+                  id="trim-start-range"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value="0"
+                  disabled
+                />
+              </div>
+              <div class="slider-field">
+                <div class="slider-label-row">
+                  <label id="trim-end-label" for="trim-end-range">Trim End</label>
+                  <span id="trim-end-val" class="mono">0.00 s</span>
+                </div>
+                <input
+                  id="trim-end-range"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value="1"
+                  disabled
+                />
+              </div>
+            </div>
+            <audio id="ref-audio" class="audio-player" controls preload="metadata"></audio>
+          </div>
+        </section>
+
+        <div class="right-column">
+          <section class="card" aria-labelledby="synth-section-title">
+            <div class="section-head">
+              <div>
+                <span class="step-tag">02</span>
+                <h2 id="synth-section-title">Target Synthesis</h2>
+              </div>
+              <div class="quick-samples">
+                <button id="sample-en-btn" class="chip-btn" type="button">EN Sample</button>
+                <button id="sample-ko-btn" class="chip-btn" type="button">KO Sample</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label id="target-text-label" for="target-text-input">Target Text (English or Korean)</label>
+              <textarea
+                id="target-text-input"
+                class="textarea-input"
+                rows="2"
+                placeholder="Type English or Korean speech to synthesize."
+              ></textarea>
+            </div>
+
+            <details class="collapsible" id="advanced-details">
+              <summary id="advanced-summary">Advanced sampling controls</summary>
+              <div class="advanced-grid">
+                <div class="field">
+                  <label id="temp-label" for="temp-input">Temperature</label>
+                  <input id="temp-input" class="text-input mono" type="number" min="0" max="5" step="0.05" value="0.9" />
+                </div>
+                <div class="field">
+                  <label id="topk-label" for="topk-input">Top-K</label>
+                  <input id="topk-input" class="text-input mono" type="number" min="1" max="2048" step="1" value="10" />
+                </div>
+                <div class="field">
+                  <label id="seed-label" for="seed-input">Seed</label>
+                  <input id="seed-input" class="text-input mono" type="number" min="0" step="1" value="42" />
+                </div>
+                <div class="field">
+                  <label id="max-frames-label" for="max-frames-input">Max Frames</label>
+                  <input id="max-frames-input" class="text-input mono" type="number" min="12" max="1200" step="10" value="400" />
+                </div>
+                <div class="field field-checkbox">
+                  <label class="checkbox-label">
+                    <input id="greedy-checkbox" type="checkbox" />
+                    <span id="greedy-label">Greedy argmax</span>
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <div class="synth-actions">
+              <button id="synthesize-btn" class="btn btn-primary btn-lg" type="button" disabled>
+                Synthesize Cloned Speech
+              </button>
+              <button id="cancel-btn" class="btn btn-danger" type="button" disabled>
+                Cancel / Reset
+              </button>
+            </div>
+
+            <div class="stepper" id="stage-stepper" aria-live="polite">
+              <div class="stage-step" id="stage-encoding">
+                <span class="stage-dot"></span>
+                <span id="stage-encoding-label">Encoding reference</span>
+              </div>
+              <div class="stage-step" id="stage-generating">
+                <span class="stage-dot"></span>
+                <span id="stage-generating-label">Generating tokens</span>
+              </div>
+              <div class="stage-step" id="stage-decoding">
+                <span class="stage-dot"></span>
+                <span id="stage-decoding-label">Decoding 24 kHz audio</span>
+              </div>
+            </div>
+            <p id="synth-status-text" class="synth-status muted">Load the model and reference audio to begin.</p>
+          </section>
+
+          <section class="card" aria-labelledby="output-section-title">
+            <div class="section-head">
+              <div>
+                <span class="step-tag">03</span>
+                <h2 id="output-section-title">Cloned Output &amp; Telemetry</h2>
+              </div>
+              <button id="download-wav-btn" class="btn btn-secondary" type="button" disabled>
+                Download WAV
+              </button>
+            </div>
+
+            <div class="waveform-card">
+              <div class="waveform-head">
+                <span id="out-wave-label" class="muted">Output Waveform</span>
+                <span id="out-duration-label" class="mono muted">—</span>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="out-waveform-canvas" height="76"></canvas>
+              </div>
+              <audio id="out-audio" class="audio-player" controls preload="metadata"></audio>
+            </div>
+
+            <dl class="telemetry-grid" id="telemetry-grid">
+              <div class="metric-tile">
+                <dt id="t-label-backend">Backend</dt>
+                <dd id="t-backend" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-load">Load</dt>
+                <dd id="t-load" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-cache">Cache / 12Hz Codec</dt>
+                <dd id="t-cache" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-encode">Encode</dt>
+                <dd id="t-encode" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-lm">LM</dt>
+                <dd id="t-lm" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-decode">Decode</dt>
+                <dd id="t-decode" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-rtf">RTF</dt>
+                <dd id="t-rtf" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-mem">Peak WASM</dt>
+                <dd id="t-mem" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-syncs">LM Syncs</dt>
+                <dd id="t-syncs" class="mono">—</dd>
+              </div>
+            </dl>
+          </section>
+        </div>
+      </main>
+
+      <footer class="footer">
+        <span id="footer-note">
+          All audio processing and inference run locally in your browser. Only clone voices you own or have permission to use.
+        </span>
+        <span class="mono muted" id="codec-id-footer">12Hz codec: 836b7b35…</span>
+      </footer>
+    </div>
+
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

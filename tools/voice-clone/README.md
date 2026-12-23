@@ -11,6 +11,7 @@ Clean-room MIT Rust + Burn `0.22.1` workspace for zero-shot TTS voice cloning (`
 - `crates/voice-wasm/`: Browser `wasm-bindgen` bindings (`burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, GPU-resident token selection & batched `[B, 16]` `into_data_async()` readbacks, stage progress callbacks, cooperative cancellation, incremental `push_*_shard` loading, `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader keyed by shared 12Hz codec SHA-256).
 - `patches/gemm-f16/`: Clean-room MIT `gemm-f16 0.19.0` shim delegating to `gemm-f32`, avoiding missing `#[target_feature(enable = "fp16")]` annotations in upstream `gemm-common 0.19.0` on aarch64 under Rust 1.99+ without requiring global `+fp16`.
 - `scripts/`: Clean-room MIT Python (`uv`) baseline, Golden Test fixture exporter, and zero-dependency `scripts/wasm-smoke/` browser E2E verification harness.
+- `web/`: Embed-ready Vite + TypeScript + Web Worker interactive browser demo (`EN`/`KO` UI toggle, mic recording/upload/URL reference loader, 24 kHz mono resampling & auto/manual waveform trim, shard streaming + cache/shared-codec badges, live stage progress, cooperative cancel, WAV download, telemetry).
 
 ## Quantized Chunked Packaging (`schema_version = 2`)
 
@@ -81,6 +82,35 @@ python3 ../../scripts/wasm-smoke/server.py \
 ```
 
 Open `http://127.0.0.1:8765/?backend=auto&storage=auto&lang=en&seed=42&autorun=1` (supports `backend=auto|webgpu|cpu`, `storage=auto|cache-api|indexeddb`, `clearCache=1`, `lang=en|ko`, `batchFrames=8`, `topK=10`, `temperature=0.9`, `maxFrames=400`, `cancelAfterFrames=16`, `saveWav=out.wav`, and `suite=[...]` JSON arrays for same-origin cold-to-warm reload checks). `crates/voice-wasm/js/loader.js` streams one shard at a time into `push_codec_shard` / `push_lm_shard`, wires stage progress (`encoding` -> `generating` -> `decoding`) and cooperative cancellation into `synthesize_wav_with_callbacks`, and keys shared 12Hz codec chunks under `shared_codec_12hz.cache_namespace` (`836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`) for cross-model reuse with zero re-download.
+
+## Interactive Web Demo (`web/`)
+
+`tools/voice-clone/web/` packages the browser voice-cloning studio as a static, embed-ready Vite + TypeScript app using a dedicated ES module Web Worker (`base: './'` by default, overridable via `VITE_BASE_PATH`).
+
+```bash
+# 1. Build the WebAssembly package (ignored by git)
+cd tools/voice-clone/crates/voice-wasm
+wasm-pack build --target web --release
+
+# 2. Prepare a Q4 model bundle (e.g. served under /model/q4/)
+cd ../..
+cargo run --release -p voice-cli -- prep \
+  --model-dir /path/to/M5-TTS-50M-VoiceClone \
+  --codec-dir /path/to/M5-TTS-Audio-Tokenizer \
+  --out-dir /path/to/models/q4 \
+  --dtype q4 \
+  --group-size 32 \
+  --json
+
+# 3. Install dependencies and run dev server or build static dist/
+cd web
+npm ci
+VITE_MODEL_BASE_URL=http://127.0.0.1:8080/model npm run dev
+# Or produce a self-contained static bundle in web/dist/
+VITE_MODEL_BASE_URL=./model npm run build
+```
+
+Useful URL query overrides: `?modelBase=<url>`, `?variant=q4|q8|f16`, `?backend=auto|webgpu|cpu`, `?storage=auto|cache-api|indexeddb`, `?lang=en|ko`, `?sampleRefUrl=<url>&sampleTranscript=<text>`, and `?targetText=<text>`.
 
 ## Build & Target Verification
 
