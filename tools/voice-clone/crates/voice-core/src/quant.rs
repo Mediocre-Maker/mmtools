@@ -18,6 +18,23 @@ pub const DEFAULT_QUANT_GROUP_SIZE: usize = 32;
 /// Number of rows per host-side embedding shard (`8192 * 512 * 4 = 16 MiB` max in F32).
 pub const EMBED_PART_ROWS: usize = 8_192;
 
+/// Hard maximum FP32 byte size per host-side embedding shard part (`16 MiB`).
+pub const MAX_EMBED_PART_F32_BYTES: usize = 16 * 1024 * 1024;
+
+/// Dynamic row count per host-side embedding part keeping each FP32 slice `<= 16 MiB`
+/// (`8_192` rows for M5 `dim=512`; `2_048` rows for Qwen3 `dim=2048`).
+pub const fn embed_part_rows_for_dim(dim: usize) -> usize {
+    if dim == 0 {
+        return EMBED_PART_ROWS;
+    }
+    let rows = MAX_EMBED_PART_F32_BYTES / (dim * 4);
+    if rows == 0 {
+        1
+    } else {
+        rows
+    }
+}
+
 /// Tensors with fewer elements than this threshold stay in `f32` under `q8`/`q4` policies.
 pub const SMALL_TENSOR_F32_THRESHOLD: usize = 32_768;
 
@@ -134,6 +151,16 @@ impl PrecisionPolicy {
             || name == "audio_embeddings.weight"
             || name.starts_with("audio_head.")
             || (name.starts_with("decoder.layers.") && name.ends_with(".weight"))
+        {
+            return true;
+        }
+        // Qwen3-TTS sensitive layers: speaker encoder, code predictor, text projection,
+        // codec embedding, and codec LM head.
+        if (name.starts_with("speaker_encoder.") && name.ends_with(".weight"))
+            || name == "talker.codec_head.weight"
+            || name == "talker.model.codec_embedding.weight"
+            || (name.starts_with("talker.text_projection.") && name.ends_with(".weight"))
+            || (name.starts_with("talker.code_predictor.") && name.ends_with(".weight"))
         {
             return true;
         }
@@ -1134,6 +1161,30 @@ mod tests {
         assert!(!PrecisionPolicy::is_q4_sensitive_layer(
             "decoder.upsample.0.1.pwconv1.weight"
         ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "speaker_encoder.blocks.0.conv.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.code_predictor.lm_head.0.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.text_projection.linear_fc1.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.codec_head.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.model.codec_embedding.weight"
+        ));
+        assert!(!PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.model.text_embedding.weight"
+        ));
+        assert!(!PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.model.layers.0.mlp.down_proj.weight"
+        ));
+        assert_eq!(embed_part_rows_for_dim(512), 8_192);
+        assert_eq!(embed_part_rows_for_dim(2_048), 2_048);
+        assert_eq!(embed_part_rows_for_dim(2_048) * 2_048 * 4, MAX_EMBED_PART_F32_BYTES);
 
         // Positive-only affine block (tests non-zero min offset accuracy).
         let pos: Vec<f32> = (0..32).map(|i| 1.0 + (i as f32) * 0.05).collect();

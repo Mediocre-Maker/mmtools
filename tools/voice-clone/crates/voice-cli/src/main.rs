@@ -17,15 +17,111 @@ use voice_core::codec_12hz::{Codec12Hz, CODEC_EMA_EPS, SHARED_CODEC_12HZ_SHA256}
 use voice_core::error::{Result, VoiceError};
 use voice_core::m5_tts::{resolve_lang_tag, M5Tts};
 use voice_core::package::{
-    export_chunked_bundle, load_bundle_manifest, load_package_manifest, BundleManifest,
-    ExportedBundleSummary, PackageManifest, PACKAGE_SCHEMA_VERSION, SHARD_DEFAULT_TARGET_BYTES,
-    SHARD_MAX_BYTES, SHARD_MIN_BYTES,
+    export_chunked_bundle, load_bundle_manifest, load_package_manifest, resolve_package_dir,
+    BundleManifest, ExportedBundleSummary, PackageManifest, PACKAGE_SCHEMA_VERSION,
+    SHARD_DEFAULT_TARGET_BYTES, SHARD_MAX_BYTES, SHARD_MIN_BYTES,
 };
 use voice_core::quant::{WeightFormat, DEFAULT_QUANT_GROUP_SIZE};
+use voice_core::qwen3_tts::{
+    decode_qwen3_waveform, resolve_qwen3_language, Qwen3CloneMode, Qwen3SamplingConfig, Qwen3Tts,
+};
 use voice_core::safetensors_io::{
     inspect_safetensors_file, read_file_bytes, sha256_file, SafetensorsSummary,
 };
 use voice_core::sampling::SamplingConfig;
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum CliModelKind {
+    Auto,
+    #[value(name = "m5-tts-50m")]
+    M5Tts50m,
+    #[value(name = "qwen3-tts-0.6b")]
+    Qwen3Tts06b,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum CliCloneMode {
+    Xvector,
+    Icl,
+}
+
+impl From<CliCloneMode> for Qwen3CloneMode {
+    fn from(value: CliCloneMode) -> Self {
+        match value {
+            CliCloneMode::Xvector => Qwen3CloneMode::Xvector,
+            CliCloneMode::Icl => Qwen3CloneMode::Icl,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedModel {
+    M5Tts50m,
+    Qwen3Tts06b,
+}
+
+impl ResolvedModel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::M5Tts50m => "m5-tts-50m",
+            Self::Qwen3Tts06b => "qwen3-tts-0.6b",
+        }
+    }
+}
+
+fn detect_model_kind(model_dir: &Path, requested: CliModelKind) -> Result<ResolvedModel> {
+    let mut detected = None;
+    let manifest_path = model_dir.join("manifest.json");
+    if manifest_path.exists() {
+        let raw: serde_json::Value = serde_json::from_slice(&read_file_bytes(&manifest_path)?)?;
+        let kind = raw
+            .get("package_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if kind == "voice-clone-bundle" {
+            let lm_kind = raw["lm"]["package_kind"].as_str().unwrap_or("");
+            if lm_kind == "qwen3-tts-lm" {
+                detected = Some(ResolvedModel::Qwen3Tts06b);
+            } else if lm_kind == "m5-tts-lm" {
+                detected = Some(ResolvedModel::M5Tts50m);
+            }
+        } else if kind == "qwen3-tts-lm" {
+            detected = Some(ResolvedModel::Qwen3Tts06b);
+        } else if kind == "m5-tts-lm" {
+            detected = Some(ResolvedModel::M5Tts50m);
+        }
+    }
+    if detected.is_none() {
+        let cfg_path = model_dir.join("config.json");
+        if cfg_path.exists() {
+            let raw: serde_json::Value = serde_json::from_slice(&read_file_bytes(&cfg_path)?)?;
+            if raw.get("model_type").and_then(|v| v.as_str()) == Some("qwen3_tts") {
+                detected = Some(ResolvedModel::Qwen3Tts06b);
+            } else if raw.get("backbone_flavor").is_some() {
+                detected = Some(ResolvedModel::M5Tts50m);
+            }
+        }
+    }
+
+    match (requested, detected) {
+        (CliModelKind::Auto, Some(m)) => Ok(m),
+        (CliModelKind::Auto, None) => Ok(ResolvedModel::M5Tts50m),
+        (CliModelKind::M5Tts50m, Some(ResolvedModel::Qwen3Tts06b)) => {
+            Err(VoiceError::InvalidArgument(format!(
+                "--model m5-tts-50m does not match detected qwen3-tts-0.6b directory {}",
+                model_dir.display()
+            )))
+        }
+        (CliModelKind::Qwen3Tts06b, Some(ResolvedModel::M5Tts50m)) => {
+            Err(VoiceError::InvalidArgument(format!(
+                "--model qwen3-tts-0.6b does not match detected m5-tts-50m directory {}",
+                model_dir.display()
+            )))
+        }
+        (CliModelKind::M5Tts50m, _) => Ok(ResolvedModel::M5Tts50m),
+        (CliModelKind::Qwen3Tts06b, _) => Ok(ResolvedModel::Qwen3Tts06b),
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliBackend {
@@ -65,7 +161,7 @@ impl From<PrepDtype> for WeightFormat {
 #[command(
     name = "voice-cli",
     version,
-    about = "Clean-room MIT Rust + Burn 0.22.1 CLI for M5-TTS-50M-VoiceClone and the shared 12Hz audio tokenizer"
+    about = "Clean-room MIT Rust + Burn 0.22.1 CLI for M5-TTS-50M, Qwen3-TTS-0.6B, and the shared 12Hz audio tokenizer"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -82,6 +178,8 @@ enum Commands {
 
     /// Inspect raw safetensors or chunked v2 package directories, checksums, and tensor counts.
     Inspect {
+        #[arg(long, value_enum, default_value_t = CliModelKind::Auto)]
+        model: CliModelKind,
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
@@ -92,6 +190,8 @@ enum Commands {
 
     /// Export a versioned chunked (16-32 MiB shards) bundle with f32/f16/q8/q4 precision.
     Prep {
+        #[arg(long, value_enum, default_value_t = CliModelKind::Auto)]
+        model: CliModelKind,
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
@@ -108,21 +208,25 @@ enum Commands {
         json: bool,
     },
 
-    /// Synthesize speech from a reference audio clip, its transcript, and target text.
+    /// Synthesize speech from a reference audio clip, optional transcript, and target text.
     Synthesize {
+        #[arg(long, value_enum, default_value_t = CliModelKind::Auto)]
+        model: CliModelKind,
+        #[arg(long, value_enum, default_value_t = CliCloneMode::Xvector)]
+        mode: CliCloneMode,
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
         codec_dir: PathBuf,
         #[arg(long)]
         ref_audio: PathBuf,
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         ref_text: String,
         #[arg(long)]
         text: String,
         #[arg(long)]
         out: PathBuf,
-        #[arg(long, default_value = "auto")]
+        #[arg(long, visible_alias = "language", default_value = "auto")]
         lang: String,
         #[arg(long, default_value = "")]
         accent: String,
@@ -132,13 +236,23 @@ enum Commands {
         greedy: bool,
         #[arg(long, default_value_t = 0.9)]
         temperature: f32,
-        #[arg(long, default_value_t = 10)]
-        topk: usize,
+        #[arg(long, visible_alias = "top-k")]
+        topk: Option<usize>,
+        #[arg(long, default_value_t = 1.0)]
+        top_p: f32,
+        #[arg(long, default_value_t = 1.05)]
+        repetition_penalty: f32,
+        #[arg(long, default_value_t = 0.9)]
+        subtalker_temperature: f32,
+        #[arg(long, default_value_t = 50)]
+        subtalker_top_k: usize,
+        #[arg(long)]
+        no_subtalker_dosample: bool,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long, default_value_t = 6)]
-        min_frames: usize,
-        #[arg(long, default_value_t = 400)]
+        #[arg(long, visible_alias = "min-new-tokens")]
+        min_frames: Option<usize>,
+        #[arg(long, visible_alias = "max-new-tokens", default_value_t = 400)]
         max_frames: usize,
         #[arg(long)]
         max_silence_frames: Option<usize>,
@@ -152,6 +266,10 @@ enum Commands {
 
     /// Run Stage 1-4 numerical equivalence checks against exported Golden Test fixtures.
     VerifyGolden {
+        #[arg(long, value_enum, default_value_t = CliModelKind::Auto)]
+        model: CliModelKind,
+        #[arg(long, value_enum)]
+        mode: Option<CliCloneMode>,
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
@@ -160,7 +278,7 @@ enum Commands {
         fixtures_dir: PathBuf,
         #[arg(long, value_enum, default_value_t = CliBackend::Cpu)]
         backend: CliBackend,
-        #[arg(long, default_value = "both")]
+        #[arg(long, visible_alias = "language", default_value = "both")]
         lang: String,
         #[arg(long)]
         strict: bool,
@@ -204,9 +322,11 @@ struct ErrorResponse<'a> {
 enum InspectReport {
     Safetensors {
         ok: bool,
+        model: String,
         lm_dir: String,
         lm_config: serde_json::Value,
-        lm_conditioning: serde_json::Value,
+        lm_conditioning: Option<serde_json::Value>,
+        lm_generation_config: Option<serde_json::Value>,
         lm_tokenizer_sha256: Option<String>,
         lm_weights: SafetensorsSummary,
         lm_component_params: BTreeMap<String, usize>,
@@ -243,6 +363,8 @@ struct PrepReport {
 #[derive(Serialize)]
 struct TimingsMs {
     load_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speaker_encoder_ms: Option<f64>,
     encoder_ms: f64,
     lm_ms: f64,
     decoder_ms: f64,
@@ -252,6 +374,9 @@ struct TimingsMs {
 #[derive(Serialize)]
 struct SynthesizeReport {
     ok: bool,
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
     backend: String,
     lm_package_dtype: String,
     codec_package_dtype: String,
@@ -262,6 +387,8 @@ struct SynthesizeReport {
     greedy: bool,
     temperature: f32,
     topk: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repetition_penalty: Option<f32>,
     seed: u64,
     ref_info: TrimInfo,
     ref_frames: usize,
@@ -292,6 +419,7 @@ fn build_schema() -> serde_json::Value {
         "license": "MIT",
         "package_schema_version": PACKAGE_SCHEMA_VERSION,
         "shared_codec_12hz_sha256": SHARED_CODEC_12HZ_SHA256,
+        "supported_models": ["m5-tts-50m", "qwen3-tts-0.6b"],
         "exit_codes": {
             "0": "success / golden verification passed",
             "1": "usage, I/O, or runtime error",
@@ -307,6 +435,7 @@ fn build_schema() -> serde_json::Value {
             {
                 "name": "inspect",
                 "args": [
+                    { "name": "--model", "type": "enum(auto|m5-tts-50m|qwen3-tts-0.6b)", "default": "auto" },
                     { "name": "--model-dir", "type": "path", "required": true },
                     { "name": "--codec-dir", "type": "path", "required": false },
                     { "name": "--json", "type": "bool", "default": false }
@@ -315,6 +444,7 @@ fn build_schema() -> serde_json::Value {
             {
                 "name": "prep",
                 "args": [
+                    { "name": "--model", "type": "enum(auto|m5-tts-50m|qwen3-tts-0.6b)", "default": "auto" },
                     { "name": "--model-dir", "type": "path", "required": true },
                     { "name": "--codec-dir", "type": "path", "required": true },
                     { "name": "--out-dir", "type": "path", "required": true },
@@ -327,21 +457,28 @@ fn build_schema() -> serde_json::Value {
             {
                 "name": "synthesize",
                 "args": [
+                    { "name": "--model", "type": "enum(auto|m5-tts-50m|qwen3-tts-0.6b)", "default": "auto" },
+                    { "name": "--mode", "type": "enum(xvector|icl)", "default": "xvector" },
                     { "name": "--model-dir", "type": "path", "required": true },
                     { "name": "--codec-dir", "type": "path", "required": true },
                     { "name": "--ref-audio", "type": "path", "required": true },
-                    { "name": "--ref-text", "type": "string", "required": true },
+                    { "name": "--ref-text", "type": "string", "default": "", "note": "required for m5-tts-50m and qwen3-tts-0.6b icl mode" },
                     { "name": "--text", "type": "string", "required": true },
                     { "name": "--out", "type": "path", "required": true },
-                    { "name": "--lang", "type": "enum(ko|en|auto|Chinese|Japanese|German|French)", "default": "auto" },
+                    { "name": "--lang", "aliases": ["--language"], "type": "string", "default": "auto" },
                     { "name": "--accent", "type": "string", "default": "" },
                     { "name": "--backend", "type": "enum(cpu|wgpu)", "default": "cpu" },
                     { "name": "--greedy", "type": "bool", "default": false },
                     { "name": "--temperature", "type": "f32", "default": 0.9, "range": "0.0..=5.0" },
-                    { "name": "--topk", "type": "usize", "default": 10, "range": "1..=2051" },
+                    { "name": "--topk", "aliases": ["--top-k"], "type": "usize?", "default": "10 (m5) / 50 (qwen3)" },
+                    { "name": "--top-p", "type": "f32", "default": 1.0, "range": "0.0..=1.0" },
+                    { "name": "--repetition-penalty", "type": "f32", "default": 1.05 },
+                    { "name": "--subtalker-temperature", "type": "f32", "default": 0.9 },
+                    { "name": "--subtalker-top-k", "type": "usize", "default": 50 },
+                    { "name": "--no-subtalker-dosample", "type": "bool", "default": false },
                     { "name": "--seed", "type": "u64", "default": 42 },
-                    { "name": "--min-frames", "type": "usize", "default": 6 },
-                    { "name": "--max-frames", "type": "usize", "default": 400 },
+                    { "name": "--min-frames", "aliases": ["--min-new-tokens"], "type": "usize?", "default": "6 (m5) / 2 (qwen3)" },
+                    { "name": "--max-frames", "aliases": ["--max-new-tokens"], "type": "usize", "default": 400 },
                     { "name": "--max-silence-frames", "type": "usize?", "default": null },
                     { "name": "--batch-frames", "type": "usize", "default": voice_core::DEFAULT_READBACK_BATCH_FRAMES },
                     { "name": "--no-trim-ref-silence", "type": "bool", "default": false },
@@ -351,11 +488,13 @@ fn build_schema() -> serde_json::Value {
             {
                 "name": "verify-golden",
                 "args": [
+                    { "name": "--model", "type": "enum(auto|m5-tts-50m|qwen3-tts-0.6b)", "default": "auto" },
+                    { "name": "--mode", "type": "enum(xvector|icl)?", "default": null },
                     { "name": "--model-dir", "type": "path", "required": true },
                     { "name": "--codec-dir", "type": "path", "required": true },
                     { "name": "--fixtures-dir", "type": "path", "required": true },
                     { "name": "--backend", "type": "enum(cpu|wgpu)", "default": "cpu" },
-                    { "name": "--lang", "type": "enum(en|ko|both)", "default": "both" },
+                    { "name": "--lang", "aliases": ["--language"], "type": "enum(en|ko|both|en_xvector|en_icl|ko_xvector|ko_icl)", "default": "both" },
                     { "name": "--strict", "type": "bool", "default": false },
                     { "name": "--json", "type": "bool", "default": false }
                 ]
@@ -391,12 +530,17 @@ fn round4(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
 }
 
-fn run_inspect(model_dir: &Path, codec_dir: Option<&Path>) -> Result<InspectReport> {
+fn run_inspect(
+    requested_model: CliModelKind,
+    model_dir: &Path,
+    codec_dir: Option<&Path>,
+) -> Result<InspectReport> {
     let manifest_path = model_dir.join("manifest.json");
     if manifest_path.exists() {
         let raw: serde_json::Value = serde_json::from_slice(&read_file_bytes(&manifest_path)?)?;
         let kind = raw.get("package_kind").and_then(|v| v.as_str());
         if kind == Some("voice-clone-bundle") {
+            let _ = detect_model_kind(model_dir, requested_model)?;
             let manifest = load_bundle_manifest(&manifest_path)?;
             return Ok(InspectReport::ChunkedBundle {
                 ok: true,
@@ -404,7 +548,13 @@ fn run_inspect(model_dir: &Path, codec_dir: Option<&Path>) -> Result<InspectRepo
                 manifest,
             });
         }
-        if kind == Some("m5-tts-lm") || kind == Some("shared-codec-12hz") {
+        if kind == Some("m5-tts-lm")
+            || kind == Some("qwen3-tts-lm")
+            || kind == Some("shared-codec-12hz")
+        {
+            if kind != Some("shared-codec-12hz") {
+                let _ = detect_model_kind(model_dir, requested_model)?;
+            }
             let manifest = load_package_manifest(&manifest_path)?;
             return Ok(InspectReport::ChunkedPackage {
                 ok: true,
@@ -414,13 +564,27 @@ fn run_inspect(model_dir: &Path, codec_dir: Option<&Path>) -> Result<InspectRepo
         }
     }
 
+    let model_kind = detect_model_kind(model_dir, requested_model)?;
     let lm_config: serde_json::Value =
         serde_json::from_slice(&read_file_bytes(&model_dir.join("config.json"))?)?;
-    let lm_conditioning: serde_json::Value =
-        serde_json::from_slice(&read_file_bytes(&model_dir.join("conditioning.json"))?)?;
-    let tok_path = model_dir.join("tokenizer").join("tokenizer.json");
-    let lm_tokenizer_sha256 = if tok_path.exists() {
-        Some(sha256_file(&tok_path)?)
+    let cond_path = model_dir.join("conditioning.json");
+    let lm_conditioning = if cond_path.exists() {
+        Some(serde_json::from_slice(&read_file_bytes(&cond_path)?)?)
+    } else {
+        None
+    };
+    let gen_cfg_path = model_dir.join("generation_config.json");
+    let lm_generation_config = if gen_cfg_path.exists() {
+        Some(serde_json::from_slice(&read_file_bytes(&gen_cfg_path)?)?)
+    } else {
+        None
+    };
+    let tok_nested = model_dir.join("tokenizer").join("tokenizer.json");
+    let tok_direct = model_dir.join("tokenizer.json");
+    let lm_tokenizer_sha256 = if tok_nested.exists() {
+        Some(sha256_file(&tok_nested)?)
+    } else if tok_direct.exists() {
+        Some(sha256_file(&tok_direct)?)
     } else {
         None
     };
@@ -428,22 +592,37 @@ fn run_inspect(model_dir: &Path, codec_dir: Option<&Path>) -> Result<InspectRepo
     let (lm_weights, lm_tensors) = inspect_safetensors_file(&model_dir.join("model.safetensors"))?;
     let mut lm_component_params = BTreeMap::new();
     for t in &lm_tensors {
-        let prefix = t.name.split('.').next().unwrap_or("other").to_string();
+        let parts: Vec<&str> = t.name.split('.').collect();
+        let prefix = if parts.first() == Some(&"talker") && parts.len() >= 2 {
+            format!("{}.{}", parts[0], parts[1])
+        } else {
+            parts.first().copied().unwrap_or("other").to_string()
+        };
         *lm_component_params.entry(prefix).or_insert(0) += t.numel;
     }
 
-    let codec = match codec_dir {
+    let effective_codec_dir = codec_dir.map(Path::to_path_buf).or_else(|| {
+        let nested = model_dir.join("speech_tokenizer");
+        if nested.join("model.safetensors").exists() {
+            Some(nested)
+        } else {
+            None
+        }
+    });
+    let codec = match effective_codec_dir {
         Some(dir) => {
-            let cfg_path = dir.join("config.json");
+            let resolved = resolve_package_dir(&dir, "codec")?;
+            let cfg_path = resolved.join("config.json");
             let codec_config = if cfg_path.exists() {
                 Some(serde_json::from_slice(&read_file_bytes(&cfg_path)?)?)
             } else {
                 None
             };
-            let (codec_weights, _) = inspect_safetensors_file(&dir.join("model.safetensors"))?;
+            let (codec_weights, _) =
+                inspect_safetensors_file(&resolved.join("model.safetensors"))?;
             let byte_identical = codec_weights.sha256 == SHARED_CODEC_12HZ_SHA256;
             Some(CodecInspectReport {
-                codec_dir: dir.display().to_string(),
+                codec_dir: resolved.display().to_string(),
                 codec_config,
                 codec_weights,
                 expected_shared_sha256: SHARED_CODEC_12HZ_SHA256,
@@ -455,9 +634,11 @@ fn run_inspect(model_dir: &Path, codec_dir: Option<&Path>) -> Result<InspectRepo
 
     Ok(InspectReport::Safetensors {
         ok: true,
+        model: model_kind.as_str().to_string(),
         lm_dir: model_dir.display().to_string(),
         lm_config,
         lm_conditioning,
+        lm_generation_config,
         lm_tokenizer_sha256,
         lm_weights,
         lm_component_params,
@@ -466,6 +647,7 @@ fn run_inspect(model_dir: &Path, codec_dir: Option<&Path>) -> Result<InspectRepo
 }
 
 fn run_prep(
+    requested_model: CliModelKind,
     model_dir: &Path,
     codec_dir: &Path,
     out_dir: &Path,
@@ -473,6 +655,7 @@ fn run_prep(
     group_size: usize,
     shard_max_mb: usize,
 ) -> Result<PrepReport> {
+    let _ = detect_model_kind(model_dir, requested_model)?;
     let min_mb = SHARD_MIN_BYTES / (1024 * 1024);
     let max_mb = SHARD_MAX_BYTES / (1024 * 1024);
     if !(min_mb..=max_mb).contains(&shard_max_mb) {
@@ -487,9 +670,10 @@ fn run_prep(
         )));
     }
     let target_bytes = shard_max_mb * 1024 * 1024;
+    let resolved_codec = resolve_package_dir(codec_dir, "codec")?;
     let summary = export_chunked_bundle(
         model_dir,
-        codec_dir,
+        &resolved_codec,
         out_dir,
         fmt,
         group_size,
@@ -502,6 +686,8 @@ fn run_prep(
 
 #[allow(clippy::too_many_arguments)]
 fn run_synthesize(
+    requested_model: CliModelKind,
+    mode: CliCloneMode,
     model_dir: &Path,
     codec_dir: &Path,
     ref_audio: &Path,
@@ -513,9 +699,14 @@ fn run_synthesize(
     backend: BackendChoice,
     greedy: bool,
     temperature: f32,
-    topk: usize,
+    topk_opt: Option<usize>,
+    top_p: f32,
+    repetition_penalty: f32,
+    subtalker_temperature: f32,
+    subtalker_top_k: usize,
+    no_subtalker_dosample: bool,
     seed: u64,
-    min_frames: usize,
+    min_frames_opt: Option<usize>,
     max_frames: usize,
     max_silence_frames: Option<usize>,
     batch_frames: usize,
@@ -526,85 +717,236 @@ fn run_synthesize(
             "--temperature must be within 0.0..=5.0".to_string(),
         ));
     }
-    if topk == 0 {
-        return Err(VoiceError::InvalidArgument("--topk must be >= 1".to_string()));
+    if !(0.0..=1.0).contains(&top_p) {
+        return Err(VoiceError::InvalidArgument(
+            "--top-p must be within 0.0..=1.0".to_string(),
+        ));
     }
-    let resolved_lang = resolve_lang_tag(lang, text)?;
+    if repetition_penalty <= 0.0 || !repetition_penalty.is_finite() {
+        return Err(VoiceError::InvalidArgument(
+            "--repetition-penalty must be finite and > 0".to_string(),
+        ));
+    }
+
+    let model_kind = detect_model_kind(model_dir, requested_model)?;
     let device = resolve_device(backend)?;
     let backend_str = device_summary(backend, &device);
 
-    let t_load0 = Instant::now();
-    let codec = Codec12Hz::load(codec_dir, &device)?;
-    let lm = M5Tts::load(model_dir, &device)?;
-    let load_ms = t_load0.elapsed().as_secs_f64() * 1000.0;
+    match model_kind {
+        ResolvedModel::M5Tts50m => {
+            if ref_text.trim().is_empty() {
+                return Err(VoiceError::InvalidArgument(
+                    "--ref-text is required for m5-tts-50m".to_string(),
+                ));
+            }
+            let topk = topk_opt.unwrap_or(10);
+            if topk == 0 {
+                return Err(VoiceError::InvalidArgument("--topk must be >= 1".to_string()));
+            }
+            let min_frames = min_frames_opt.unwrap_or(6);
+            let resolved_lang = resolve_lang_tag(lang, text)?;
 
-    let (ref_wav, ref_info) = read_wav_mono_24k(ref_audio, trim_silence, 0.01, 80)?;
-    let prompt_ids = lm.tokenize_prompt(ref_text, text, &resolved_lang, accent)?;
+            let t_load0 = Instant::now();
+            let codec = Codec12Hz::load(codec_dir, &device)?;
+            let lm = M5Tts::load(model_dir, &device)?;
+            let load_ms = t_load0.elapsed().as_secs_f64() * 1000.0;
 
-    let t_enc0 = Instant::now();
-    let ref_codes = codec.encode(&ref_wav)?;
-    let encoder_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
+            let (ref_wav, ref_info) = read_wav_mono_24k(ref_audio, trim_silence, 0.01, 80)?;
+            let prompt_ids = lm.tokenize_prompt(ref_text, text, &resolved_lang, accent)?;
 
-    let cfg = SamplingConfig {
-        greedy,
-        temperature,
-        topk,
-        seed,
-        min_frames,
-        max_frames,
-        max_silence_frames,
-        readback_batch_frames: batch_frames.max(1),
-    };
-    let t_lm0 = Instant::now();
-    let gen = lm.generate_codes(&prompt_ids, &ref_codes, &cfg, None)?;
-    let lm_ms = t_lm0.elapsed().as_secs_f64() * 1000.0;
+            let t_enc0 = Instant::now();
+            let ref_codes = codec.encode(&ref_wav)?;
+            let encoder_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
 
-    let t_dec0 = Instant::now();
-    let out_wav = codec.decode(&gen.codec_codes)?;
-    let decoder_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+            let cfg = SamplingConfig {
+                greedy,
+                temperature,
+                topk,
+                seed,
+                min_frames,
+                max_frames,
+                max_silence_frames,
+                readback_batch_frames: batch_frames.max(1),
+            };
+            let t_lm0 = Instant::now();
+            let gen = lm.generate_codes(&prompt_ids, &ref_codes, &cfg, None)?;
+            let lm_ms = t_lm0.elapsed().as_secs_f64() * 1000.0;
 
-    write_wav_pcm16(out, &out_wav, SAMPLE_RATE)?;
-    let wav_metrics = compute_audio_metrics(&out_wav, SAMPLE_RATE);
-    let total_infer_ms = encoder_ms + lm_ms + decoder_ms;
-    let rtf = if wav_metrics.duration_s > 0.0 {
-        (total_infer_ms / 1000.0) / wav_metrics.duration_s
-    } else {
-        f64::INFINITY
-    };
+            let t_dec0 = Instant::now();
+            let out_wav = codec.decode(&gen.codec_codes)?;
+            let decoder_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
 
-    Ok(SynthesizeReport {
-        ok: true,
-        backend: backend_str,
-        lm_package_dtype: lm.package_dtype().to_string(),
-        codec_package_dtype: codec.package_dtype().to_string(),
-        max_tensor_buffer_bytes: lm
-            .max_tensor_buffer_bytes()
-            .max(codec.max_tensor_buffer_bytes()),
-        host_embedding_bytes: lm.host_embedding_bytes(),
-        lang: resolved_lang,
-        out_wav: out.display().to_string(),
-        greedy,
-        temperature: if greedy { 0.0 } else { temperature },
-        topk,
-        seed,
-        ref_info,
-        ref_frames: ref_codes.len(),
-        gen_frames: gen.codec_codes.len(),
-        eos_hit: gen.eos_hit,
-        silence_guard_triggered: gen.silence_guard_triggered,
-        lm_readbacks: gen.lm_readbacks,
-        lm_batch_frames: gen.lm_batch_frames,
-        timings_ms: TimingsMs {
-            load_ms: round2(load_ms),
-            encoder_ms: round2(encoder_ms),
-            lm_ms: round2(lm_ms),
-            decoder_ms: round2(decoder_ms),
-            total_infer_ms: round2(total_infer_ms),
-        },
-        rtf: round4(rtf),
-        peak_rss_mb: read_peak_rss_mb(),
-        wav_metrics,
-    })
+            write_wav_pcm16(out, &out_wav, SAMPLE_RATE)?;
+            let wav_metrics = compute_audio_metrics(&out_wav, SAMPLE_RATE);
+            let total_infer_ms = encoder_ms + lm_ms + decoder_ms;
+            let rtf = if wav_metrics.duration_s > 0.0 {
+                (total_infer_ms / 1000.0) / wav_metrics.duration_s
+            } else {
+                f64::INFINITY
+            };
+
+            Ok(SynthesizeReport {
+                ok: true,
+                model: model_kind.as_str().to_string(),
+                mode: None,
+                backend: backend_str,
+                lm_package_dtype: lm.package_dtype().to_string(),
+                codec_package_dtype: codec.package_dtype().to_string(),
+                max_tensor_buffer_bytes: lm
+                    .max_tensor_buffer_bytes()
+                    .max(codec.max_tensor_buffer_bytes()),
+                host_embedding_bytes: lm.host_embedding_bytes(),
+                lang: resolved_lang,
+                out_wav: out.display().to_string(),
+                greedy,
+                temperature: if greedy { 0.0 } else { temperature },
+                topk,
+                repetition_penalty: None,
+                seed,
+                ref_info,
+                ref_frames: ref_codes.len(),
+                gen_frames: gen.codec_codes.len(),
+                eos_hit: gen.eos_hit,
+                silence_guard_triggered: gen.silence_guard_triggered,
+                lm_readbacks: gen.lm_readbacks,
+                lm_batch_frames: gen.lm_batch_frames,
+                timings_ms: TimingsMs {
+                    load_ms: round2(load_ms),
+                    speaker_encoder_ms: None,
+                    encoder_ms: round2(encoder_ms),
+                    lm_ms: round2(lm_ms),
+                    decoder_ms: round2(decoder_ms),
+                    total_infer_ms: round2(total_infer_ms),
+                },
+                rtf: round4(rtf),
+                peak_rss_mb: read_peak_rss_mb(),
+                wav_metrics,
+            })
+        }
+        ResolvedModel::Qwen3Tts06b => {
+            let clone_mode: Qwen3CloneMode = mode.into();
+            if clone_mode == Qwen3CloneMode::Icl && ref_text.trim().is_empty() {
+                return Err(VoiceError::InvalidArgument(
+                    "--ref-text is required for qwen3-tts-0.6b --mode icl".to_string(),
+                ));
+            }
+            let topk = topk_opt.unwrap_or(50);
+            if topk == 0 {
+                return Err(VoiceError::InvalidArgument("--topk must be >= 1".to_string()));
+            }
+            let min_frames = min_frames_opt.unwrap_or(2);
+
+            let t_load0 = Instant::now();
+            let codec = Codec12Hz::load(codec_dir, &device)?;
+            let model = Qwen3Tts::load(model_dir, &device)?;
+            let load_ms = t_load0.elapsed().as_secs_f64() * 1000.0;
+
+            let (resolved_lang, language_id) = resolve_qwen3_language(lang, &model.config)?;
+            let (ref_wav, ref_info) = read_wav_mono_24k(ref_audio, trim_silence, 0.01, 80)?;
+            let target_toks = model.tokenize_target(text)?;
+            let ref_toks_opt = if clone_mode == Qwen3CloneMode::Icl {
+                Some(model.tokenize_ref(ref_text)?)
+            } else {
+                None
+            };
+
+            let t_spk0 = Instant::now();
+            let (spk_emb, _, _) = model.extract_speaker_embedding(&ref_wav)?;
+            let spk_ms = t_spk0.elapsed().as_secs_f64() * 1000.0;
+
+            let t_enc0 = Instant::now();
+            let ref_codes_opt = if clone_mode == Qwen3CloneMode::Icl {
+                Some(codec.encode(&ref_wav)?)
+            } else {
+                None
+            };
+            let encoder_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
+
+            let q_cfg = Qwen3SamplingConfig {
+                do_sample: !greedy,
+                temperature,
+                top_k: topk,
+                top_p,
+                repetition_penalty,
+                subtalker_dosample: !greedy && !no_subtalker_dosample,
+                subtalker_temperature,
+                subtalker_top_k,
+                subtalker_top_p: 1.0,
+                min_new_tokens: min_frames,
+                max_new_tokens: max_frames,
+                seed,
+                readback_batch_frames: batch_frames.max(1),
+            };
+            let t_lm0 = Instant::now();
+            let gen = model.generate_codes(
+                clone_mode,
+                &target_toks,
+                ref_toks_opt.as_ref(),
+                &spk_emb,
+                ref_codes_opt.as_deref(),
+                language_id,
+                &q_cfg,
+                None,
+            )?;
+            let lm_ms = t_lm0.elapsed().as_secs_f64() * 1000.0;
+
+            let t_dec0 = Instant::now();
+            let out_wav = decode_qwen3_waveform(
+                &codec,
+                clone_mode,
+                ref_codes_opt.as_deref(),
+                &gen.codec_codes,
+            )?;
+            let decoder_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+
+            write_wav_pcm16(out, &out_wav, SAMPLE_RATE)?;
+            let wav_metrics = compute_audio_metrics(&out_wav, SAMPLE_RATE);
+            let total_infer_ms = spk_ms + encoder_ms + lm_ms + decoder_ms;
+            let rtf = if wav_metrics.duration_s > 0.0 {
+                (total_infer_ms / 1000.0) / wav_metrics.duration_s
+            } else {
+                f64::INFINITY
+            };
+
+            Ok(SynthesizeReport {
+                ok: true,
+                model: model_kind.as_str().to_string(),
+                mode: Some(clone_mode.as_str().to_string()),
+                backend: backend_str,
+                lm_package_dtype: model.package_dtype().to_string(),
+                codec_package_dtype: codec.package_dtype().to_string(),
+                max_tensor_buffer_bytes: model
+                    .max_tensor_buffer_bytes()
+                    .max(codec.max_tensor_buffer_bytes()),
+                host_embedding_bytes: model.host_embedding_bytes(),
+                lang: resolved_lang,
+                out_wav: out.display().to_string(),
+                greedy,
+                temperature: if greedy { 0.0 } else { temperature },
+                topk,
+                repetition_penalty: Some(repetition_penalty),
+                seed,
+                ref_info,
+                ref_frames: ref_codes_opt.as_ref().map_or(0, Vec::len),
+                gen_frames: gen.codec_codes.len(),
+                eos_hit: gen.eos_hit,
+                silence_guard_triggered: false,
+                lm_readbacks: gen.lm_readbacks,
+                lm_batch_frames: gen.lm_batch_frames,
+                timings_ms: TimingsMs {
+                    load_ms: round2(load_ms),
+                    speaker_encoder_ms: Some(round2(spk_ms)),
+                    encoder_ms: round2(encoder_ms),
+                    lm_ms: round2(lm_ms),
+                    decoder_ms: round2(decoder_ms),
+                    total_infer_ms: round2(total_infer_ms),
+                },
+                rtf: round4(rtf),
+                peak_rss_mb: read_peak_rss_mb(),
+                wav_metrics,
+            })
+        }
+    }
 }
 
 fn run_compare_wav(ref_wav: &Path, cand_wav: &Path) -> Result<CompareWavReport> {
@@ -669,10 +1011,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Inspect {
+            model,
             model_dir,
             codec_dir,
             json,
-        } => match run_inspect(&model_dir, codec_dir.as_deref()) {
+        } => match run_inspect(model, &model_dir, codec_dir.as_deref()) {
             Ok(rep) => {
                 if json {
                     emit_json(&rep);
@@ -684,6 +1027,7 @@ fn main() -> ExitCode {
             Err(e) => fail_out(want_json, 1, &e.to_string()),
         },
         Commands::Prep {
+            model,
             model_dir,
             codec_dir,
             out_dir,
@@ -692,6 +1036,7 @@ fn main() -> ExitCode {
             shard_max_mb,
             json,
         } => match run_prep(
+            model,
             &model_dir,
             &codec_dir,
             &out_dir,
@@ -710,6 +1055,8 @@ fn main() -> ExitCode {
             Err(e) => fail_out(want_json, 1, &e.to_string()),
         },
         Commands::Synthesize {
+            model,
+            mode,
             model_dir,
             codec_dir,
             ref_audio,
@@ -722,6 +1069,11 @@ fn main() -> ExitCode {
             greedy,
             temperature,
             topk,
+            top_p,
+            repetition_penalty,
+            subtalker_temperature,
+            subtalker_top_k,
+            no_subtalker_dosample,
             seed,
             min_frames,
             max_frames,
@@ -730,6 +1082,8 @@ fn main() -> ExitCode {
             no_trim_ref_silence,
             json,
         } => match run_synthesize(
+            model,
+            mode,
             &model_dir,
             &codec_dir,
             &ref_audio,
@@ -742,6 +1096,11 @@ fn main() -> ExitCode {
             greedy,
             temperature,
             topk,
+            top_p,
+            repetition_penalty,
+            subtalker_temperature,
+            subtalker_top_k,
+            no_subtalker_dosample,
             seed,
             min_frames,
             max_frames,
@@ -760,6 +1119,8 @@ fn main() -> ExitCode {
             Err(e) => fail_out(want_json, 1, &e.to_string()),
         },
         Commands::VerifyGolden {
+            model,
+            mode,
             model_dir,
             codec_dir,
             fixtures_dir,
@@ -767,25 +1128,53 @@ fn main() -> ExitCode {
             lang,
             strict,
             json,
-        } => match golden::run_verify_golden(
-            &model_dir,
-            &codec_dir,
-            &fixtures_dir,
-            backend.into(),
-            &lang,
-            strict,
-        ) {
-            Ok(rep) => {
-                let code = if rep.passed { 0 } else { 2 };
-                if json {
-                    emit_json(&rep);
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
-                }
-                ExitCode::from(code)
+        } => {
+            let resolved = match detect_model_kind(&model_dir, model) {
+                Ok(m) => m,
+                Err(e) => return fail_out(want_json, 1, &e.to_string()),
+            };
+            match resolved {
+                ResolvedModel::M5Tts50m => match golden::run_verify_golden(
+                    &model_dir,
+                    &codec_dir,
+                    &fixtures_dir,
+                    backend.into(),
+                    &lang,
+                    strict,
+                ) {
+                    Ok(rep) => {
+                        let code = if rep.passed { 0 } else { 2 };
+                        if json {
+                            emit_json(&rep);
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                        }
+                        ExitCode::from(code)
+                    }
+                    Err(e) => fail_out(want_json, 1, &e.to_string()),
+                },
+                ResolvedModel::Qwen3Tts06b => match golden::run_verify_golden_qwen3(
+                    &model_dir,
+                    &codec_dir,
+                    &fixtures_dir,
+                    backend.into(),
+                    &lang,
+                    mode.map(Into::into),
+                    strict,
+                ) {
+                    Ok(rep) => {
+                        let code = if rep.passed { 0 } else { 2 };
+                        if json {
+                            emit_json(&rep);
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                        }
+                        ExitCode::from(code)
+                    }
+                    Err(e) => fail_out(want_json, 1, &e.to_string()),
+                },
             }
-            Err(e) => fail_out(want_json, 1, &e.to_string()),
-        },
+        }
         Commands::CompareWav {
             ref_wav,
             cand_wav,
@@ -853,6 +1242,55 @@ mod tests {
             .find(|a| a["name"] == "--dtype")
             .unwrap();
         assert_eq!(dtype_arg["type"].as_str().unwrap(), "enum(f32|f16|q8|q4)");
+        let models = s["supported_models"].as_array().unwrap();
+        assert!(models.iter().any(|m| m.as_str() == Some("m5-tts-50m")));
+        assert!(models.iter().any(|m| m.as_str() == Some("qwen3-tts-0.6b")));
+        let synth = s["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "synthesize")
+            .unwrap();
+        let arg_names: Vec<&str> = synth["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        for flag in ["--model", "--mode", "--repetition-penalty", "--subtalker-temperature", "--subtalker-top-k"] {
+            assert!(arg_names.contains(&flag), "missing synth flag {flag}");
+        }
+    }
+
+    #[test]
+    fn cli_parses_qwen3_flags_and_aliases() {
+        let cli = Cli::try_parse_from([
+            "voice-cli",
+            "synthesize",
+            "--model",
+            "qwen3-tts-0.6b",
+            "--mode",
+            "icl",
+            "--model-dir",
+            "/tmp/m",
+            "--codec-dir",
+            "/tmp/c",
+            "--ref-audio",
+            "/tmp/r.wav",
+            "--ref-text",
+            "hello",
+            "--text",
+            "world",
+            "--language",
+            "korean",
+            "--repetition-penalty",
+            "1.05",
+            "--out",
+            "/tmp/o.wav",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.command.is_json());
     }
 
     #[test]

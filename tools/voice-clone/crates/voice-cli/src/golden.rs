@@ -5,6 +5,10 @@ use voice_core::backend::{device_summary, resolve_device, BackendChoice};
 use voice_core::codec_12hz::{Codec12Hz, CODEC_NUM_QUANTIZERS};
 use voice_core::error::{Result, VoiceError};
 use voice_core::m5_tts::{M5Tts, Stage3Trace, M5_AUDIO_NUM_CODEBOOKS, M5_AUDIO_VOCAB_SIZE};
+use voice_core::qwen3_tts::{
+    compute_icl_cut_samples, resolve_qwen3_language, Qwen3CloneMode, Qwen3SamplingConfig,
+    Qwen3Stage3Trace, Qwen3Tts, QWEN3_NUM_CODE_GROUPS,
+};
 use voice_core::safetensors_io::{read_file_bytes, StReader};
 use voice_core::sampling::{argmax, SamplingConfig};
 
@@ -491,6 +495,590 @@ pub fn run_verify_golden(
         fixtures_dir: fixtures_dir.display().to_string(),
         passed: all_passed,
         cases,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Qwen3CaseGoldenReport {
+    pub case_id: String,
+    pub mode: String,
+    pub language: String,
+    pub stage1_assistant_input_ids: TokenMetrics,
+    pub stage1_role_prefix_ids: TokenMetrics,
+    pub stage1_target_body_ids: TokenMetrics,
+    pub stage1_language_id_match: bool,
+    pub stage1_ref_full_ids: Option<TokenMetrics>,
+    pub stage1_ref_body_ids: Option<TokenMetrics>,
+    pub stage2a_mel: FloatMetrics,
+    pub stage2a_xvector: FloatMetrics,
+    pub stage2b_pre_quant_latent: FloatMetrics,
+    pub stage2b_ref_codes: TokenMetrics,
+    pub stage3_prefill_embeds: FloatMetrics,
+    pub stage3_trailing_text_hidden: FloatMetrics,
+    pub stage3_step0_talker_hidden: FloatMetrics,
+    pub stage3_step0_c0_raw_logits: FloatMetrics,
+    pub stage3_step0_c0_active_logits: FloatMetrics,
+    pub stage3_step0_c0_argmax_ref: i64,
+    pub stage3_step0_c0_argmax_got: i64,
+    pub stage3_step0_c0_argmax_match: bool,
+    pub stage3_step0_c0_top2_margin_ref: f64,
+    pub stage3_step0_cp_hidden_1_15: FloatMetrics,
+    pub stage3_step0_cp_logits_1_15: FloatMetrics,
+    pub stage3_step0_cp_argmax_1_15: TokenMetrics,
+    pub stage3_step1_talker_hidden: Option<FloatMetrics>,
+    pub stage3_step1_c0_active_logits: Option<FloatMetrics>,
+    pub stage3_step1_frame_codes: Option<TokenMetrics>,
+    pub stage3_step2_c0_active_and_eos_logits: Option<FloatMetrics>,
+    pub stage3_ref_gen_frames: usize,
+    pub stage3_got_gen_frames: usize,
+    pub stage3_ref_eos_hit: bool,
+    pub stage3_got_eos_hit: bool,
+    pub stage3_seq_token_metrics: TokenMetrics,
+    pub stage3_seq_first_divergence_frame: Option<usize>,
+    pub stage3_seq_first_divergence_group: Option<usize>,
+    pub stage4_gen_quantizer_decoded: FloatMetrics,
+    pub stage4_full_waveform: FloatMetrics,
+    pub stage4_gen_waveform_exact_len: bool,
+    pub stage4_gen_waveform: FloatMetrics,
+    pub failed_gates: Vec<String>,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Qwen3GoldenReport {
+    pub model: String,
+    pub backend: String,
+    pub strict: bool,
+    pub fixtures_dir: String,
+    pub passed: bool,
+    pub cases: Vec<Qwen3CaseGoldenReport>,
+}
+
+fn top2_margin(logits: &[f32]) -> f64 {
+    let mut best = f64::NEG_INFINITY;
+    let mut second = f64::NEG_INFINITY;
+    for &v in logits {
+        let vf = v as f64;
+        if !vf.is_finite() {
+            continue;
+        }
+        if vf > best {
+            second = best;
+            best = vf;
+        } else if vf > second {
+            second = vf;
+        }
+    }
+    if best.is_finite() && second.is_finite() {
+        best - second
+    } else {
+        0.0
+    }
+}
+
+pub fn run_verify_golden_qwen3(
+    model_dir: &Path,
+    codec_dir: &Path,
+    fixtures_dir: &Path,
+    backend: BackendChoice,
+    lang_filter: &str,
+    mode_filter: Option<Qwen3CloneMode>,
+    strict: bool,
+) -> Result<Qwen3GoldenReport> {
+    let device = resolve_device(backend)?;
+    let backend_str = device_summary(backend, &device);
+    eprintln!("[verify-golden-qwen3] backend={backend_str} strict={strict}");
+
+    let all_cases = ["en_xvector", "en_icl", "ko_xvector", "ko_icl"];
+    let lf = lang_filter.trim().to_ascii_lowercase();
+    let selected: Vec<&str> = all_cases
+        .into_iter()
+        .filter(|cid| {
+            let is_en = cid.starts_with("en_");
+            let is_ko = cid.starts_with("ko_");
+            let is_icl = cid.ends_with("_icl");
+            let lang_ok = match lf.as_str() {
+                "both" | "all" => true,
+                "en" | "english" => is_en,
+                "ko" | "korean" => is_ko,
+                exact => *cid == exact,
+            };
+            let mode_ok = match mode_filter {
+                None => true,
+                Some(Qwen3CloneMode::Xvector) => !is_icl,
+                Some(Qwen3CloneMode::Icl) => is_icl,
+            };
+            lang_ok && mode_ok
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err(VoiceError::InvalidArgument(format!(
+            "no Qwen3-TTS Golden cases matched --lang={lang_filter} --mode={mode_filter:?}"
+        )));
+    }
+
+    eprintln!("[verify-golden-qwen3] loading codec from {}", codec_dir.display());
+    let codec = Codec12Hz::load(codec_dir, &device)?;
+    eprintln!("[verify-golden-qwen3] loading Qwen3-TTS from {}", model_dir.display());
+    let model = Qwen3Tts::load(model_dir, &device)?;
+
+    let mut reports = Vec::with_capacity(selected.len());
+    for cid in selected {
+        eprintln!("[verify-golden-qwen3] running case `{cid}`...");
+        let case_dir = fixtures_dir.join(cid);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&read_file_bytes(&case_dir.join("manifest.json"))?)?;
+        let s1_bytes = read_file_bytes(&case_dir.join("stage1_bpe_tokenizer.safetensors"))?;
+        let s1 = StReader::from_bytes(&s1_bytes)?;
+        let s2a_bytes = read_file_bytes(&case_dir.join("stage2a_speaker_encoder.safetensors"))?;
+        let s2a = StReader::from_bytes(&s2a_bytes)?;
+        let s2b_bytes = read_file_bytes(&case_dir.join("stage2b_codec_encoder.safetensors"))?;
+        let s2b = StReader::from_bytes(&s2b_bytes)?;
+        let s3_bytes = read_file_bytes(&case_dir.join("stage3_talker_greedy.safetensors"))?;
+        let s3 = StReader::from_bytes(&s3_bytes)?;
+        let s4_bytes = read_file_bytes(&case_dir.join("stage4_codec_decoder.safetensors"))?;
+        let s4 = StReader::from_bytes(&s4_bytes)?;
+
+        let mode_str = manifest["mode"]
+            .as_str()
+            .ok_or_else(|| VoiceError::InvalidConfig(format!("{cid}: missing mode")))?;
+        let mode = match mode_str {
+            "xvector" => Qwen3CloneMode::Xvector,
+            "icl" => Qwen3CloneMode::Icl,
+            other => {
+                return Err(VoiceError::InvalidConfig(format!(
+                    "{cid}: invalid mode {other}"
+                )));
+            }
+        };
+        let lang_str = manifest["language"]
+            .as_str()
+            .ok_or_else(|| VoiceError::InvalidConfig(format!("{cid}: missing language")))?;
+        let target_text = manifest["target_text"]
+            .as_str()
+            .ok_or_else(|| VoiceError::InvalidConfig(format!("{cid}: missing target_text")))?;
+        let ref_text_opt = manifest["ref_text"].as_str();
+        let rep_pen = manifest["repetition_penalty"].as_f64().unwrap_or(1.05) as f32;
+        let max_new_tokens = manifest["max_new_tokens_used"].as_u64().unwrap_or(160) as usize;
+        let ref_gen_frames = manifest["gen_frames"].as_u64().unwrap_or(0) as usize;
+        let ref_eos_hit = manifest["eos_hit"].as_bool().unwrap_or(false);
+
+        // Stage 1: BPE tokenization & language ID
+        let (ref_asst_ids, _) = s1.read_i64_vec("assistant_input_ids")?;
+        let (ref_role_ids, _) = s1.read_i64_vec("role_prefix_ids")?;
+        let (ref_body_ids, _) = s1.read_i64_vec("target_body_ids")?;
+        let (ref_lang_vec, _) = s1.read_i64_vec("language_id")?;
+        let (_, resolved_lid) = resolve_qwen3_language(lang_str, &model.config)?;
+        let got_lid = resolved_lid.unwrap_or(-1);
+        let target_toks = model.tokenize_target(target_text)?;
+        let stage1_assistant_input_ids =
+            compute_token_metrics(&ref_asst_ids, &target_toks.assistant_input_ids);
+        let stage1_role_prefix_ids =
+            compute_token_metrics(&ref_role_ids, &target_toks.role_prefix_ids);
+        let stage1_target_body_ids =
+            compute_token_metrics(&ref_body_ids, &target_toks.target_body_ids);
+        let stage1_language_id_match = got_lid == ref_lang_vec[0];
+
+        let (ref_toks_opt, stage1_ref_full_ids, stage1_ref_body_ids) = if mode == Qwen3CloneMode::Icl {
+            let rt = ref_text_opt.ok_or_else(|| {
+                VoiceError::InvalidConfig(format!("{cid}: missing ref_text for ICL"))
+            })?;
+            let (exp_rf, _) = s1.read_i64_vec("ref_full_ids")?;
+            let (exp_rb, _) = s1.read_i64_vec("ref_body_ids")?;
+            let got_r = model.tokenize_ref(rt)?;
+            let m_full = compute_token_metrics(&exp_rf, &got_r.ref_full_ids);
+            let m_body = compute_token_metrics(&exp_rb, &got_r.ref_body_ids);
+            (Some(got_r), Some(m_full), Some(m_body))
+        } else {
+            (None, None, None)
+        };
+
+        // Stage 2a: Slaney mel + ECAPA-TDNN x-vector
+        let (ref_wav_24k, _) = s2a.read_f32_vec("ref_waveform_24k")?;
+        let (ref_mel, _) = s2a.read_f32_vec("ref_mel_spectrogram")?;
+        let (ref_xvec, _) = s2a.read_f32_vec("xvector_embedding")?;
+        let (got_xvec_t, got_mel, _) = model.extract_speaker_embedding(&ref_wav_24k)?;
+        let got_xvec = got_xvec_t
+            .to_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| VoiceError::Safetensors(format!("xvec readout: {e:?}")))?;
+        let stage2a_mel = compute_float_metrics(&ref_mel, &got_mel)?;
+        let stage2a_xvector = compute_float_metrics(&ref_xvec, &got_xvec)?;
+
+        // Stage 2b: Shared 12Hz encoder latent & ref codes
+        let (ref_latent, _) = s2b.read_f32_vec("ref_pre_quantizer_latent")?;
+        let (ref_codes_flat, ref_codes_shape) = s2b.read_i64_vec("ref_codes")?;
+        let enc_out = codec.encode_with_latent(&ref_wav_24k)?;
+        let got_codes_flat = flatten_codes_16(&enc_out.codes);
+        let stage2b_pre_quant_latent =
+            compute_float_metrics(&ref_latent, &enc_out.pre_quantizer_latent)?;
+        let stage2b_ref_codes = compute_token_metrics(&ref_codes_flat, &got_codes_flat);
+
+        // Stage 3: Greedy Talker + 5-layer Code Predictor using golden x-vector & ref_codes to isolate LM parity.
+        let ref_codes_2d = unflatten_codes_16(&ref_codes_flat, &ref_codes_shape)?;
+        let golden_xvec_t = model.speaker_embedding_from_slice(&ref_xvec)?;
+
+        let (exp_prefill, _) = s3.read_f32_vec("prefill_embeds")?;
+        let (exp_trailing, _) = s3.read_f32_vec("trailing_text_hidden")?;
+        let (exp_s0_h, _) = s3.read_f32_vec("step0_talker_hidden")?;
+        let (exp_s0_raw, _) = s3.read_f32_vec("step0_c0_raw_logits")?;
+        let (exp_s0_act, _) = s3.read_f32_vec("step0_c0_active_logits")?;
+        let (exp_s0_arg_vec, _) = s3.read_i64_vec("step0_c0_argmax")?;
+        let exp_s0_arg = exp_s0_arg_vec[0];
+        let (exp_cp_h, _) = s3.read_f32_vec("step0_cp_hidden_1_15")?;
+        let (exp_cp_l, _) = s3.read_f32_vec("step0_cp_logits_1_15")?;
+        let (exp_cp_a, _) = s3.read_i64_vec("step0_cp_argmax_1_15")?;
+        let (exp_s1_h, _) = s3.read_f32_vec("step1_talker_hidden")?;
+        let (exp_s1_act, _) = s3.read_f32_vec("step1_c0_active_logits")?;
+        let (exp_s1_frame, _) = s3.read_i64_vec("step1_frame_codes")?;
+        let (exp_s2_ae, _) = s3.read_f32_vec("step2_c0_active_and_eos_logits")?;
+        let (exp_gen_codes_flat, _) = s3.read_i64_vec("generated_codec_ids")?;
+
+        let g_cfg = Qwen3SamplingConfig {
+            do_sample: false,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            repetition_penalty: rep_pen,
+            subtalker_dosample: false,
+            subtalker_temperature: 0.0,
+            subtalker_top_k: 1,
+            subtalker_top_p: 1.0,
+            min_new_tokens: 2,
+            max_new_tokens,
+            seed: 42,
+            readback_batch_frames: voice_core::DEFAULT_READBACK_BATCH_FRAMES,
+        };
+        let mut trace = Qwen3Stage3Trace::default();
+        let gen_out = model.generate_codes(
+            mode,
+            &target_toks,
+            ref_toks_opt.as_ref(),
+            &golden_xvec_t,
+            if mode == Qwen3CloneMode::Icl {
+                Some(&ref_codes_2d)
+            } else {
+                None
+            },
+            resolved_lid,
+            &g_cfg,
+            Some(&mut trace),
+        )?;
+
+        let stage3_prefill_embeds = compute_float_metrics(&exp_prefill, &trace.prefill_embeds)?;
+        let stage3_trailing_text_hidden =
+            compute_float_metrics(&exp_trailing, &trace.trailing_text_hidden)?;
+        let stage3_step0_talker_hidden =
+            compute_float_metrics(&exp_s0_h, &trace.step0_talker_hidden)?;
+        let stage3_step0_c0_raw_logits =
+            compute_float_metrics(&exp_s0_raw, &trace.step0_c0_raw_logits)?;
+        let stage3_step0_c0_active_logits =
+            compute_float_metrics(&exp_s0_act, &trace.step0_c0_active_logits)?;
+        let stage3_step0_c0_argmax_match = trace.step0_c0_argmax == exp_s0_arg;
+        let stage3_step0_c0_top2_margin_ref = top2_margin(&exp_s0_act);
+        let stage3_step0_cp_hidden_1_15 =
+            compute_float_metrics(&exp_cp_h, &trace.step0_cp_hidden_1_15)?;
+        let stage3_step0_cp_logits_1_15 =
+            compute_float_metrics(&exp_cp_l, &trace.step0_cp_logits_1_15)?;
+        let stage3_step0_cp_argmax_1_15 =
+            compute_token_metrics(&exp_cp_a, &trace.step0_cp_argmax_1_15);
+        let stage3_step1_talker_hidden = trace
+            .step1_talker_hidden
+            .as_ref()
+            .map(|v| compute_float_metrics(&exp_s1_h, v))
+            .transpose()?;
+        let stage3_step1_c0_active_logits = trace
+            .step1_c0_active_logits
+            .as_ref()
+            .map(|v| compute_float_metrics(&exp_s1_act, v))
+            .transpose()?;
+        let stage3_step1_frame_codes = trace
+            .step1_frame_codes
+            .as_ref()
+            .map(|arr| compute_token_metrics(&exp_s1_frame, arr));
+        let stage3_step2_c0_active_and_eos_logits = trace
+            .step2_c0_active_and_eos_logits
+            .as_ref()
+            .map(|v| compute_float_metrics(&exp_s2_ae, v))
+            .transpose()?;
+
+        let got_gen_codes_flat = flatten_codes_16(&gen_out.codec_codes);
+        let stage3_seq_token_metrics =
+            compute_token_metrics(&exp_gen_codes_flat, &got_gen_codes_flat);
+        let stage3_seq_first_divergence_frame = stage3_seq_token_metrics
+            .first_divergence
+            .map(|i| i / QWEN3_NUM_CODE_GROUPS);
+        let stage3_seq_first_divergence_group = stage3_seq_token_metrics
+            .first_divergence
+            .map(|i| i % QWEN3_NUM_CODE_GROUPS);
+
+        // Stage 4: Shared 12Hz decoder & ICL trim formula
+        let (s4_in_flat, s4_in_shape) = s4.read_i64_vec("decode_input_codes")?;
+        let s4_in_codes = unflatten_codes_16(&s4_in_flat, &s4_in_shape)?;
+        let (s4_quant, _) = s4.read_f32_vec("gen_quantizer_decoded")?;
+        let (s4_full_wav, _) = s4.read_f32_vec("decoded_full_waveform_24k")?;
+        let (s4_gen_wav, _) = s4.read_f32_vec("gen_waveform_24k")?;
+        let dec_out = codec.decode_with_latent(&s4_in_codes, true)?;
+        let stage4_gen_quantizer_decoded =
+            compute_float_metrics(&s4_quant, &dec_out.quantizer_decoded)?;
+        let stage4_full_waveform = compute_float_metrics(&s4_full_wav, &dec_out.waveform)?;
+        let trimmed_wav = if mode == Qwen3CloneMode::Icl {
+            let cut = compute_icl_cut_samples(
+                ref_codes_2d.len(),
+                s4_in_codes.len(),
+                dec_out.waveform.len(),
+            );
+            &dec_out.waveform[cut.min(dec_out.waveform.len())..]
+        } else {
+            dec_out.waveform.as_slice()
+        };
+        let stage4_gen_waveform_exact_len = trimmed_wav.len() == s4_gen_wav.len();
+        let stage4_gen_waveform = compute_float_metrics(&s4_gen_wav, trimmed_wav)?;
+
+        // Gate evaluation
+        let mut failed_gates = Vec::new();
+        if stage1_assistant_input_ids.match_rate < 1.0
+            || stage1_role_prefix_ids.match_rate < 1.0
+            || stage1_target_body_ids.match_rate < 1.0
+            || !stage1_language_id_match
+        {
+            failed_gates.push("stage1 target tokenization or language_id mismatch".to_string());
+        }
+        if let Some(m) = &stage1_ref_full_ids {
+            if m.match_rate < 1.0 {
+                failed_gates.push("stage1_ref_full_ids mismatch".to_string());
+            }
+        }
+        if let Some(m) = &stage1_ref_body_ids {
+            if m.match_rate < 1.0 {
+                failed_gates.push("stage1_ref_body_ids mismatch".to_string());
+            }
+        }
+
+        // `audio.rs` uses an FP64 radix-2 FFT whereas PyTorch `torch.stft` runs in FP32.
+        // Near the `1e-5` log floor, d/dx ln(x) = 1/x amplifies ~1e-7 relative FP32 FFT
+        // rounding to ~1.1e-3 on single near-silent high-frequency bins (matching
+        // `torch.stft(float64)` vs `torch.stft(float32)` max_abs=1.19e-3), while overall
+        // mean_abs <= 5.7e-6 and SNR >= 107 dB.
+        let mel_cos_min = if strict { 0.999999 } else { 0.9999 };
+        let mel_snr_min = if strict { 95.0 } else { 60.0 };
+        let mel_mean_err_max = if strict { 2e-5 } else { 2e-4 };
+        let mel_err_max = if strict { 2e-3 } else { 1e-2 };
+        if stage2a_mel.cosine_sim < mel_cos_min
+            || stage2a_mel.max_abs_err > mel_err_max
+            || stage2a_mel.mean_abs_err > mel_mean_err_max
+            || stage2a_mel.snr_db < mel_snr_min
+        {
+            failed_gates.push(format!(
+                "stage2a_mel failed (max_abs={:.6}, mean_abs={:.2e}, cos={:.6}, snr={:.2})",
+                stage2a_mel.max_abs_err,
+                stage2a_mel.mean_abs_err,
+                stage2a_mel.cosine_sim,
+                stage2a_mel.snr_db
+            ));
+        }
+
+        let xvec_cos_min = if strict { 0.99999 } else { 0.9999 };
+        let xvec_err_max = if strict { 2e-3 } else { 1e-2 };
+        let xvec_snr_min = if strict { 70.0 } else { 50.0 };
+        if stage2a_xvector.cosine_sim < xvec_cos_min
+            || stage2a_xvector.max_abs_err > xvec_err_max
+            || stage2a_xvector.snr_db < xvec_snr_min
+        {
+            failed_gates.push(format!(
+                "stage2a_xvector failed (max_abs={:.6}, cos={:.6}, snr={:.2})",
+                stage2a_xvector.max_abs_err, stage2a_xvector.cosine_sim, stage2a_xvector.snr_db
+            ));
+        }
+
+        let s2b_cos_min = if strict { 0.9999 } else { 0.999 };
+        let s2b_code_min = if strict { 0.99 } else { 0.95 };
+        if stage2b_pre_quant_latent.cosine_sim < s2b_cos_min {
+            failed_gates.push(format!(
+                "stage2b_latent cos={:.6} < {s2b_cos_min}",
+                stage2b_pre_quant_latent.cosine_sim
+            ));
+        }
+        if stage2b_ref_codes.match_rate < s2b_code_min {
+            failed_gates.push(format!(
+                "stage2b_ref_codes match={:.4} < {s2b_code_min}",
+                stage2b_ref_codes.match_rate
+            ));
+        }
+
+        let prefill_max = if strict { 1e-4 } else { 1e-3 };
+        if stage3_prefill_embeds.max_abs_err > prefill_max {
+            failed_gates.push(format!(
+                "stage3_prefill_embeds max_abs={:.6} > {prefill_max}",
+                stage3_prefill_embeds.max_abs_err
+            ));
+        }
+        if stage3_trailing_text_hidden.max_abs_err > prefill_max {
+            failed_gates.push(format!(
+                "stage3_trailing_text_hidden max_abs={:.6} > {prefill_max}",
+                stage3_trailing_text_hidden.max_abs_err
+            ));
+        }
+        if !stage3_step0_c0_argmax_match {
+            failed_gates.push(format!(
+                "stage3_step0_c0_argmax got {} != ref {exp_s0_arg} (top2_margin={:.6})",
+                trace.step0_c0_argmax, stage3_step0_c0_top2_margin_ref
+            ));
+        }
+        let cp_min = if strict { 15 } else { 14 };
+        if stage3_step0_cp_argmax_1_15.exact_matches < cp_min {
+            failed_gates.push(format!(
+                "stage3_step0_cp_argmax_1_15 {}/15 < {cp_min}/15",
+                stage3_step0_cp_argmax_1_15.exact_matches
+            ));
+        }
+        if strict {
+            let logit_max = 1e-2;
+            for (label, fm) in [
+                ("stage3_step0_c0_raw_logits", &stage3_step0_c0_raw_logits),
+                ("stage3_step0_c0_active_logits", &stage3_step0_c0_active_logits),
+                ("stage3_step0_cp_logits_1_15", &stage3_step0_cp_logits_1_15),
+            ] {
+                if fm.max_abs_err > logit_max {
+                    failed_gates.push(format!("{label} max_abs={:.6} > {logit_max}", fm.max_abs_err));
+                }
+            }
+            if let Some(m) = &stage3_step1_c0_active_logits {
+                if m.max_abs_err > logit_max {
+                    failed_gates.push(format!(
+                        "stage3_step1_c0_active_logits max_abs={:.6} > {logit_max}",
+                        m.max_abs_err
+                    ));
+                }
+            } else {
+                failed_gates.push("stage3_step1_c0_active_logits missing".to_string());
+            }
+            if let Some(m) = &stage3_step1_frame_codes {
+                if m.exact_matches < 16 {
+                    failed_gates.push(format!(
+                        "stage3_step1_frame_codes {}/16 < 16/16",
+                        m.exact_matches
+                    ));
+                }
+            } else {
+                failed_gates.push("stage3_step1_frame_codes missing".to_string());
+            }
+            if let Some(m) = &stage3_step2_c0_active_and_eos_logits {
+                if m.max_abs_err > logit_max {
+                    failed_gates.push(format!(
+                        "stage3_step2_c0_active_and_eos_logits max_abs={:.6} > {logit_max}",
+                        m.max_abs_err
+                    ));
+                }
+            } else {
+                failed_gates.push("stage3_step2_c0_active_and_eos_logits missing".to_string());
+            }
+            if stage3_seq_token_metrics.match_rate < 1.0
+                || gen_out.codec_codes.len() != ref_gen_frames
+                || gen_out.eos_hit != ref_eos_hit
+            {
+                failed_gates.push(format!(
+                    "stage3_seq mismatch: {}/{} (frames {}/{}, eos {}/{}, first_div={:?})",
+                    stage3_seq_token_metrics.exact_matches,
+                    stage3_seq_token_metrics.total,
+                    gen_out.codec_codes.len(),
+                    ref_gen_frames,
+                    gen_out.eos_hit,
+                    ref_eos_hit,
+                    stage3_seq_first_divergence_frame.map(|f| (f, stage3_seq_first_divergence_group.unwrap_or(0)))
+                ));
+            }
+        }
+
+        if !stage4_gen_waveform_exact_len {
+            failed_gates.push(format!(
+                "stage4_gen_waveform length {} != ref {}",
+                trimmed_wav.len(),
+                s4_gen_wav.len()
+            ));
+        }
+        let s4_corr_min = if strict { 0.9999 } else { 0.999 };
+        let s4_snr_min = if strict { 50.0 } else { 35.0 };
+        // Very quiet greedy-loop clips (e.g., en_xvector RMS -99 dBFS) may hit tiny absolute
+        // float noise that dominates relative SNR despite near-zero max_abs_err.
+        let ref_rms = (s4_gen_wav.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            / s4_gen_wav.len().max(1) as f64)
+            .sqrt();
+        if ref_rms > 1e-3 {
+            if stage4_gen_waveform.pearson_r < s4_corr_min {
+                failed_gates.push(format!(
+                    "stage4_gen_waveform pearson_r {:.6} < {s4_corr_min}",
+                    stage4_gen_waveform.pearson_r
+                ));
+            }
+            if stage4_gen_waveform.snr_db < s4_snr_min {
+                failed_gates.push(format!(
+                    "stage4_gen_waveform snr_db {:.2} < {s4_snr_min}",
+                    stage4_gen_waveform.snr_db
+                ));
+            }
+        } else if stage4_gen_waveform.max_abs_err > if strict { 1e-4 } else { 1e-3 } {
+            failed_gates.push(format!(
+                "stage4_gen_waveform quiet clip max_abs_err {:.6}",
+                stage4_gen_waveform.max_abs_err
+            ));
+        }
+
+        let passed = failed_gates.is_empty();
+        reports.push(Qwen3CaseGoldenReport {
+            case_id: cid.to_string(),
+            mode: mode_str.to_string(),
+            language: lang_str.to_string(),
+            stage1_assistant_input_ids,
+            stage1_role_prefix_ids,
+            stage1_target_body_ids,
+            stage1_language_id_match,
+            stage1_ref_full_ids,
+            stage1_ref_body_ids,
+            stage2a_mel,
+            stage2a_xvector,
+            stage2b_pre_quant_latent,
+            stage2b_ref_codes,
+            stage3_prefill_embeds,
+            stage3_trailing_text_hidden,
+            stage3_step0_talker_hidden,
+            stage3_step0_c0_raw_logits,
+            stage3_step0_c0_active_logits,
+            stage3_step0_c0_argmax_ref: exp_s0_arg,
+            stage3_step0_c0_argmax_got: trace.step0_c0_argmax,
+            stage3_step0_c0_argmax_match,
+            stage3_step0_c0_top2_margin_ref,
+            stage3_step0_cp_hidden_1_15,
+            stage3_step0_cp_logits_1_15,
+            stage3_step0_cp_argmax_1_15,
+            stage3_step1_talker_hidden,
+            stage3_step1_c0_active_logits,
+            stage3_step1_frame_codes,
+            stage3_step2_c0_active_and_eos_logits,
+            stage3_ref_gen_frames: ref_gen_frames,
+            stage3_got_gen_frames: gen_out.codec_codes.len(),
+            stage3_ref_eos_hit: ref_eos_hit,
+            stage3_got_eos_hit: gen_out.eos_hit,
+            stage3_seq_token_metrics,
+            stage3_seq_first_divergence_frame,
+            stage3_seq_first_divergence_group,
+            stage4_gen_quantizer_decoded,
+            stage4_full_waveform,
+            stage4_gen_waveform_exact_len,
+            stage4_gen_waveform,
+            failed_gates,
+            passed,
+        });
+    }
+
+    let all_passed = reports.iter().all(|c| c.passed);
+    Ok(Qwen3GoldenReport {
+        model: "qwen3-tts-0.6b".to_string(),
+        backend: backend_str,
+        strict,
+        fixtures_dir: fixtures_dir.display().to_string(),
+        passed: all_passed,
+        cases: reports,
     })
 }
 

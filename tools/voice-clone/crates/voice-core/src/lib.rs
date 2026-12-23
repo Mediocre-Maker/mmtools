@@ -7,11 +7,13 @@
 pub mod audio;
 pub mod backend;
 pub mod codec_12hz;
+pub mod ecapa_tdnn;
 pub mod error;
 pub mod m5_tts;
 pub mod nn_layers;
 pub mod package;
 pub mod quant;
+pub mod qwen3_tts;
 pub mod safetensors_io;
 pub mod sampling;
 
@@ -23,13 +25,23 @@ pub use backend::{is_cpu_device, resolve_device, BackendChoice, WgpuAdapterMetad
 #[cfg(feature = "wgpu")]
 pub use backend::init_wgpu_device_async;
 pub use codec_12hz::{Codec12Hz, CodecPackageLoader, SHARED_CODEC_12HZ_SHA256};
+pub use ecapa_tdnn::{compute_qwen3_mel_spectrogram, slaney_mel_filterbank, SpeakerEncoder};
 pub use error::{Result, VoiceError};
 pub use m5_tts::{
     resolve_lang_tag, GenerationOutput, GenerationProgress, M5PackageLoader, M5Tts,
 };
 pub use package::{
-    export_chunked_bundle, BundleManifest, ExportedBundleSummary, PackageManifest,
-    ShardLoadProgress, SharedCodecIdentity, MAX_TENSOR_BUFFER_BYTES, PACKAGE_SCHEMA_VERSION,
+    export_chunked_bundle, synthesize_qwen2_tokenizer_json, BundleManifest, ExportedBundleSummary,
+    PackageManifest, ShardLoadProgress, SharedCodecIdentity, MAX_TENSOR_BUFFER_BYTES,
+    PACKAGE_SCHEMA_VERSION,
 };
-pub use quant::{PrecisionPolicy, ShardedQuantEmbedding, WeightFormat, DEFAULT_QUANT_GROUP_SIZE};
+pub use quant::{
+    embed_part_rows_for_dim, PrecisionPolicy, ShardedQuantEmbedding, WeightFormat,
+    DEFAULT_QUANT_GROUP_SIZE, MAX_EMBED_PART_F32_BYTES,
+};
+pub use qwen3_tts::{
+    compute_icl_cut_samples, decode_qwen3_waveform, resolve_qwen3_language, Qwen3CloneMode,
+    Qwen3Config, Qwen3GenerationOutput, Qwen3PackageLoader, Qwen3SamplingConfig,
+    Qwen3Stage3Trace, Qwen3Tts,
+};
 pub use sampling::{SamplingConfig, DEFAULT_READBACK_BATCH_FRAMES};

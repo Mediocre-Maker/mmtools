@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Result, VoiceError};
 use crate::quant::{
-    decode_safetensors_slice_to_f32, decode_tensor, encode_tensor, PrecisionPolicy,
-    PrecisionPolicyDoc, QuantEmbeddingPart, ShardedQuantEmbedding, WeightFormat,
-    DEFAULT_QUANT_GROUP_SIZE, EMBED_PART_ROWS,
+    decode_safetensors_slice_to_f32, decode_tensor, embed_part_rows_for_dim, encode_tensor,
+    PrecisionPolicy, PrecisionPolicyDoc, QuantEmbeddingPart, ShardedQuantEmbedding, WeightFormat,
+    DEFAULT_QUANT_GROUP_SIZE,
 };
 use crate::safetensors_io::{read_file_bytes, sha256_file};
 
@@ -376,7 +376,7 @@ impl WeightSource for StWeightSource<'_> {
             view.dtype(),
             view.shape(),
             view.data(),
-            EMBED_PART_ROWS,
+            embed_part_rows_for_dim(expected[1]),
         )
     }
 
@@ -767,6 +767,21 @@ pub fn resolve_package_dir(dir: &Path, sub_key: &str) -> Result<PathBuf> {
             return Ok(dir.join(sub_dir));
         }
     }
+    if sub_key == "codec" {
+        let nested = dir.join("speech_tokenizer");
+        if nested.join("model.safetensors").exists() {
+            if !dir.join("model.safetensors").exists() {
+                return Ok(nested);
+            }
+            if let Ok(cfg_bytes) = read_file_bytes(&dir.join("config.json")) {
+                if let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes) {
+                    if cfg.get("model_type").and_then(|v| v.as_str()) == Some("qwen3_tts") {
+                        return Ok(nested);
+                    }
+                }
+            }
+        }
+    }
     Ok(dir.to_path_buf())
 }
 
@@ -1096,12 +1111,140 @@ fn is_linear_weight_name(name: &str) -> bool {
         || name.ends_with(".down_proj.weight")
         || name.ends_with(".fc1.weight")
         || name.ends_with(".fc2.weight")
+        || name.ends_with(".linear_fc1.weight")
+        || name.ends_with(".linear_fc2.weight")
         || name.ends_with(".pwconv1.weight")
         || name.ends_with(".pwconv2.weight")
         || name == "projection.weight"
         || name == "codebook0_head.weight"
+        || name == "talker.codec_head.weight"
+        || name == "talker.code_predictor.small_to_mtp_projection.weight"
+        || (name.starts_with("talker.code_predictor.lm_head.") && name.ends_with(".weight"))
         || name == "decoder.pre_transformer.input_proj.weight"
         || name == "decoder.pre_transformer.output_proj.weight"
+}
+
+/// Synthesize a Rust `tokenizers`-compatible `tokenizer.json` from Qwen2-style
+/// `vocab.json`, `merges.txt`, and `tokenizer_config.json` (matching `fix_mistral_regex=True`).
+pub fn synthesize_qwen2_tokenizer_json(
+    vocab_bytes: &[u8],
+    merges_bytes: &[u8],
+    tokenizer_config_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let vocab_val: serde_json::Value = serde_json::from_slice(vocab_bytes)?;
+    if !vocab_val.is_object() {
+        return Err(VoiceError::Tokenizer(
+            "vocab.json root must be a JSON object".to_string(),
+        ));
+    }
+
+    let merges_str = std::str::from_utf8(merges_bytes)
+        .map_err(|e| VoiceError::Tokenizer(format!("merges.txt UTF-8 error: {e}")))?;
+    let mut merges = Vec::new();
+    for line in merges_str.lines() {
+        if line.is_empty() || line.starts_with("#version") {
+            continue;
+        }
+        let Some((a, b)) = line.split_once(' ') else {
+            return Err(VoiceError::Tokenizer(format!(
+                "invalid merges.txt entry: {line:?}"
+            )));
+        };
+        merges.push(serde_json::json!([a, b]));
+    }
+
+    let tok_cfg: serde_json::Value = serde_json::from_slice(tokenizer_config_bytes)?;
+    let mut added_entries: Vec<(u32, serde_json::Value)> = Vec::new();
+    if let Some(decoder_map) = tok_cfg
+        .get("added_tokens_decoder")
+        .and_then(|v| v.as_object())
+    {
+        for (id_str, info) in decoder_map {
+            let id: u32 = id_str.parse().map_err(|e| {
+                VoiceError::Tokenizer(format!("invalid added token id {id_str:?}: {e}"))
+            })?;
+            let content = info
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    VoiceError::Tokenizer(format!("added token {id} missing content"))
+                })?;
+            added_entries.push((
+                id,
+                serde_json::json!({
+                    "id": id,
+                    "content": content,
+                    "single_word": info.get("single_word").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "lstrip": info.get("lstrip").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "rstrip": info.get("rstrip").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "normalized": info.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "special": info.get("special").and_then(|v| v.as_bool()).unwrap_or(false),
+                }),
+            ));
+        }
+        added_entries.sort_by_key(|(id, _)| *id);
+    }
+    let added_tokens: Vec<serde_json::Value> =
+        added_entries.into_iter().map(|(_, v)| v).collect();
+
+    let regex_pattern = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+    let doc = serde_json::json!({
+        "version": "1.0",
+        "truncation": serde_json::Value::Null,
+        "padding": serde_json::Value::Null,
+        "added_tokens": added_tokens,
+        "normalizer": {
+            "type": "NFC"
+        },
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {
+                        "Regex": regex_pattern
+                    },
+                    "behavior": "Isolated",
+                    "invert": false
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": false,
+                    "trim_offsets": true,
+                    "use_regex": false
+                }
+            ]
+        },
+        "post_processor": {
+            "type": "ByteLevel",
+            "add_prefix_space": true,
+            "trim_offsets": false,
+            "use_regex": true
+        },
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": true,
+            "trim_offsets": true,
+            "use_regex": true
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": serde_json::Value::Null,
+            "unk_token": serde_json::Value::Null,
+            "continuing_subword_prefix": "",
+            "end_of_word_suffix": "",
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": vocab_val,
+            "merges": merges
+        }
+    });
+    let out = serde_json::to_vec(&doc)?;
+    let _ = tokenizers::Tokenizer::from_bytes(&out)
+        .map_err(|e| VoiceError::Tokenizer(format!("synthesized Qwen2 tokenizer invalid: {e}")))?;
+    Ok(out)
 }
 
 fn split_embedding_entries(
@@ -1128,12 +1271,13 @@ fn split_embedding_entries(
         }
     };
     let row_src_bytes = dim * src_elem_bytes;
+    let part_rows = embed_part_rows_for_dim(dim);
 
-    let mut entries = Vec::with_capacity(total_rows.div_ceil(EMBED_PART_ROWS));
+    let mut entries = Vec::with_capacity(total_rows.div_ceil(part_rows));
     let mut row_offset = 0usize;
     let mut part_index = 0usize;
     while row_offset < total_rows {
-        let num_rows = (total_rows - row_offset).min(EMBED_PART_ROWS);
+        let num_rows = (total_rows - row_offset).min(part_rows);
         let src_slice =
             &raw_data[row_offset * row_src_bytes..(row_offset + num_rows) * row_src_bytes];
         let vals = decode_safetensors_slice_to_f32(src_dtype, src_slice, base_name)?;
@@ -1313,7 +1457,11 @@ pub fn export_chunked_bundle(
         0
     };
 
-    // 1. Build LM chunked sub-package (never allocates full FP32 `text_embeddings`).
+    // 1. Detect model family (`qwen3_tts` vs `m5_tts`) and build LM chunked sub-package.
+    let raw_cfg_bytes = read_file_bytes(&model_dir.join("config.json"))?;
+    let raw_cfg_val: serde_json::Value = serde_json::from_slice(&raw_cfg_bytes)?;
+    let is_qwen3 = raw_cfg_val.get("model_type").and_then(|v| v.as_str()) == Some("qwen3_tts");
+
     let lm_bytes = read_file_bytes(&model_dir.join("model.safetensors"))?;
     let lm_st = SafeTensors::deserialize(&lm_bytes)
         .map_err(|e| VoiceError::Safetensors(e.to_string()))?;
@@ -1326,7 +1474,9 @@ pub fn export_chunked_bundle(
             .tensor(&name)
             .map_err(|e| VoiceError::Safetensors(format!("{name}: {e}")))?;
         let shape = view.shape().to_vec();
-        if name == "text_embeddings.weight" || name == "audio_embeddings.weight" {
+        if (!is_qwen3 && (name == "text_embeddings.weight" || name == "audio_embeddings.weight"))
+            || (is_qwen3 && name == "talker.model.text_embedding.weight")
+        {
             let mut parts = split_embedding_entries(
                 &name,
                 view.dtype(),
@@ -1336,7 +1486,7 @@ pub fn export_chunked_bundle(
                 effective_group,
             )?;
             lm_entries.append(&mut parts);
-        } else if name == "audio_head" {
+        } else if !is_qwen3 && name == "audio_head" {
             // Split `[15, 512, 2051]` into 15 independent `[512, 2051]` slices (`4.01 MiB` F32 each).
             let vals = decode_safetensors_slice_to_f32(view.dtype(), view.data(), &name)?;
             let [num_cb, h, v] = [shape[0], shape[1], shape[2]];
@@ -1385,10 +1535,15 @@ pub fn export_chunked_bundle(
     drop(lm_bytes);
 
     let lm_dir_out = out_dir.join("lm");
+    let (pkg_kind, model_id) = if is_qwen3 {
+        ("qwen3-tts-lm", "Qwen/Qwen3-TTS-12Hz-0.6B-Base")
+    } else {
+        ("m5-tts-lm", "ASLP-lab/M5-TTS-50M-VoiceClone")
+    };
     let (lm_manifest, lm_manifest_path) = write_package_dir(
         &lm_dir_out,
-        "m5-tts-lm",
-        "ASLP-lab/M5-TTS-50M-VoiceClone",
+        pkg_kind,
+        model_id,
         dtype,
         effective_group,
         shard_target_bytes,
@@ -1397,17 +1552,47 @@ pub fn export_chunked_bundle(
         lm_entries,
     )?;
     copy_if_exists(&model_dir.join("config.json"), &lm_dir_out.join("config.json"))?;
-    copy_if_exists(
-        &model_dir.join("conditioning.json"),
-        &lm_dir_out.join("conditioning.json"),
-    )?;
-    copy_if_exists(
-        &model_dir.join("tokenizer").join("tokenizer.json"),
-        &lm_dir_out.join("tokenizer").join("tokenizer.json"),
-    )?;
+    if is_qwen3 {
+        copy_if_exists(
+            &model_dir.join("generation_config.json"),
+            &lm_dir_out.join("generation_config.json"),
+        )?;
+        let dst_tok = lm_dir_out.join("tokenizer").join("tokenizer.json");
+        if model_dir.join("tokenizer").join("tokenizer.json").exists() {
+            copy_if_exists(&model_dir.join("tokenizer").join("tokenizer.json"), &dst_tok)?;
+        } else if model_dir.join("tokenizer.json").exists() {
+            copy_if_exists(&model_dir.join("tokenizer.json"), &dst_tok)?;
+        } else {
+            let vocab_bytes = read_file_bytes(&model_dir.join("vocab.json"))?;
+            let merges_bytes = read_file_bytes(&model_dir.join("merges.txt"))?;
+            let tok_cfg_bytes = read_file_bytes(&model_dir.join("tokenizer_config.json"))?;
+            let tok_json =
+                synthesize_qwen2_tokenizer_json(&vocab_bytes, &merges_bytes, &tok_cfg_bytes)?;
+            if let Some(parent) = dst_tok.parent() {
+                std::fs::create_dir_all(parent).map_err(|source| VoiceError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+            std::fs::write(&dst_tok, tok_json).map_err(|source| VoiceError::Io {
+                path: dst_tok,
+                source,
+            })?;
+        }
+    } else {
+        copy_if_exists(
+            &model_dir.join("conditioning.json"),
+            &lm_dir_out.join("conditioning.json"),
+        )?;
+        copy_if_exists(
+            &model_dir.join("tokenizer").join("tokenizer.json"),
+            &lm_dir_out.join("tokenizer").join("tokenizer.json"),
+        )?;
+    }
 
     // 2. Build shared 12Hz codec chunked sub-package with pre-normalized RVQ codebooks & tiled convs.
-    let codec_ckpt_path = codec_dir.join("model.safetensors");
+    let resolved_codec_dir = resolve_package_dir(codec_dir, "codec")?;
+    let codec_ckpt_path = resolved_codec_dir.join("model.safetensors");
     let source_codec_sha256 = sha256_file(&codec_ckpt_path)?;
     let shared_identity = SharedCodecIdentity::for_package(
         expected_shared_codec_sha256,
@@ -1564,7 +1749,10 @@ pub fn export_chunked_bundle(
         Some(shared_identity.clone()),
         codec_entries,
     )?;
-    copy_if_exists(&codec_dir.join("config.json"), &codec_dir_out.join("config.json"))?;
+    copy_if_exists(
+        &resolved_codec_dir.join("config.json"),
+        &codec_dir_out.join("config.json"),
+    )?;
 
     let max_tensor_buffer_bytes = lm_manifest
         .max_tensor_buffer_bytes

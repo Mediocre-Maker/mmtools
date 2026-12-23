@@ -405,7 +405,7 @@ pub struct WaveformComparisonReport {
 }
 
 /// Pure-Rust iterative radix-2 Cooley-Tukey FFT (requires power-of-two length).
-fn fft_radix2_in_place(re: &mut [f64], im: &mut [f64]) {
+pub(crate) fn fft_radix2_in_place(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);
     let mut j = 0usize;
@@ -448,7 +448,7 @@ fn fft_radix2_in_place(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
-fn hann_window(n: usize) -> Vec<f64> {
+pub(crate) fn hann_window(n: usize) -> Vec<f64> {
     (0..n)
         .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos())
         .collect()
