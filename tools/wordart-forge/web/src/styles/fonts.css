@@ -1,0 +1,53 @@
+/* Self-contained offline WOFF2 display font subsets for WordArt Forge.
+   Internal family names (WF <Face> <Script>) comply with SIL OFL-1.1 RFN rules. */
+
+@font-face {
+  font-family: "MM Galmuri";
+  src: url("../fonts/mm-galmuri11-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "MM Galmuri KO";
+  src: url("../fonts/mm-galmuri11-ko.woff2") format("woff2");
+  font-weight: 400;
+  font-display: block;
+}
+
+/* Korean display fonts */
+@font-face { font-family: "WF Bubble KO"; src: url("../fonts/wf-bubble-ko.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Heavy KO"; src: url("../fonts/wf-heavy-ko.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Brush KO"; src: url("../fonts/wf-brush-ko.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Slash KO"; src: url("../fonts/wf-slash-ko.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Serif KO"; src: url("../fonts/wf-serif-ko.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Italic KO"; src: url("../fonts/wf-italic-ko.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Sign KO"; src: url("../fonts/wf-sign-ko.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+
+/* Latin / English display fonts */
+@font-face { font-family: "WF Bubble EN"; src: url("../fonts/wf-bubble-en.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Heavy EN"; src: url("../fonts/wf-heavy-en.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Brush EN"; src: url("../fonts/wf-brush-en.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Slash EN"; src: url("../fonts/wf-slash-en.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Serif EN"; src: url("../fonts/wf-serif-en.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Italic EN"; src: url("../fonts/wf-italic-en.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Sign EN"; src: url("../fonts/wf-sign-en.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Pixel EN"; src: url("../fonts/wf-pixel-en.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+
+/* Japanese display fonts */
+@font-face { font-family: "WF Mochiy JA"; src: url("../fonts/wf-mochiypop-ja.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Heavy JA"; src: url("../fonts/wf-heavy-ja.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Brush JA"; src: url("../fonts/wf-brush-ja.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Slash JA"; src: url("../fonts/wf-slash-ja.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Serif JA"; src: url("../fonts/wf-serif-ja.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Italic JA"; src: url("../fonts/wf-italic-ja.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+
+/* Shared Japanese + Chinese pixel font */
+@font-face { font-family: "WF Pixel JAZH"; src: url("../fonts/wf-dotgothic-jazh.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+
+/* Simplified Chinese display fonts */
+@font-face { font-family: "WF KuaiLe ZH"; src: url("../fonts/wf-zcoolkuaile-zh.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Heavy ZH"; src: url("../fonts/wf-heavy-zh.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Brush ZH"; src: url("../fonts/wf-brush-zh.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Slash ZH"; src: url("../fonts/wf-slash-zh.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Serif ZH"; src: url("../fonts/wf-serif-zh.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "WF Italic ZH"; src: url("../fonts/wf-italic-zh.woff2") format("woff2"); font-weight: 400; font-display: swap; }

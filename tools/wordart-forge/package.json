@@ -1,0 +1,42 @@
+{
+  "name": "wordart-forge",
+  "version": "0.1.0",
+  "description": "Deterministic scrapbook SVG WordArt engine, agent-friendly CLI, and offline static web studio.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "wordart-forge": "./dist/cli/bin.js"
+  },
+  "exports": {
+    ".": "./dist/core/index.js",
+    "./browser": "./dist/browser/trace.js"
+  },
+  "files": [
+    "dist",
+    "assets/fonts",
+    "README.md",
+    "README.ko.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:cli": "tsc -p tsconfig.build.json && chmod +x dist/cli/bin.js",
+    "build:web": "vite build",
+    "build": "npm run typecheck && npm run build:cli && npm run build:web",
+    "test": "npm run build:cli && rm -rf .test-dist && tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js",
+    "e2e": "node tests/e2e-verify.mjs"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "playwright-core": "^1.51.1",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}
