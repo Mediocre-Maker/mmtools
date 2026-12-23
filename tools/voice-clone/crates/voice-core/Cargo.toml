@@ -11,7 +11,7 @@ default = ["cpu"]
 cpu = ["flex"]
 flex = ["burn/flex", "burn/simd"]
 ndarray = ["burn/ndarray", "burn/simd"]
-wgpu = ["burn/wgpu"]
+wgpu = ["burn/wgpu", "burn/fusion"]
 
 [dependencies]
 burn = { workspace = true }

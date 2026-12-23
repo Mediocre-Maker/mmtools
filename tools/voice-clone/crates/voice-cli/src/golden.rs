@@ -315,6 +315,7 @@ pub fn run_verify_golden(
             min_frames,
             max_frames,
             max_silence_frames: None,
+            readback_batch_frames: voice_core::DEFAULT_READBACK_BATCH_FRAMES,
         };
         let mut trace = Stage3Trace::default();
         let gen_out = lm.generate_codes(&ref_prompt_ids, &ref_codes_2d, &g_cfg, Some(&mut trace))?;

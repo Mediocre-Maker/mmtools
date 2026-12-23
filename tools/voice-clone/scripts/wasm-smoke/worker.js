@@ -1,5 +1,10 @@
 import init, * as voiceWasm from "/pkg/voice_wasm.js";
-import { loadVoiceCloneBundle, synthesizeWithTelemetry } from "/js/loader.js";
+import {
+  isSynthesisCancelled,
+  loadVoiceCloneBundle,
+  requestEngineCancel,
+  synthesizeWithTelemetry,
+} from "/js/loader.js";
 
 const PROMPTS = {
   en: {
@@ -20,11 +25,22 @@ const PROMPTS = {
   },
 };
 
+let activeLoaded = null;
+
 self.onmessage = async (event) => {
   const msg = event.data || {};
+  if (msg.type === "cancel") {
+    requestEngineCancel(activeLoaded);
+    return;
+  }
   if (msg.type !== "run") {
     return;
   }
+  const synthesisStages = [];
+  const cancelAfterFrames =
+    typeof msg.cancelAfterFrames === "number" && msg.cancelAfterFrames > 0
+      ? msg.cancelAfterFrames
+      : 0;
   try {
     self.postMessage({ type: "status", message: "initializing wasm module" });
     await init();
@@ -40,6 +56,7 @@ self.onmessage = async (event) => {
         self.postMessage({ type: "progress", progress: p });
       },
     });
+    activeLoaded = loaded;
 
     self.postMessage({
       type: "status",
@@ -52,22 +69,40 @@ self.onmessage = async (event) => {
     const refWavBytes = new Uint8Array(await refResp.arrayBuffer());
 
     self.postMessage({ type: "status", message: "synthesizing speech" });
+    const options = {
+      lang: prompt.langTag,
+      greedy: Boolean(msg.greedy),
+      temperature:
+        typeof msg.temperature === "number" ? msg.temperature : 0.9,
+      topK: typeof msg.topK === "number" ? msg.topK : 10,
+      seed: Number(msg.seed || 42),
+      minFrames: 6,
+      maxFrames: typeof msg.maxFrames === "number" ? msg.maxFrames : 400,
+      trimRefSilence: true,
+    };
+    if (typeof msg.batchFrames === "number" && msg.batchFrames > 0) {
+      options.batchFrames = msg.batchFrames;
+    }
+
     const { wavBytes, telemetry } = await synthesizeWithTelemetry(loaded, {
       refWavBytes,
       refText: prompt.refText,
       targetText: prompt.targetText,
-      options: {
-        lang: prompt.langTag,
-        greedy: Boolean(msg.greedy),
-        temperature: 0.9,
-        topk: 10,
-        seed: Number(msg.seed || 42),
-        minFrames: 6,
-        maxFrames: 400,
-        trimRefSilence: true,
+      options,
+      onProgress: (stageEv) => {
+        synthesisStages.push(stageEv);
+        self.postMessage({ type: "synth_progress", progress: stageEv });
+        if (
+          cancelAfterFrames > 0 &&
+          stageEv.stage === "generating" &&
+          stageEv.framesGenerated >= cancelAfterFrames
+        ) {
+          requestEngineCancel(loaded);
+        }
       },
     });
 
+    telemetry.synthesisStages = synthesisStages;
     self.postMessage(
       {
         type: "done",
@@ -77,9 +112,20 @@ self.onmessage = async (event) => {
       [wavBytes.buffer]
     );
   } catch (err) {
+    if (isSynthesisCancelled(err)) {
+      self.postMessage({
+        type: "cancelled",
+        loadStats: activeLoaded ? activeLoaded.loadStats : null,
+        synthesisStages,
+        error: err && err.message ? String(err.message) : String(err),
+      });
+      return;
+    }
     self.postMessage({
       type: "error",
       error: err && err.stack ? String(err.stack) : String(err),
     });
+  } finally {
+    activeLoaded = null;
   }
 };

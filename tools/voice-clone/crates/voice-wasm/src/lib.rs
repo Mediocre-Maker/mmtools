@@ -5,11 +5,16 @@
 //! `push_lm_shard`), and async WAV synthesis returning a zero-copy `Uint8Array`
 //! plus structured telemetry.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use voice_core::codec_12hz::SHARED_CODEC_12HZ_SHA256;
-pub use voice_core::{HOP_LENGTH, MAX_TENSOR_BUFFER_BYTES, SAMPLE_RATE};
+pub use voice_core::{
+    DEFAULT_READBACK_BATCH_FRAMES, HOP_LENGTH, MAX_TENSOR_BUFFER_BYTES, SAMPLE_RATE,
+};
+
+/// Canonical error prefix emitted when synthesis stops due to cooperative cancellation.
+pub const SYNTHESIS_CANCELLED_CODE: &str = "SYNTHESIS_CANCELLED";
 
 /// Minimum WebGPU buffer size / storage binding size required by the tiled Q4/Q8/F16 packages.
 pub const MIN_REQUIRED_GPU_BUFFER_BYTES: u64 = 18 * 1024 * 1024;
@@ -61,7 +66,30 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// JSON synthesis options passed to `WasmVoiceEngine::synthesize_wav`.
+fn default_max_frames() -> usize {
+    400
+}
+
+fn default_readback_batch_frames() -> usize {
+    DEFAULT_READBACK_BATCH_FRAMES
+}
+
+fn deserialize_optional_max_frames<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<usize>::deserialize(deserializer)?.unwrap_or_else(default_max_frames))
+}
+
+fn deserialize_optional_batch_frames<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<usize>::deserialize(deserializer)?.unwrap_or_else(default_readback_batch_frames))
+}
+
+/// JSON synthesis options passed to `WasmVoiceEngine::synthesize_wav` and
+/// `WasmVoiceEngine::synthesize_wav_with_callbacks`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WasmSynthOptions {
@@ -69,11 +97,28 @@ pub struct WasmSynthOptions {
     pub accent: String,
     pub greedy: bool,
     pub temperature: f32,
+    #[serde(alias = "topK", alias = "top_k")]
     pub topk: usize,
     pub seed: u64,
+    #[serde(alias = "min_frames")]
     pub min_frames: usize,
+    #[serde(
+        default = "default_max_frames",
+        alias = "max_frames",
+        deserialize_with = "deserialize_optional_max_frames"
+    )]
     pub max_frames: usize,
+    #[serde(alias = "max_silence_frames")]
     pub max_silence_frames: Option<usize>,
+    #[serde(
+        default = "default_readback_batch_frames",
+        alias = "batchFrames",
+        alias = "batch_frames",
+        alias = "readback_batch_frames",
+        deserialize_with = "deserialize_optional_batch_frames"
+    )]
+    pub readback_batch_frames: usize,
+    #[serde(alias = "trim_ref_silence")]
     pub trim_ref_silence: bool,
 }
 
@@ -87,11 +132,29 @@ impl Default for WasmSynthOptions {
             topk: 10,
             seed: 42,
             min_frames: 6,
-            max_frames: 400,
+            max_frames: default_max_frames(),
             max_silence_frames: None,
+            readback_batch_frames: DEFAULT_READBACK_BATCH_FRAMES,
             trim_ref_silence: true,
         }
     }
+}
+
+/// Validate user-supplied synthesis options prior to running inference.
+pub fn validate_synth_options(opts: &WasmSynthOptions) -> Result<(), String> {
+    if !opts.temperature.is_finite() || !(0.0..=5.0).contains(&opts.temperature) {
+        return Err(format!(
+            "temperature must be finite and within 0.0..=5.0 (got {})",
+            opts.temperature
+        ));
+    }
+    if opts.topk == 0 {
+        return Err("topK must be >= 1".to_string());
+    }
+    if opts.max_frames == 0 {
+        return Err("maxFrames must be >= 1".to_string());
+    }
+    Ok(())
 }
 
 /// Serializable adapter diagnostics returned in `runtime_info()` and synthesis telemetry.
@@ -119,7 +182,7 @@ pub struct WasmRuntimeInfo {
     pub shared_codec_12hz_sha256: String,
 }
 
-/// Per-synthesis metrics emitted by `WasmVoiceEngine::synthesize_wav`.
+/// Per-synthesis metrics emitted by `WasmVoiceEngine::synthesize_wav*`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WasmSynthMetrics {
@@ -127,8 +190,16 @@ pub struct WasmSynthMetrics {
     pub lang: String,
     pub ref_frames: usize,
     pub frames: usize,
+    pub frames_generated: usize,
     pub eos_hit: bool,
     pub silence_guard_triggered: bool,
+    pub lm_readbacks: usize,
+    pub lm_batch_frames: usize,
+    pub greedy: bool,
+    pub temperature: f32,
+    pub top_k: usize,
+    pub seed: u64,
+    pub max_frames: usize,
     pub encode_ms: f64,
     pub lm_ms: f64,
     pub decode_ms: f64,
@@ -150,6 +221,7 @@ pub struct WasmSynthMetrics {
 #[cfg(target_arch = "wasm32")]
 mod wasm_bindings {
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use js_sys::{Object, Reflect, Uint8Array};
     use voice_core::backend::{init_wgpu_device_async, resolve_device, BackendChoice, WgpuAdapterMetadata};
@@ -158,7 +230,7 @@ mod wasm_bindings {
     use voice_core::package::PackageManifest;
     use voice_core::{
         compute_audio_metrics, encode_wav_pcm16_bytes, read_wav_mono_24k_from_bytes,
-        resolve_lang_tag, SamplingConfig,
+        resolve_lang_tag, SamplingConfig, VoiceError,
     };
     use wasm_bindgen::prelude::*;
 
@@ -216,6 +288,81 @@ mod wasm_bindings {
 
     fn js_err(msg: impl Into<String>) -> JsValue {
         JsValue::from_str(&msg.into())
+    }
+
+    fn js_abort_error() -> JsValue {
+        let err = js_sys::Error::new(&format!("{SYNTHESIS_CANCELLED_CODE}: synthesis cancelled"));
+        err.set_name("AbortError");
+        err.into()
+    }
+
+    fn try_message_channel_yield() -> Option<js_sys::Promise> {
+        let global = js_sys::global();
+        let mc_ctor = Reflect::get(&global, &JsValue::from_str("MessageChannel"))
+            .ok()?
+            .dyn_into::<js_sys::Function>()
+            .ok()?;
+        let channel = Reflect::construct(&mc_ctor, &js_sys::Array::new()).ok()?;
+        let port1 = Reflect::get(&channel, &JsValue::from_str("port1")).ok()?;
+        let port2 = Reflect::get(&channel, &JsValue::from_str("port2")).ok()?;
+        let post = Reflect::get(&port2, &JsValue::from_str("postMessage"))
+            .ok()?
+            .dyn_into::<js_sys::Function>()
+            .ok()?;
+        let close1 = Reflect::get(&port1, &JsValue::from_str("close"))
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+        let close2 = Reflect::get(&port2, &JsValue::from_str("close"))
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+        let p = js_sys::Promise::new(&mut |resolve, _reject| {
+            let p1 = port1.clone();
+            let p2 = port2.clone();
+            let c1 = close1.clone();
+            let c2 = close2.clone();
+            let cb = Closure::once_into_js(move || {
+                let _ = Reflect::set(&p1, &JsValue::from_str("onmessage"), &JsValue::NULL);
+                if let Some(f) = c1 {
+                    let _ = f.call0(&p1);
+                }
+                if let Some(f) = c2 {
+                    let _ = f.call0(&p2);
+                }
+                let _ = resolve.call0(&JsValue::UNDEFINED);
+            });
+            let _ = Reflect::set(&port1, &JsValue::from_str("onmessage"), &cb);
+            let _ = post.call1(&port2, &JsValue::UNDEFINED);
+        });
+        Some(p)
+    }
+
+    async fn yield_macrotask_js() {
+        let promise = try_message_channel_yield()
+            .unwrap_or_else(|| js_sys::Promise::resolve(&JsValue::UNDEFINED));
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    }
+
+    fn emit_stage_progress(callback: Option<&js_sys::Function>, payload: &Object) {
+        if let Some(cb) = callback {
+            let _ = cb.call1(&JsValue::NULL, payload);
+        }
+    }
+
+    fn should_cancel_now(
+        cancel_flag: &AtomicBool,
+        callback: Option<&js_sys::Function>,
+    ) -> bool {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        if let Some(cb) = callback {
+            if let Ok(val) = cb.call0(&JsValue::NULL) {
+                if val.is_truthy() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn to_js_json<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
@@ -306,6 +453,7 @@ mod wasm_bindings {
         lm_loader: Option<M5PackageLoader>,
         codec: Option<Codec12Hz>,
         lm: Option<M5Tts>,
+        cancel_flag: AtomicBool,
     }
 
     #[wasm_bindgen]
@@ -325,6 +473,7 @@ mod wasm_bindings {
                     lm_loader: None,
                     codec: None,
                     lm: None,
+                    cancel_flag: AtomicBool::new(false),
                 }),
                 RequestedBackend::WebGpu => {
                     let meta = try_get_or_init_wgpu().await.map_err(js_err)?;
@@ -337,6 +486,7 @@ mod wasm_bindings {
                         lm_loader: None,
                         codec: None,
                         lm: None,
+                        cancel_flag: AtomicBool::new(false),
                     })
                 }
                 RequestedBackend::Auto => match try_get_or_init_wgpu().await {
@@ -349,6 +499,7 @@ mod wasm_bindings {
                         lm_loader: None,
                         codec: None,
                         lm: None,
+                        cancel_flag: AtomicBool::new(false),
                     }),
                     Err(reason) => Ok(Self {
                         choice: BackendChoice::Cpu,
@@ -359,9 +510,25 @@ mod wasm_bindings {
                         lm_loader: None,
                         codec: None,
                         lm: None,
+                        cancel_flag: AtomicBool::new(false),
                     }),
                 },
             }
+        }
+
+        /// Signal cooperative cancellation to an in-flight synthesis call (`&self`-safe).
+        pub fn request_cancel(&self) {
+            self.cancel_flag.store(true, Ordering::Relaxed);
+        }
+
+        /// Clear any pending cooperative cancellation flag.
+        pub fn clear_cancel(&self) {
+            self.cancel_flag.store(false, Ordering::Relaxed);
+        }
+
+        /// Check whether cooperative cancellation has been requested.
+        pub fn is_cancel_requested(&self) -> bool {
+            self.cancel_flag.load(Ordering::Relaxed)
         }
 
         /// Active backend label (`"webgpu"` or `"cpu"`).
@@ -504,14 +671,18 @@ mod wasm_bindings {
             Ok(out.into())
         }
 
-        /// Run full async encode -> AR LM -> decode synthesis and return `{ wavBytes, metrics }`.
-        pub async fn synthesize_wav(
+        /// Run full async encode -> AR LM -> decode synthesis with stage progress callbacks
+        /// and cooperative cancellation, returning `{ wavBytes, metrics }`.
+        pub async fn synthesize_wav_with_callbacks(
             &self,
             ref_wav_bytes: &[u8],
             ref_text: &str,
             target_text: &str,
             options_json: &str,
+            on_progress: Option<js_sys::Function>,
+            should_cancel: Option<js_sys::Function>,
         ) -> Result<JsValue, JsValue> {
+            self.clear_cancel();
             let codec = self
                 .codec
                 .as_ref()
@@ -523,6 +694,7 @@ mod wasm_bindings {
                 serde_json::from_str(options_json)
                     .map_err(|e| js_err(format!("invalid synthesis options: {e}")))?
             };
+            validate_synth_options(&opts).map_err(js_err)?;
 
             let mut peak_wasm = wasm_memory_bytes();
             let lang_tag =
@@ -535,6 +707,18 @@ mod wasm_bindings {
             )
             .map_err(|e| js_err(e.to_string()))?;
 
+            if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
+                self.clear_cancel();
+                return Err(js_abort_error());
+            }
+
+            let enc_ev = Object::new();
+            let _ = Reflect::set(&enc_ev, &JsValue::from_str("stage"), &JsValue::from_str("encoding"));
+            let _ = Reflect::set(&enc_ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(0.0));
+            let _ = Reflect::set(&enc_ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(opts.max_frames as f64));
+            let _ = Reflect::set(&enc_ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(peak_wasm as f64));
+            emit_stage_progress(on_progress.as_ref(), &enc_ev);
+
             let t0 = now_ms();
             let ref_codes = codec
                 .encode_async(&ref_wav)
@@ -543,6 +727,11 @@ mod wasm_bindings {
             drop(ref_wav);
             let encode_ms = now_ms() - t0;
             peak_wasm = peak_wasm.max(wasm_memory_bytes());
+
+            if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
+                self.clear_cancel();
+                return Err(js_abort_error());
+            }
 
             let prompt_ids = lm
                 .tokenize_prompt(ref_text, target_text, &lang_tag, &opts.accent)
@@ -555,15 +744,75 @@ mod wasm_bindings {
                 min_frames: opts.min_frames,
                 max_frames: opts.max_frames,
                 max_silence_frames: opts.max_silence_frames,
+                readback_batch_frames: opts.readback_batch_frames.max(1),
             };
+            let effective_temp = if opts.greedy { 0.0 } else { opts.temperature };
+            let ref_frames = ref_codes.len();
+            let is_cpu = self.choice == BackendChoice::Cpu;
 
             let t1 = now_ms();
-            let gen = lm
-                .generate_codes_async(&prompt_ids, &ref_codes, &sample_cfg)
-                .await
-                .map_err(|e| js_err(format!("LM generation failed: {e}")))?;
+            let gen_res = lm
+                .generate_codes_with_callbacks_async(
+                    &prompt_ids,
+                    &ref_codes,
+                    &sample_cfg,
+                    |prog| {
+                        let mem = wasm_memory_bytes();
+                        peak_wasm = peak_wasm.max(mem);
+                        let ev = Object::new();
+                        let _ = Reflect::set(&ev, &JsValue::from_str("stage"), &JsValue::from_str("generating"));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(prog.frames_generated as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(prog.max_frames as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("batchFrames"), &JsValue::from_f64(prog.batch_frames as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(prog.lm_readbacks as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(prog.eos_hit));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("silenceGuardTriggered"), &JsValue::from_bool(prog.silence_guard_triggered));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("elapsedLmMs"), &JsValue::from_f64(round_2(now_ms() - t1)));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
+                        emit_stage_progress(on_progress.as_ref(), &ev);
+                    },
+                    || {
+                        let cancel_cb = should_cancel.as_ref();
+                        let cancel_flag = &self.cancel_flag;
+                        async move {
+                            if is_cpu {
+                                yield_macrotask_js().await;
+                            }
+                            if should_cancel_now(cancel_flag, cancel_cb) {
+                                Err(VoiceError::Cancelled)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    },
+                )
+                .await;
+            let gen = match gen_res {
+                Ok(g) => g,
+                Err(VoiceError::Cancelled) => {
+                    self.clear_cancel();
+                    return Err(js_abort_error());
+                }
+                Err(e) => return Err(js_err(format!("LM generation failed: {e}"))),
+            };
             let lm_ms = now_ms() - t1;
             peak_wasm = peak_wasm.max(wasm_memory_bytes());
+
+            if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
+                self.clear_cancel();
+                return Err(js_abort_error());
+            }
+
+            let dec_ev = Object::new();
+            let _ = Reflect::set(&dec_ev, &JsValue::from_str("stage"), &JsValue::from_str("decoding"));
+            let _ = Reflect::set(&dec_ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(gen.codec_codes.len() as f64));
+            let _ = Reflect::set(&dec_ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(opts.max_frames as f64));
+            let _ = Reflect::set(&dec_ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
+            let _ = Reflect::set(&dec_ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(gen.lm_readbacks as f64));
+            let _ = Reflect::set(&dec_ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(gen.eos_hit));
+            let _ = Reflect::set(&dec_ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(peak_wasm as f64));
+            emit_stage_progress(on_progress.as_ref(), &dec_ev);
 
             let t2 = now_ms();
             let wav_samples = codec
@@ -590,10 +839,18 @@ mod wasm_bindings {
             let metrics = WasmSynthMetrics {
                 backend: self.backend(),
                 lang: lang_tag,
-                ref_frames: ref_codes.len(),
+                ref_frames,
                 frames: gen.codec_codes.len(),
+                frames_generated: gen.codec_codes.len(),
                 eos_hit: gen.eos_hit,
                 silence_guard_triggered: gen.silence_guard_triggered,
+                lm_readbacks: gen.lm_readbacks,
+                lm_batch_frames: gen.lm_batch_frames,
+                greedy: opts.greedy,
+                temperature: effective_temp,
+                top_k: opts.topk,
+                seed: opts.seed,
+                max_frames: opts.max_frames,
                 encode_ms: round_2(encode_ms),
                 lm_ms: round_2(lm_ms),
                 decode_ms: round_2(decode_ms),
@@ -619,6 +876,25 @@ mod wasm_bindings {
             Reflect::set(&result, &JsValue::from_str("wavBytes"), &js_wav)?;
             Reflect::set(&result, &JsValue::from_str("metrics"), &to_js_json(&metrics)?)?;
             Ok(result.into())
+        }
+
+        /// Run full async encode -> AR LM -> decode synthesis and return `{ wavBytes, metrics }`.
+        pub async fn synthesize_wav(
+            &self,
+            ref_wav_bytes: &[u8],
+            ref_text: &str,
+            target_text: &str,
+            options_json: &str,
+        ) -> Result<JsValue, JsValue> {
+            self.synthesize_wav_with_callbacks(
+                ref_wav_bytes,
+                ref_text,
+                target_text,
+                options_json,
+                None,
+                None,
+            )
+            .await
         }
     }
 }
@@ -651,6 +927,47 @@ mod tests {
         assert!(!opts.greedy);
         assert_eq!(opts.seed, 42);
         assert_eq!(opts.topk, 10);
+        assert_eq!(opts.max_frames, 400);
+        assert_eq!(opts.readback_batch_frames, DEFAULT_READBACK_BATCH_FRAMES);
         assert!(opts.trim_ref_silence);
+        assert!(validate_synth_options(&opts).is_ok());
+    }
+
+    #[test]
+    fn synth_options_accept_camel_and_snake_aliases_and_validate() {
+        let o1: WasmSynthOptions = serde_json::from_str(
+            r#"{"temperature":0.7,"top_k":20,"seed":7,"max_frames":null,"batchFrames":16}"#,
+        )
+        .unwrap();
+        assert_eq!(o1.temperature, 0.7);
+        assert_eq!(o1.topk, 20);
+        assert_eq!(o1.seed, 7);
+        assert_eq!(o1.max_frames, 400);
+        assert_eq!(o1.readback_batch_frames, 16);
+        assert!(validate_synth_options(&o1).is_ok());
+
+        let o2: WasmSynthOptions =
+            serde_json::from_str(r#"{"topK":5,"maxFrames":120,"batch_frames":4}"#).unwrap();
+        assert_eq!(o2.topk, 5);
+        assert_eq!(o2.max_frames, 120);
+        assert_eq!(o2.readback_batch_frames, 4);
+
+        let bad_temp = WasmSynthOptions {
+            temperature: 9.0,
+            ..Default::default()
+        };
+        assert!(validate_synth_options(&bad_temp).is_err());
+
+        let bad_k = WasmSynthOptions {
+            topk: 0,
+            ..Default::default()
+        };
+        assert!(validate_synth_options(&bad_k).is_err());
+
+        let bad_max = WasmSynthOptions {
+            max_frames: 0,
+            ..Default::default()
+        };
+        assert!(validate_synth_options(&bad_max).is_err());
     }
 }

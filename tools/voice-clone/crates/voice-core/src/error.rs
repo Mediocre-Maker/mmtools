@@ -45,6 +45,9 @@ pub enum VoiceError {
 
     #[error("backend unavailable: {0}")]
     BackendUnavailable(String),
+
+    #[error("synthesis cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, VoiceError>;

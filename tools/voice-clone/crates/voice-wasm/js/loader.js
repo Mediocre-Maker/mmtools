@@ -345,6 +345,9 @@ export async function loadVoiceCloneBundle(opts) {
 
   const loadMs = Math.round((nowMs() - tStart) * 100) / 100;
   const totalShards = stats.cacheHits + stats.cacheMisses;
+  const sharedCodecTotal = Array.isArray(codecManifest.shards)
+    ? codecManifest.shards.length
+    : 0;
   const cacheHit = totalShards > 0 && stats.cacheMisses === 0;
 
   return {
@@ -359,7 +362,9 @@ export async function loadVoiceCloneBundle(opts) {
       cacheHit,
       cacheHits: stats.cacheHits,
       cacheMisses: stats.cacheMisses,
+      sharedCodecHits: stats.sharedCodecCacheHits,
       sharedCodecCacheHits: stats.sharedCodecCacheHits,
+      sharedCodecTotal,
       totalShards,
       storageBackend: stats.storageBackend,
       peakWasmBytes: stats.peakWasmBytes,
@@ -370,16 +375,77 @@ export async function loadVoiceCloneBundle(opts) {
   };
 }
 
+export function requestEngineCancel(loaded) {
+  if (loaded && loaded.engine && typeof loaded.engine.request_cancel === "function") {
+    loaded.engine.request_cancel();
+  }
+}
+
+export function isSynthesisCancelled(err) {
+  if (!err) {
+    return false;
+  }
+  if (err.name === "AbortError") {
+    return true;
+  }
+  const msg = typeof err === "string" ? err : String(err.message || err);
+  return msg.includes("SYNTHESIS_CANCELLED");
+}
+
 export async function synthesizeWithTelemetry(loaded, params) {
-  const { refWavBytes, refText, targetText, options = {} } = params;
-  const out = await loaded.engine.synthesize_wav(
+  const {
     refWavBytes,
     refText,
     targetText,
-    JSON.stringify(options)
-  );
+    options = {},
+    onProgress = null,
+    signal = null,
+    shouldCancel = null,
+  } = params;
+  const optionsJson = JSON.stringify(options);
+  const cancelFn =
+    signal || typeof shouldCancel === "function"
+      ? () => Boolean((signal && signal.aborted) || (shouldCancel && shouldCancel()))
+      : null;
+  const onAbort = () => requestEngineCancel(loaded);
+  if (signal && typeof signal.addEventListener === "function") {
+    if (signal.aborted) {
+      requestEngineCancel(loaded);
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+  let out;
+  try {
+    if (
+      typeof loaded.engine.synthesize_wav_with_callbacks === "function" &&
+      (onProgress || cancelFn)
+    ) {
+      out = await loaded.engine.synthesize_wav_with_callbacks(
+        refWavBytes,
+        refText,
+        targetText,
+        optionsJson,
+        onProgress || null,
+        cancelFn
+      );
+    } else {
+      out = await loaded.engine.synthesize_wav(
+        refWavBytes,
+        refText,
+        targetText,
+        optionsJson
+      );
+    }
+  } finally {
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
   const m = out.metrics;
   const peakWasmBytes = Math.max(loaded.loadStats.peakWasmBytes, m.peakWasmBytes || 0);
+  const framesGenerated =
+    typeof m.framesGenerated === "number" ? m.framesGenerated : m.frames;
   const telemetry = {
     backend: loaded.loadStats.backend,
     requestedBackend: loaded.loadStats.requestedBackend,
@@ -389,7 +455,9 @@ export async function synthesizeWithTelemetry(loaded, params) {
     cacheHit: loaded.loadStats.cacheHit,
     cacheHits: loaded.loadStats.cacheHits,
     cacheMisses: loaded.loadStats.cacheMisses,
+    sharedCodecHits: loaded.loadStats.sharedCodecHits,
     sharedCodecCacheHits: loaded.loadStats.sharedCodecCacheHits,
+    sharedCodecTotal: loaded.loadStats.sharedCodecTotal,
     totalShards: loaded.loadStats.totalShards,
     storageBackend: loaded.loadStats.storageBackend,
     encodeMs: m.encodeMs,
@@ -399,9 +467,17 @@ export async function synthesizeWithTelemetry(loaded, params) {
     rtf: m.rtf,
     audioDurationSec: m.audioDurationSec,
     frames: m.frames,
+    framesGenerated,
     refFrames: m.refFrames,
     eosHit: m.eosHit,
     silenceGuardTriggered: m.silenceGuardTriggered,
+    lmReadbacks: typeof m.lmReadbacks === "number" ? m.lmReadbacks : null,
+    lmBatchFrames: typeof m.lmBatchFrames === "number" ? m.lmBatchFrames : null,
+    greedy: Boolean(m.greedy),
+    temperature: m.temperature,
+    topK: m.topK,
+    seed: m.seed,
+    maxFrames: m.maxFrames,
     sampleRate: m.sampleRate,
     numSamples: m.numSamples,
     rmsDbfs: m.rmsDbfs,

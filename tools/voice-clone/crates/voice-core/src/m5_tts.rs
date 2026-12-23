@@ -4,18 +4,20 @@
 //! `config.json`, `conditioning.json`, and safetensors tensor inventory. No code
 //! is copied or vendored from the unlicensed `ASLP-lab/M5-TTS` GitHub repository.
 
+use std::future::Future;
 use std::path::Path;
 
 use burn::nn::{Linear, RmsNorm};
 use burn::tensor::activation::{silu, softmax};
-use burn::tensor::{Bool, Device, Tensor, TensorData};
+use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
+use crate::backend::is_cpu_device;
 use crate::error::{Result, VoiceError};
 use crate::nn_layers::{
-    causal_attn_mask, linear_weight_bytes, load_fused_linear, load_linear, load_rms_norm,
-    KvCache, RotaryEmbedding, DEFAULT_ROPE_CACHE_LEN,
+    causal_attn_mask, int_tensor_1d, linear_weight_bytes, load_fused_linear, load_linear,
+    load_rms_norm, KvCache, RotaryEmbedding, DEFAULT_ROPE_CACHE_LEN,
 };
 use crate::package::{
     load_package_manifest, resolve_package_dir, stream_package_shards_from_dir, PackageManifest,
@@ -23,7 +25,9 @@ use crate::package::{
 };
 use crate::quant::ShardedQuantEmbedding;
 use crate::safetensors_io::read_file_bytes;
-use crate::sampling::{sample_logits, SamplingConfig, Xoshiro256StarStar};
+use crate::sampling::{
+    sample_logits, sample_logits_gpu, tensor_data_to_i64_vec, SamplingConfig, Xoshiro256StarStar,
+};
 
 pub const M5_AUDIO_NUM_CODEBOOKS: usize = 16;
 pub const M5_AUDIO_VOCAB_SIZE: usize = 2_051;
@@ -105,6 +109,17 @@ pub struct Stage3Trace {
     pub step1_frame_codes_offset: Option<[i64; M5_AUDIO_NUM_CODEBOOKS]>,
 }
 
+/// Progress snapshot emitted between batches during autoregressive generation.
+#[derive(Debug, Clone, Serialize)]
+pub struct GenerationProgress {
+    pub frames_generated: usize,
+    pub max_frames: usize,
+    pub batch_frames: usize,
+    pub lm_readbacks: usize,
+    pub eos_hit: bool,
+    pub silence_guard_triggered: bool,
+}
+
 /// Output of `M5Tts::generate_codes`.
 #[derive(Debug, Clone)]
 pub struct GenerationOutput {
@@ -114,6 +129,155 @@ pub struct GenerationOutput {
     pub codec_codes: Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]>,
     pub eos_hit: bool,
     pub silence_guard_triggered: bool,
+    /// Number of host readbacks (`into_data_async` / `to_data`) executed during generation.
+    pub lm_readbacks: usize,
+    /// Batch size (`B`) used for multi-frame GPU readback (`1` on CPU host loop).
+    pub lm_batch_frames: usize,
+}
+
+/// Backend-aware storage for M5-TTS audio embeddings.
+///
+/// On CPU backends the compressed host-sharded table is retained directly to keep
+/// WASM linear memory low. On GPU backends it is split into 16 per-codebook `[2051, 512]`
+/// device tables (`~4.01 MiB` each) so depth-decoder lookups execute entirely on GPU
+/// with zero host round-trips, and the host copy is dropped immediately.
+#[derive(Debug, Clone)]
+enum AudioEmbeddingStore {
+    Host(ShardedQuantEmbedding),
+    Device {
+        tables: Vec<Tensor<2>>,
+        per_table_bytes: usize,
+    },
+}
+
+impl AudioEmbeddingStore {
+    fn from_sharded(
+        emb: ShardedQuantEmbedding,
+        num_codebooks: usize,
+        audio_vocab_size: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        if is_cpu_device(device) {
+            return Ok(Self::Host(emb));
+        }
+        let dim = emb.dim();
+        let mut tables = Vec::with_capacity(num_codebooks);
+        for cb in 0..num_codebooks {
+            let mut buf = vec![0.0f32; audio_vocab_size * dim];
+            let base = cb * audio_vocab_size;
+            for tok in 0..audio_vocab_size {
+                let off = tok * dim;
+                emb.dequantize_row_add(base + tok, &mut buf[off..off + dim])?;
+            }
+            tables.push(Tensor::from_data(
+                TensorData::new(buf, [audio_vocab_size, dim]),
+                device,
+            ));
+        }
+        Ok(Self::Device {
+            tables,
+            per_table_bytes: audio_vocab_size * dim * 4,
+        })
+    }
+
+    fn max_buffer_bytes(&self) -> usize {
+        match self {
+            Self::Host(emb) => emb.max_part_bytes(),
+            Self::Device {
+                per_table_bytes, ..
+            } => *per_table_bytes,
+        }
+    }
+
+    fn host_resident_bytes(&self) -> usize {
+        match self {
+            Self::Host(emb) => emb.resident_bytes(),
+            Self::Device { .. } => 0,
+        }
+    }
+
+    fn embed_ref_sequence(
+        &self,
+        ref_codes: &[[i64; M5_AUDIO_NUM_CODEBOOKS]],
+        audio_vocab_size: i64,
+        device: &Device,
+    ) -> Result<Tensor<2>> {
+        match self {
+            Self::Host(emb) => emb.embed_audio_sequence(ref_codes, audio_vocab_size, device),
+            Self::Device { tables, .. } => {
+                let t_ref = ref_codes.len();
+                let dim = tables[0].dims()[1];
+                let mut sum = Tensor::zeros([t_ref, dim], device);
+                let mut ids = vec![0i64; t_ref];
+                for (cb, table) in tables.iter().enumerate() {
+                    for (t, frame) in ref_codes.iter().enumerate() {
+                        let tok = frame[cb] + 1;
+                        if tok < 0 || tok >= audio_vocab_size {
+                            return Err(VoiceError::InvalidArgument(format!(
+                                "reference audio token {tok} out of range for codebook {cb} (vocab={audio_vocab_size})"
+                            )));
+                        }
+                        ids[t] = tok;
+                    }
+                    let ids_t = int_tensor_1d(&ids, device);
+                    sum = sum + table.clone().select(0, ids_t);
+                }
+                Ok(sum)
+            }
+        }
+    }
+}
+
+fn consume_batch_frames(
+    batch: &[[i64; M5_AUDIO_NUM_CODEBOOKS]],
+    cfg: &SamplingConfig,
+    frames_offset: &mut Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]>,
+    prev_c0: &mut Option<i64>,
+    repeat_c0_run: &mut usize,
+) -> (bool, bool) {
+    for &frame in batch {
+        let c0 = frame[0];
+        if c0 == M5_EOS_TOKEN {
+            return (true, false);
+        }
+        if !cfg.greedy {
+            if let Some(limit) = cfg.max_silence_frames {
+                if *prev_c0 == Some(c0) {
+                    *repeat_c0_run += 1;
+                } else {
+                    *prev_c0 = Some(c0);
+                    *repeat_c0_run = 1;
+                }
+                if *repeat_c0_run >= limit && frames_offset.len() >= cfg.min_frames {
+                    return (false, true);
+                }
+            }
+        }
+        frames_offset.push(frame);
+    }
+    (false, false)
+}
+
+fn decode_batch_tokens(
+    data: TensorData,
+    batch_len: usize,
+) -> Result<Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]>> {
+    let flat = tensor_data_to_i64_vec(data)?;
+    let expected = batch_len * M5_AUDIO_NUM_CODEBOOKS;
+    if flat.len() != expected {
+        return Err(VoiceError::Safetensors(format!(
+            "batched token readout length mismatch: expected {expected}, got {}",
+            flat.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(batch_len);
+    for row in 0..batch_len {
+        let mut frame = [0i64; M5_AUDIO_NUM_CODEBOOKS];
+        let start = row * M5_AUDIO_NUM_CODEBOOKS;
+        frame.copy_from_slice(&flat[start..start + M5_AUDIO_NUM_CODEBOOKS]);
+        out.push(frame);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +464,9 @@ struct TransformerStack {
     layers: Vec<TransformerBlock>,
     norm: RmsNorm,
     rope: RotaryEmbedding,
+    /// Preallocated `[1, 1, 2, 2]` causal mask reused for depth-decoder prefill (`q_len == 2`)
+    /// so no `ScheduleTask::Write` (`queue.submit` flush) occurs on every autoregressive frame.
+    causal_mask_2x2: Tensor<4, Bool>,
     spec: FlavorSpec,
 }
 
@@ -336,10 +503,12 @@ impl TransformerStack {
             DEFAULT_ROPE_CACHE_LEN,
             device,
         );
+        let causal_mask_2x2 = causal_attn_mask(2, 2, None, device);
         Ok(Self {
             layers,
             norm,
             rope,
+            causal_mask_2x2,
             spec,
         })
     }
@@ -372,7 +541,9 @@ impl TransformerStack {
         let start_pos = cache.seq_len();
         let q_len = x.dims()[1];
         let (cos, sin) = self.rope.cos_sin(start_pos, q_len, device);
-        let mask = if q_len > 1 {
+        let mask = if q_len == 2 && start_pos == 0 {
+            Some(self.causal_mask_2x2.clone())
+        } else if q_len > 1 {
             Some(causal_attn_mask(q_len, start_pos + q_len, None, device))
         } else {
             None
@@ -455,7 +626,8 @@ pub struct M5Tts {
     backbone: TransformerStack,
     decoder: TransformerStack,
     text_embeddings: ShardedQuantEmbedding,
-    audio_embeddings: ShardedQuantEmbedding,
+    audio_embeddings: AudioEmbeddingStore,
+    eos_col0_mask: Tensor<2, Bool>,
     projection: Linear,
     codebook0_head: Linear,
     /// Shape `[15][512, 2051]` slices (no transpose vs safetensors `[15, 512, 2051]`).
@@ -488,13 +660,23 @@ impl M5Tts {
             "text_embeddings.weight",
             [conditioning.vocab_size, bb_spec.hidden_size],
         )?;
-        let audio_embeddings = ws.quant_embedding(
+        let audio_embeddings_sharded = ws.quant_embedding(
             "audio_embeddings.weight",
             [
                 config.audio_vocab_size * config.audio_num_codebooks,
                 bb_spec.hidden_size,
             ],
         )?;
+        let audio_embeddings = AudioEmbeddingStore::from_sharded(
+            audio_embeddings_sharded,
+            config.audio_num_codebooks,
+            config.audio_vocab_size,
+            &device,
+        )?;
+        let mut eos_mask = vec![false; config.audio_vocab_size];
+        eos_mask[M5_EOS_TOKEN as usize] = true;
+        let eos_col0_mask =
+            Tensor::from_data(TensorData::new(eos_mask, [1, config.audio_vocab_size]), &device);
         let projection = load_linear(
             ws,
             "projection",
@@ -545,7 +727,7 @@ impl M5Tts {
             .max(linear_weight_bytes(&codebook0_head))
             .max(head_bytes)
             .max(text_embeddings.max_part_bytes())
-            .max(audio_embeddings.max_part_bytes());
+            .max(audio_embeddings.max_buffer_bytes());
         let package_dtype = ws.dtype_label().to_string();
 
         Ok(Self {
@@ -556,6 +738,7 @@ impl M5Tts {
             decoder,
             text_embeddings,
             audio_embeddings,
+            eos_col0_mask,
             projection,
             codebook0_head,
             audio_heads,
@@ -609,7 +792,7 @@ impl M5Tts {
     }
 
     pub fn host_embedding_bytes(&self) -> usize {
-        self.text_embeddings.resident_bytes() + self.audio_embeddings.resident_bytes()
+        self.text_embeddings.resident_bytes() + self.audio_embeddings.host_resident_bytes()
     }
 
     /// Format and tokenize a prompt using the exact `m5-caption-accent-speaker-lang-v3` template.
@@ -629,6 +812,101 @@ impl M5Tts {
             .encode(prompt, true)
             .map_err(|e| VoiceError::Tokenizer(e.to_string()))?;
         Ok(encoding.get_ids().iter().map(|&id| id as i64).collect())
+    }
+
+    /// Generate a contiguous batch of `batch_len` frames entirely on GPU and return `[batch_len, 16]` token IDs.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_batch_gpu(
+        &self,
+        batch_len: usize,
+        start_step: usize,
+        last_h: &mut Tensor<2>,
+        bb_cache: &mut KvCache,
+        dec_cache: &mut KvCache,
+        cfg: &SamplingConfig,
+        rng: &mut Xoshiro256StarStar,
+        tables: &[Tensor<2>],
+    ) -> Tensor<2, Int> {
+        let mut flat_tokens = Vec::with_capacity(batch_len * M5_AUDIO_NUM_CODEBOOKS);
+        for local_i in 0..batch_len {
+            let cur_step = start_step + local_i;
+            let raw_c0 = self.codebook0_head.forward(last_h.clone());
+            let c0_logits = if cur_step < cfg.min_frames {
+                raw_c0.mask_fill(self.eos_col0_mask.clone(), -1e5)
+            } else {
+                raw_c0
+            };
+            let c0_tok = sample_logits_gpu(&c0_logits, cfg, rng, &self.device);
+            let c0_emb = tables[0].clone().select(0, c0_tok.clone());
+            let mut frame_emb_sum = c0_emb.clone();
+            flat_tokens.push(c0_tok);
+
+            let dec_stack = Tensor::cat(vec![last_h.clone(), c0_emb], 0).reshape([1, 2, 512]);
+            let dec_in = self.projection.forward(dec_stack);
+
+            // Reset & reuse preallocated depth decoder KV cache every frame.
+            dec_cache.reset();
+            let mut dec_h = self
+                .decoder
+                .forward(dec_in, dec_cache, &self.device)
+                .narrow(1, 1, 1)
+                .reshape([1, 512]);
+
+            for (cb, table) in tables
+                .iter()
+                .enumerate()
+                .take(self.config.audio_num_codebooks)
+                .skip(1)
+            {
+                let raw_ci = dec_h.clone().matmul(self.audio_heads[cb - 1].clone());
+                let masked_ci = raw_ci.mask_fill(self.eos_col0_mask.clone(), f32::NEG_INFINITY);
+                let ci_tok = sample_logits_gpu(&masked_ci, cfg, rng, &self.device);
+                flat_tokens.push(ci_tok.clone());
+
+                let ci_emb = table.clone().select(0, ci_tok);
+                frame_emb_sum = frame_emb_sum + ci_emb.clone();
+                if cb < self.config.audio_num_codebooks - 1 {
+                    let dec_step_in = self.projection.forward(ci_emb).reshape([1, 1, 512]);
+                    dec_h = self
+                        .decoder
+                        .forward(dec_step_in, dec_cache, &self.device)
+                        .reshape([1, 512]);
+                }
+            }
+
+            if cur_step + 1 < cfg.max_frames {
+                *last_h = self
+                    .backbone
+                    .forward(frame_emb_sum.reshape([1, 1, 512]), bb_cache, &self.device)
+                    .reshape([1, 512]);
+            }
+        }
+        Tensor::cat(flat_tokens, 0).reshape([batch_len, M5_AUDIO_NUM_CODEBOOKS])
+    }
+
+    fn finalize_generation(
+        mut frames_offset: Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]>,
+        eos_hit: bool,
+        silence_guard_triggered: bool,
+        lm_readbacks: usize,
+        lm_batch_frames: usize,
+    ) -> GenerationOutput {
+        if frames_offset.is_empty() {
+            frames_offset.push([1i64; M5_AUDIO_NUM_CODEBOOKS]);
+        }
+        let codec_codes: Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]> = frames_offset
+            .iter()
+            .map(|frame| frame.map(|tok| (tok - 1).clamp(0, 2047)))
+            .collect();
+
+        GenerationOutput {
+            codes_offset: frames_offset,
+            codec_codes,
+            eos_hit,
+            silence_guard_triggered,
+            lm_readbacks,
+            lm_batch_frames,
+        }
     }
 
     /// Run autoregressive generation producing offset codes and codec IDs.
@@ -653,7 +931,7 @@ impl M5Tts {
             .lookup_tensor_2d(prompt_ids, &self.device)?; // [L_text, 512]
         let audio_emb = self
             .audio_embeddings
-            .embed_audio_sequence(ref_codes, av, &self.device)?; // [T_ref, 512]
+            .embed_ref_sequence(ref_codes, av, &self.device)?; // [T_ref, 512]
         let prefill_len = prompt_ids.len() + ref_codes.len();
         let prefill = Tensor::cat(vec![text_emb, audio_emb], 0).reshape([1, prefill_len, 512]);
 
@@ -681,175 +959,358 @@ impl M5Tts {
         let mut silence_guard_triggered = false;
         let mut prev_c0: Option<i64> = None;
         let mut repeat_c0_run = 0usize;
+        let mut lm_readbacks = 0usize;
 
-        for step in 0..cfg.max_frames {
-            let c0_raw = self
-                .codebook0_head
-                .forward(last_h.clone())
-                .to_data()
-                .try_to_vec::<f32>()
-                .map_err(|e| VoiceError::Safetensors(format!("c0 readout: {e:?}")))?;
-            let mut c0_masked = c0_raw.clone();
-            if step < cfg.min_frames {
-                c0_masked[M5_EOS_TOKEN as usize] = -1e5;
-            }
-            let c0 = sample_logits(&c0_masked, cfg, &mut rng) as i64;
-
-            let c0_emb = self
-                .audio_embeddings
-                .embed_codebook_token(0, c0, av, &self.device)?;
-            let dec_stack = Tensor::cat(vec![last_h.clone(), c0_emb], 0).reshape([1, 2, 512]);
-            let dec_in = self.projection.forward(dec_stack);
-
-            // Reset & reuse preallocated depth decoder KV cache every frame.
-            dec_cache.reset();
-            let mut dec_h = self
-                .decoder
-                .forward(dec_in, &mut dec_cache, &self.device)
-                .narrow(1, 1, 1)
-                .reshape([1, 512]);
-
-            let mut frame = [0i64; M5_AUDIO_NUM_CODEBOOKS];
-            frame[0] = c0;
-            let mut step0_depth_h = Vec::new();
-            let mut step0_depth_logits = Vec::new();
-            let mut step0_depth_argmax = Vec::new();
-
-            for (cb, slot) in frame
-                .iter_mut()
-                .enumerate()
-                .take(self.config.audio_num_codebooks)
-                .skip(1)
-            {
-                let raw_logits = dec_h
-                    .clone()
-                    .matmul(self.audio_heads[cb - 1].clone())
-                    .to_data()
-                    .try_to_vec::<f32>()
-                    .map_err(|e| VoiceError::Safetensors(format!("depth readout: {e:?}")))?;
-                if step == 0 && trace.is_some() {
-                    let h_vec = dec_h
-                        .to_data()
-                        .try_to_vec::<f32>()
-                        .map_err(|e| VoiceError::Safetensors(format!("depth h readout: {e:?}")))?;
-                    step0_depth_h.extend_from_slice(&h_vec);
-                    step0_depth_logits.extend_from_slice(&raw_logits);
-                }
-                let mut masked_ci = raw_logits;
-                masked_ci[M5_EOS_TOKEN as usize] = f32::NEG_INFINITY;
-                let ci = sample_logits(&masked_ci, cfg, &mut rng) as i64;
-                *slot = ci;
-                if step == 0 && trace.is_some() {
-                    step0_depth_argmax.push(ci);
-                }
-                if cb < self.config.audio_num_codebooks - 1 {
-                    let ci_emb = self
-                        .projection
-                        .forward(
-                            self.audio_embeddings
-                                .embed_codebook_token(cb, ci, av, &self.device)?,
-                        )
-                        .reshape([1, 1, 512]);
-                    dec_h = self
-                        .decoder
-                        .forward(ci_emb, &mut dec_cache, &self.device)
-                        .reshape([1, 512]);
-                }
-            }
-
-            if let Some(tr) = trace.as_deref_mut() {
-                if step == 0 {
-                    tr.step0_backbone_hidden = last_h
-                        .to_data()
-                        .try_to_vec::<f32>()
-                        .map_err(|e| VoiceError::Safetensors(format!("bb h0 readout: {e:?}")))?;
-                    tr.step0_c0_raw_logits = c0_raw;
-                    tr.step0_c0_masked_logits = c0_masked;
-                    tr.step0_c0_argmax = c0;
-                    tr.step0_depth_hidden = step0_depth_h;
-                    tr.step0_depth_logits_1_15 = step0_depth_logits;
-                    tr.step0_depth_argmax_1_15 = step0_depth_argmax;
-                } else if step == 1 {
-                    tr.step1_backbone_hidden = Some(
-                        last_h
+        match &self.audio_embeddings {
+            AudioEmbeddingStore::Device { tables, .. } => {
+                let batch_frames = cfg.readback_batch_frames.max(1);
+                let mut step = 0usize;
+                while step < cfg.max_frames {
+                    // When tracing steps 0 and 1, execute single-frame trace capture first, then
+                    // switch to full multi-frame batching for steps 2..max_frames.
+                    if trace.is_some() && step < 2 {
+                        let raw_c0_t = self.codebook0_head.forward(last_h.clone());
+                        let raw_c0 = raw_c0_t
+                            .clone()
                             .to_data()
                             .try_to_vec::<f32>()
-                            .map_err(|e| VoiceError::Safetensors(format!("bb h1 readout: {e:?}")))?,
-                    );
-                    tr.step1_c0_masked_logits = Some(c0_masked);
-                    tr.step1_frame_codes_offset = Some(frame);
-                }
-            }
+                            .map_err(|e| VoiceError::Safetensors(format!("c0 readout: {e:?}")))?;
+                        lm_readbacks += 1;
+                        let c0_logits_t = if step < cfg.min_frames {
+                            raw_c0_t.mask_fill(self.eos_col0_mask.clone(), -1e5)
+                        } else {
+                            raw_c0_t
+                        };
+                        let mut c0_masked = raw_c0.clone();
+                        if step < cfg.min_frames {
+                            c0_masked[M5_EOS_TOKEN as usize] = -1e5;
+                        }
+                        let c0_tok = sample_logits_gpu(&c0_logits_t, cfg, &mut rng, &self.device);
+                        let c0_emb = tables[0].clone().select(0, c0_tok.clone());
+                        let mut frame_emb_sum = c0_emb.clone();
+                        let mut frame_tokens = Vec::with_capacity(M5_AUDIO_NUM_CODEBOOKS);
+                        frame_tokens.push(c0_tok);
 
-            if c0 == M5_EOS_TOKEN {
-                eos_hit = true;
-                break;
-            }
+                        let dec_stack =
+                            Tensor::cat(vec![last_h.clone(), c0_emb], 0).reshape([1, 2, 512]);
+                        let dec_in = self.projection.forward(dec_stack);
+                        dec_cache.reset();
+                        let mut dec_h = self
+                            .decoder
+                            .forward(dec_in, &mut dec_cache, &self.device)
+                            .narrow(1, 1, 1)
+                            .reshape([1, 512]);
 
-            if !cfg.greedy {
-                if let Some(limit) = cfg.max_silence_frames {
-                    if prev_c0 == Some(c0) {
-                        repeat_c0_run += 1;
-                    } else {
-                        prev_c0 = Some(c0);
-                        repeat_c0_run = 1;
+                        let mut step0_depth_h = Vec::new();
+                        let mut step0_depth_logits = Vec::new();
+                        for (cb, table) in tables
+                            .iter()
+                            .enumerate()
+                            .take(self.config.audio_num_codebooks)
+                            .skip(1)
+                        {
+                            let raw_ci_t = dec_h.clone().matmul(self.audio_heads[cb - 1].clone());
+                            if step == 0 {
+                                let h_vec = dec_h.to_data().try_to_vec::<f32>().map_err(|e| {
+                                    VoiceError::Safetensors(format!("depth h readout: {e:?}"))
+                                })?;
+                                let l_vec =
+                                    raw_ci_t.clone().to_data().try_to_vec::<f32>().map_err(
+                                        |e| {
+                                            VoiceError::Safetensors(format!(
+                                                "depth readout: {e:?}"
+                                            ))
+                                        },
+                                    )?;
+                                step0_depth_h.extend_from_slice(&h_vec);
+                                step0_depth_logits.extend_from_slice(&l_vec);
+                                lm_readbacks += 2;
+                            }
+                            let masked_ci_t =
+                                raw_ci_t.mask_fill(self.eos_col0_mask.clone(), f32::NEG_INFINITY);
+                            let ci_tok =
+                                sample_logits_gpu(&masked_ci_t, cfg, &mut rng, &self.device);
+                            frame_tokens.push(ci_tok.clone());
+                            let ci_emb = table.clone().select(0, ci_tok);
+                            frame_emb_sum = frame_emb_sum + ci_emb.clone();
+                            if cb < self.config.audio_num_codebooks - 1 {
+                                let dec_step_in =
+                                    self.projection.forward(ci_emb).reshape([1, 1, 512]);
+                                dec_h = self
+                                    .decoder
+                                    .forward(dec_step_in, &mut dec_cache, &self.device)
+                                    .reshape([1, 512]);
+                            }
+                        }
+
+                        let frame_data = Tensor::cat(frame_tokens, 0)
+                            .reshape([1, M5_AUDIO_NUM_CODEBOOKS])
+                            .to_data();
+                        lm_readbacks += 1;
+                        let frame = decode_batch_tokens(frame_data, 1)?[0];
+                        if let Some(tr) = trace.as_deref_mut() {
+                            if step == 0 {
+                                tr.step0_backbone_hidden = last_h
+                                    .to_data()
+                                    .try_to_vec::<f32>()
+                                    .map_err(|e| {
+                                        VoiceError::Safetensors(format!("bb h0 readout: {e:?}"))
+                                    })?;
+                                tr.step0_c0_raw_logits = raw_c0;
+                                tr.step0_c0_masked_logits = c0_masked;
+                                tr.step0_c0_argmax = frame[0];
+                                tr.step0_depth_hidden = step0_depth_h;
+                                tr.step0_depth_logits_1_15 = step0_depth_logits;
+                                tr.step0_depth_argmax_1_15 = frame[1..].to_vec();
+                            } else if step == 1 {
+                                tr.step1_backbone_hidden = Some(
+                                    last_h.to_data().try_to_vec::<f32>().map_err(|e| {
+                                        VoiceError::Safetensors(format!("bb h1 readout: {e:?}"))
+                                    })?,
+                                );
+                                tr.step1_c0_masked_logits = Some(c0_masked);
+                                tr.step1_frame_codes_offset = Some(frame);
+                            }
+                        }
+
+                        let (hit_eos, hit_sil) = consume_batch_frames(
+                            &[frame],
+                            cfg,
+                            &mut frames_offset,
+                            &mut prev_c0,
+                            &mut repeat_c0_run,
+                        );
+                        if hit_eos {
+                            eos_hit = true;
+                            break;
+                        }
+                        if hit_sil {
+                            silence_guard_triggered = true;
+                            break;
+                        }
+                        if step + 1 < cfg.max_frames {
+                            last_h = self
+                                .backbone
+                                .forward(
+                                    frame_emb_sum.reshape([1, 1, 512]),
+                                    &mut bb_cache,
+                                    &self.device,
+                                )
+                                .reshape([1, 512]);
+                        }
+                        step += 1;
+                        continue;
                     }
-                    if repeat_c0_run >= limit && frames_offset.len() >= cfg.min_frames {
+
+                    let batch_len = batch_frames.min(cfg.max_frames - step);
+                    let batch_tokens = self.generate_batch_gpu(
+                        batch_len,
+                        step,
+                        &mut last_h,
+                        &mut bb_cache,
+                        &mut dec_cache,
+                        cfg,
+                        &mut rng,
+                        tables,
+                    );
+                    let batch = decode_batch_tokens(batch_tokens.to_data(), batch_len)?;
+                    lm_readbacks += 1;
+                    let (hit_eos, hit_sil) = consume_batch_frames(
+                        &batch,
+                        cfg,
+                        &mut frames_offset,
+                        &mut prev_c0,
+                        &mut repeat_c0_run,
+                    );
+                    step += batch_len;
+                    if hit_eos {
+                        eos_hit = true;
+                        break;
+                    }
+                    if hit_sil {
                         silence_guard_triggered = true;
                         break;
                     }
                 }
+                Ok(Self::finalize_generation(
+                    frames_offset,
+                    eos_hit,
+                    silence_guard_triggered,
+                    lm_readbacks,
+                    batch_frames,
+                ))
             }
+            AudioEmbeddingStore::Host(audio_emb_host) => {
+                for step in 0..cfg.max_frames {
+                    let c0_raw = self
+                        .codebook0_head
+                        .forward(last_h.clone())
+                        .to_data()
+                        .try_to_vec::<f32>()
+                        .map_err(|e| VoiceError::Safetensors(format!("c0 readout: {e:?}")))?;
+                    lm_readbacks += 1;
+                    let mut c0_masked = c0_raw.clone();
+                    if step < cfg.min_frames {
+                        c0_masked[M5_EOS_TOKEN as usize] = -1e5;
+                    }
+                    let c0 = sample_logits(&c0_masked, cfg, &mut rng) as i64;
 
-            frames_offset.push(frame);
-            let next_emb = self
-                .audio_embeddings
-                .embed_audio_frame(&frame, av, &self.device)?
-                .reshape([1, 1, 512]);
-            last_h = self
-                .backbone
-                .forward(next_emb, &mut bb_cache, &self.device)
-                .reshape([1, 512]);
+                    let c0_emb = audio_emb_host.embed_codebook_token(0, c0, av, &self.device)?;
+                    let dec_stack =
+                        Tensor::cat(vec![last_h.clone(), c0_emb], 0).reshape([1, 2, 512]);
+                    let dec_in = self.projection.forward(dec_stack);
+
+                    dec_cache.reset();
+                    let mut dec_h = self
+                        .decoder
+                        .forward(dec_in, &mut dec_cache, &self.device)
+                        .narrow(1, 1, 1)
+                        .reshape([1, 512]);
+
+                    let mut frame = [0i64; M5_AUDIO_NUM_CODEBOOKS];
+                    frame[0] = c0;
+                    let mut step0_depth_h = Vec::new();
+                    let mut step0_depth_logits = Vec::new();
+                    let mut step0_depth_argmax = Vec::new();
+
+                    for (cb, slot) in frame
+                        .iter_mut()
+                        .enumerate()
+                        .take(self.config.audio_num_codebooks)
+                        .skip(1)
+                    {
+                        let raw_logits = dec_h
+                            .clone()
+                            .matmul(self.audio_heads[cb - 1].clone())
+                            .to_data()
+                            .try_to_vec::<f32>()
+                            .map_err(|e| {
+                                VoiceError::Safetensors(format!("depth readout: {e:?}"))
+                            })?;
+                        lm_readbacks += 1;
+                        if step == 0 && trace.is_some() {
+                            let h_vec = dec_h.to_data().try_to_vec::<f32>().map_err(|e| {
+                                VoiceError::Safetensors(format!("depth h readout: {e:?}"))
+                            })?;
+                            step0_depth_h.extend_from_slice(&h_vec);
+                            step0_depth_logits.extend_from_slice(&raw_logits);
+                        }
+                        let mut masked_ci = raw_logits;
+                        masked_ci[M5_EOS_TOKEN as usize] = f32::NEG_INFINITY;
+                        let ci = sample_logits(&masked_ci, cfg, &mut rng) as i64;
+                        *slot = ci;
+                        if step == 0 && trace.is_some() {
+                            step0_depth_argmax.push(ci);
+                        }
+                        if cb < self.config.audio_num_codebooks - 1 {
+                            let ci_emb = self
+                                .projection
+                                .forward(audio_emb_host.embed_codebook_token(
+                                    cb,
+                                    ci,
+                                    av,
+                                    &self.device,
+                                )?)
+                                .reshape([1, 1, 512]);
+                            dec_h = self
+                                .decoder
+                                .forward(ci_emb, &mut dec_cache, &self.device)
+                                .reshape([1, 512]);
+                        }
+                    }
+
+                    if let Some(tr) = trace.as_deref_mut() {
+                        if step == 0 {
+                            tr.step0_backbone_hidden =
+                                last_h.to_data().try_to_vec::<f32>().map_err(|e| {
+                                    VoiceError::Safetensors(format!("bb h0 readout: {e:?}"))
+                                })?;
+                            tr.step0_c0_raw_logits = c0_raw;
+                            tr.step0_c0_masked_logits = c0_masked;
+                            tr.step0_c0_argmax = c0;
+                            tr.step0_depth_hidden = step0_depth_h;
+                            tr.step0_depth_logits_1_15 = step0_depth_logits;
+                            tr.step0_depth_argmax_1_15 = step0_depth_argmax;
+                        } else if step == 1 {
+                            tr.step1_backbone_hidden = Some(
+                                last_h.to_data().try_to_vec::<f32>().map_err(|e| {
+                                    VoiceError::Safetensors(format!("bb h1 readout: {e:?}"))
+                                })?,
+                            );
+                            tr.step1_c0_masked_logits = Some(c0_masked);
+                            tr.step1_frame_codes_offset = Some(frame);
+                        }
+                    }
+
+                    let (hit_eos, hit_sil) = consume_batch_frames(
+                        &[frame],
+                        cfg,
+                        &mut frames_offset,
+                        &mut prev_c0,
+                        &mut repeat_c0_run,
+                    );
+                    if hit_eos {
+                        eos_hit = true;
+                        break;
+                    }
+                    if hit_sil {
+                        silence_guard_triggered = true;
+                        break;
+                    }
+                    if step + 1 < cfg.max_frames {
+                        let next_emb = audio_emb_host
+                            .embed_audio_frame(&frame, av, &self.device)?
+                            .reshape([1, 1, 512]);
+                        last_h = self
+                            .backbone
+                            .forward(next_emb, &mut bb_cache, &self.device)
+                            .reshape([1, 512]);
+                    }
+                }
+                Ok(Self::finalize_generation(
+                    frames_offset,
+                    eos_hit,
+                    silence_guard_triggered,
+                    lm_readbacks,
+                    1,
+                ))
+            }
         }
-
-        if frames_offset.is_empty() {
-            frames_offset.push([1i64; M5_AUDIO_NUM_CODEBOOKS]);
-        }
-        let codec_codes: Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]> = frames_offset
-            .iter()
-            .map(|frame| frame.map(|tok| (tok - 1).clamp(0, 2047)))
-            .collect();
-
-        Ok(GenerationOutput {
-            codes_offset: frames_offset,
-            codec_codes,
-            eos_hit,
-            silence_guard_triggered,
-        })
     }
 
-    /// Run autoregressive generation asynchronously (safe for browser WebGPU where sync readback panics).
-    pub async fn generate_codes_async(
+    /// Run autoregressive generation asynchronously with per-batch progress callbacks
+    /// and cooperative cancellation (safe for browser WebGPU where sync readback panics).
+    pub async fn generate_codes_with_callbacks_async<FProg, FCancel, Fut>(
         &self,
         prompt_ids: &[i64],
         ref_codes: &[[i64; M5_AUDIO_NUM_CODEBOOKS]],
         cfg: &SamplingConfig,
-    ) -> Result<GenerationOutput> {
+        mut on_progress: FProg,
+        mut check_cancel: FCancel,
+    ) -> Result<GenerationOutput>
+    where
+        FProg: FnMut(GenerationProgress),
+        FCancel: FnMut() -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
         if prompt_ids.is_empty() {
             return Err(VoiceError::InvalidArgument("prompt_ids is empty".to_string()));
         }
         if ref_codes.is_empty() {
             return Err(VoiceError::InvalidArgument("ref_codes is empty".to_string()));
         }
+        check_cancel().await?;
+
         let mut rng = Xoshiro256StarStar::from_seed(cfg.seed);
         let av = self.config.audio_vocab_size as i64;
+        let batch_frames = cfg.readback_batch_frames.max(1);
 
         let text_emb = self
             .text_embeddings
             .lookup_tensor_2d(prompt_ids, &self.device)?;
         let audio_emb = self
             .audio_embeddings
-            .embed_audio_sequence(ref_codes, av, &self.device)?;
+            .embed_ref_sequence(ref_codes, av, &self.device)?;
         let prefill_len = prompt_ids.len() + ref_codes.len();
         let prefill = Tensor::cat(vec![text_emb, audio_emb], 0).reshape([1, prefill_len, 512]);
 
@@ -868,114 +1329,202 @@ impl M5Tts {
         let mut silence_guard_triggered = false;
         let mut prev_c0: Option<i64> = None;
         let mut repeat_c0_run = 0usize;
+        let mut lm_readbacks = 0usize;
 
-        for step in 0..cfg.max_frames {
-            let mut c0_masked = self
-                .codebook0_head
-                .forward(last_h.clone())
-                .into_data_async()
-                .await
-                .map_err(|e| VoiceError::Safetensors(format!("c0 readout: {e:?}")))?
-                .try_to_vec::<f32>()
-                .map_err(|e| VoiceError::Safetensors(format!("c0 readout vec: {e:?}")))?;
-            if step < cfg.min_frames {
-                c0_masked[M5_EOS_TOKEN as usize] = -1e5;
-            }
-            let c0 = sample_logits(&c0_masked, cfg, &mut rng) as i64;
+        on_progress(GenerationProgress {
+            frames_generated: 0,
+            max_frames: cfg.max_frames,
+            batch_frames,
+            lm_readbacks: 0,
+            eos_hit: false,
+            silence_guard_triggered: false,
+        });
 
-            let c0_emb = self
-                .audio_embeddings
-                .embed_codebook_token(0, c0, av, &self.device)?;
-            let dec_stack = Tensor::cat(vec![last_h.clone(), c0_emb], 0).reshape([1, 2, 512]);
-            let dec_in = self.projection.forward(dec_stack);
-
-            dec_cache.reset();
-            let mut dec_h = self
-                .decoder
-                .forward(dec_in, &mut dec_cache, &self.device)
-                .narrow(1, 1, 1)
-                .reshape([1, 512]);
-
-            let mut frame = [0i64; M5_AUDIO_NUM_CODEBOOKS];
-            frame[0] = c0;
-
-            for (cb, slot) in frame
-                .iter_mut()
-                .enumerate()
-                .take(self.config.audio_num_codebooks)
-                .skip(1)
-            {
-                let mut masked_ci = dec_h
-                    .clone()
-                    .matmul(self.audio_heads[cb - 1].clone())
-                    .into_data_async()
-                    .await
-                    .map_err(|e| VoiceError::Safetensors(format!("depth readout: {e:?}")))?
-                    .try_to_vec::<f32>()
-                    .map_err(|e| VoiceError::Safetensors(format!("depth readout vec: {e:?}")))?;
-                masked_ci[M5_EOS_TOKEN as usize] = f32::NEG_INFINITY;
-                let ci = sample_logits(&masked_ci, cfg, &mut rng) as i64;
-                *slot = ci;
-                if cb < self.config.audio_num_codebooks - 1 {
-                    let ci_emb = self
-                        .projection
-                        .forward(
-                            self.audio_embeddings
-                                .embed_codebook_token(cb, ci, av, &self.device)?,
-                        )
-                        .reshape([1, 1, 512]);
-                    dec_h = self
-                        .decoder
-                        .forward(ci_emb, &mut dec_cache, &self.device)
-                        .reshape([1, 512]);
-                }
-            }
-
-            if c0 == M5_EOS_TOKEN {
-                eos_hit = true;
-                break;
-            }
-
-            if !cfg.greedy {
-                if let Some(limit) = cfg.max_silence_frames {
-                    if prev_c0 == Some(c0) {
-                        repeat_c0_run += 1;
-                    } else {
-                        prev_c0 = Some(c0);
-                        repeat_c0_run = 1;
-                    }
-                    if repeat_c0_run >= limit && frames_offset.len() >= cfg.min_frames {
-                        silence_guard_triggered = true;
+        match &self.audio_embeddings {
+            AudioEmbeddingStore::Device { tables, .. } => {
+                let mut step = 0usize;
+                while step < cfg.max_frames {
+                    check_cancel().await?;
+                    let batch_len = batch_frames.min(cfg.max_frames - step);
+                    let batch_tokens = self.generate_batch_gpu(
+                        batch_len,
+                        step,
+                        &mut last_h,
+                        &mut bb_cache,
+                        &mut dec_cache,
+                        cfg,
+                        &mut rng,
+                        tables,
+                    );
+                    let raw_data = batch_tokens
+                        .into_data_async()
+                        .await
+                        .map_err(|e| VoiceError::Safetensors(format!("batch readout: {e:?}")))?;
+                    lm_readbacks += 1;
+                    let batch = decode_batch_tokens(raw_data, batch_len)?;
+                    let (hit_eos, hit_sil) = consume_batch_frames(
+                        &batch,
+                        cfg,
+                        &mut frames_offset,
+                        &mut prev_c0,
+                        &mut repeat_c0_run,
+                    );
+                    step += batch_len;
+                    eos_hit = hit_eos;
+                    silence_guard_triggered = hit_sil;
+                    on_progress(GenerationProgress {
+                        frames_generated: frames_offset.len(),
+                        max_frames: cfg.max_frames,
+                        batch_frames,
+                        lm_readbacks,
+                        eos_hit,
+                        silence_guard_triggered,
+                    });
+                    if eos_hit || silence_guard_triggered {
                         break;
                     }
                 }
+                Ok(Self::finalize_generation(
+                    frames_offset,
+                    eos_hit,
+                    silence_guard_triggered,
+                    lm_readbacks,
+                    batch_frames,
+                ))
             }
+            AudioEmbeddingStore::Host(audio_emb_host) => {
+                for step in 0..cfg.max_frames {
+                    if step.is_multiple_of(batch_frames) {
+                        check_cancel().await?;
+                    }
+                    let mut c0_masked = self
+                        .codebook0_head
+                        .forward(last_h.clone())
+                        .into_data_async()
+                        .await
+                        .map_err(|e| VoiceError::Safetensors(format!("c0 readout: {e:?}")))?
+                        .try_to_vec::<f32>()
+                        .map_err(|e| VoiceError::Safetensors(format!("c0 readout vec: {e:?}")))?;
+                    lm_readbacks += 1;
+                    if step < cfg.min_frames {
+                        c0_masked[M5_EOS_TOKEN as usize] = -1e5;
+                    }
+                    let c0 = sample_logits(&c0_masked, cfg, &mut rng) as i64;
 
-            frames_offset.push(frame);
-            let next_emb = self
-                .audio_embeddings
-                .embed_audio_frame(&frame, av, &self.device)?
-                .reshape([1, 1, 512]);
-            last_h = self
-                .backbone
-                .forward(next_emb, &mut bb_cache, &self.device)
-                .reshape([1, 512]);
+                    let c0_emb = audio_emb_host.embed_codebook_token(0, c0, av, &self.device)?;
+                    let dec_stack =
+                        Tensor::cat(vec![last_h.clone(), c0_emb], 0).reshape([1, 2, 512]);
+                    let dec_in = self.projection.forward(dec_stack);
+
+                    dec_cache.reset();
+                    let mut dec_h = self
+                        .decoder
+                        .forward(dec_in, &mut dec_cache, &self.device)
+                        .narrow(1, 1, 1)
+                        .reshape([1, 512]);
+
+                    let mut frame = [0i64; M5_AUDIO_NUM_CODEBOOKS];
+                    frame[0] = c0;
+
+                    for (cb, slot) in frame
+                        .iter_mut()
+                        .enumerate()
+                        .take(self.config.audio_num_codebooks)
+                        .skip(1)
+                    {
+                        let mut masked_ci = dec_h
+                            .clone()
+                            .matmul(self.audio_heads[cb - 1].clone())
+                            .into_data_async()
+                            .await
+                            .map_err(|e| VoiceError::Safetensors(format!("depth readout: {e:?}")))?
+                            .try_to_vec::<f32>()
+                            .map_err(|e| {
+                                VoiceError::Safetensors(format!("depth readout vec: {e:?}"))
+                            })?;
+                        lm_readbacks += 1;
+                        masked_ci[M5_EOS_TOKEN as usize] = f32::NEG_INFINITY;
+                        let ci = sample_logits(&masked_ci, cfg, &mut rng) as i64;
+                        *slot = ci;
+                        if cb < self.config.audio_num_codebooks - 1 {
+                            let ci_emb = self
+                                .projection
+                                .forward(audio_emb_host.embed_codebook_token(
+                                    cb,
+                                    ci,
+                                    av,
+                                    &self.device,
+                                )?)
+                                .reshape([1, 1, 512]);
+                            dec_h = self
+                                .decoder
+                                .forward(ci_emb, &mut dec_cache, &self.device)
+                                .reshape([1, 512]);
+                        }
+                    }
+
+                    let (hit_eos, hit_sil) = consume_batch_frames(
+                        &[frame],
+                        cfg,
+                        &mut frames_offset,
+                        &mut prev_c0,
+                        &mut repeat_c0_run,
+                    );
+                    eos_hit = hit_eos;
+                    silence_guard_triggered = hit_sil;
+                    if eos_hit
+                        || silence_guard_triggered
+                        || (step + 1).is_multiple_of(batch_frames)
+                        || step + 1 == cfg.max_frames
+                    {
+                        on_progress(GenerationProgress {
+                            frames_generated: frames_offset.len(),
+                            max_frames: cfg.max_frames,
+                            batch_frames: 1,
+                            lm_readbacks,
+                            eos_hit,
+                            silence_guard_triggered,
+                        });
+                    }
+                    if eos_hit || silence_guard_triggered {
+                        break;
+                    }
+                    if step + 1 < cfg.max_frames {
+                        let next_emb = audio_emb_host
+                            .embed_audio_frame(&frame, av, &self.device)?
+                            .reshape([1, 1, 512]);
+                        last_h = self
+                            .backbone
+                            .forward(next_emb, &mut bb_cache, &self.device)
+                            .reshape([1, 512]);
+                    }
+                }
+                Ok(Self::finalize_generation(
+                    frames_offset,
+                    eos_hit,
+                    silence_guard_triggered,
+                    lm_readbacks,
+                    1,
+                ))
+            }
         }
+    }
 
-        if frames_offset.is_empty() {
-            frames_offset.push([1i64; M5_AUDIO_NUM_CODEBOOKS]);
-        }
-        let codec_codes: Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]> = frames_offset
-            .iter()
-            .map(|frame| frame.map(|tok| (tok - 1).clamp(0, 2047)))
-            .collect();
-
-        Ok(GenerationOutput {
-            codes_offset: frames_offset,
-            codec_codes,
-            eos_hit,
-            silence_guard_triggered,
-        })
+    /// Run autoregressive generation asynchronously without progress/cancel hooks.
+    pub async fn generate_codes_async(
+        &self,
+        prompt_ids: &[i64],
+        ref_codes: &[[i64; M5_AUDIO_NUM_CODEBOOKS]],
+        cfg: &SamplingConfig,
+    ) -> Result<GenerationOutput> {
+        self.generate_codes_with_callbacks_async(
+            prompt_ids,
+            ref_codes,
+            cfg,
+            |_| {},
+            || async { Ok(()) },
+        )
+        .await
     }
 }
 
@@ -1041,5 +1590,112 @@ mod tests {
             s,
             "<|caption_begin|><|caption_end|><|accent_begin|><|accent_end|><|speaker_start|>None<|speaker_end|><|lang_begin|>English<|lang_end|>Ref. Target."
         );
+    }
+
+    fn make_frame(c0: i64) -> [i64; M5_AUDIO_NUM_CODEBOOKS] {
+        let mut f = [1i64; M5_AUDIO_NUM_CODEBOOKS];
+        f[0] = c0;
+        f
+    }
+
+    #[test]
+    fn consume_batch_frames_truncates_cleanly_at_eos() {
+        let cfg = SamplingConfig {
+            greedy: true,
+            min_frames: 0,
+            max_frames: 16,
+            ..Default::default()
+        };
+
+        // EOS at index 0.
+        let mut out0 = Vec::new();
+        let (mut prev, mut run) = (None, 0);
+        let (eos, sil) = consume_batch_frames(
+            &[make_frame(0), make_frame(5), make_frame(6)],
+            &cfg,
+            &mut out0,
+            &mut prev,
+            &mut run,
+        );
+        assert!(eos && !sil && out0.is_empty());
+
+        // EOS in middle of batch.
+        let mut out1 = Vec::new();
+        let (mut prev, mut run) = (None, 0);
+        let (eos, sil) = consume_batch_frames(
+            &[make_frame(11), make_frame(12), make_frame(0), make_frame(13)],
+            &cfg,
+            &mut out1,
+            &mut prev,
+            &mut run,
+        );
+        assert!(eos && !sil && out1.len() == 2);
+        assert_eq!(out1[0][0], 11);
+        assert_eq!(out1[1][0], 12);
+
+        // EOS at end of batch.
+        let mut out2 = Vec::new();
+        let (mut prev, mut run) = (None, 0);
+        let (eos, sil) = consume_batch_frames(
+            &[make_frame(2), make_frame(3), make_frame(4), make_frame(0)],
+            &cfg,
+            &mut out2,
+            &mut prev,
+            &mut run,
+        );
+        assert!(eos && !sil && out2.len() == 3);
+    }
+
+    #[test]
+    fn consume_batch_frames_matches_single_frame_silence_guard() {
+        let cfg = SamplingConfig {
+            greedy: false,
+            min_frames: 2,
+            max_frames: 16,
+            max_silence_frames: Some(3),
+            ..Default::default()
+        };
+        let batch = vec![
+            make_frame(7),
+            make_frame(7),
+            make_frame(7),
+            make_frame(7),
+            make_frame(8),
+        ];
+
+        // Batched scan.
+        let mut out_b = Vec::new();
+        let (mut prev_b, mut run_b) = (None, 0);
+        let (eos_b, sil_b) =
+            consume_batch_frames(&batch, &cfg, &mut out_b, &mut prev_b, &mut run_b);
+
+        // Frame-by-frame scan.
+        let mut out_1 = Vec::new();
+        let (mut prev_1, mut run_1) = (None, 0);
+        let (mut eos_1, mut sil_1) = (false, false);
+        for f in batch {
+            let (e, s) = consume_batch_frames(&[f], &cfg, &mut out_1, &mut prev_1, &mut run_1);
+            if e || s {
+                eos_1 = e;
+                sil_1 = s;
+                break;
+            }
+        }
+        assert_eq!((eos_b, sil_b, &out_b), (eos_1, sil_1, &out_1));
+        assert!(sil_b && out_b.len() == 2);
+    }
+
+    #[test]
+    fn decode_batch_tokens_supports_i64_and_i32() {
+        let vals_i64: Vec<i64> = (0..(2 * M5_AUDIO_NUM_CODEBOOKS) as i64).collect();
+        let d64 = TensorData::new(vals_i64, [2, M5_AUDIO_NUM_CODEBOOKS]);
+        let frames64 = decode_batch_tokens(d64, 2).unwrap();
+        assert_eq!(frames64[0][0], 0);
+        assert_eq!(frames64[1][0], 16);
+
+        let vals_i32: Vec<i32> = (0..(2 * M5_AUDIO_NUM_CODEBOOKS) as i32).collect();
+        let d32 = TensorData::new(vals_i32, [2, M5_AUDIO_NUM_CODEBOOKS]);
+        let frames32 = decode_batch_tokens(d32, 2).unwrap();
+        assert_eq!(frames32, frames64);
     }
 }

@@ -8,7 +8,7 @@ Clean-room MIT Rust + Burn `0.22.1` workspace for zero-shot TTS voice cloning (`
   - Default CPU backend: `burn-flex` (`0.22.1`, SIMD + native Rayon; `wasm32` uses SIMD without threads). Opt-in `ndarray` feature retained for benchmarking.
   - GPU backend: `burn-wgpu` (`DefaultDevice`, Vulkan/Metal/DX12/WebGPU).
 - `crates/voice-cli/`: Agent-friendly CLI (`schema --json`, `inspect`, `prep`, `synthesize`, `verify-golden`, `compare-wav`). Exit codes: `0` success/pass, `1` error, `2` golden gate failure.
-- `crates/voice-wasm/`: Browser `wasm-bindgen` bindings (`burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, async `into_data_async()` inference, incremental `push_*_shard` loading, `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader keyed by shared 12Hz codec SHA-256).
+- `crates/voice-wasm/`: Browser `wasm-bindgen` bindings (`burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, GPU-resident token selection & batched `[B, 16]` `into_data_async()` readbacks, stage progress callbacks, cooperative cancellation, incremental `push_*_shard` loading, `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader keyed by shared 12Hz codec SHA-256).
 - `patches/gemm-f16/`: Clean-room MIT `gemm-f16 0.19.0` shim delegating to `gemm-f32`, avoiding missing `#[target_feature(enable = "fp16")]` annotations in upstream `gemm-common 0.19.0` on aarch64 under Rust 1.99+ without requiring global `+fp16`.
 - `scripts/`: Clean-room MIT Python (`uv`) baseline, Golden Test fixture exporter, and zero-dependency `scripts/wasm-smoke/` browser E2E verification harness.
 
@@ -80,7 +80,7 @@ python3 ../../scripts/wasm-smoke/server.py \
   --port 8765
 ```
 
-Open `http://127.0.0.1:8765/?backend=auto&storage=auto&lang=en&seed=42&autorun=1` (supports `backend=auto|webgpu|cpu`, `storage=auto|cache-api|indexeddb`, `clearCache=1`, `lang=en|ko`, `saveWav=out.wav`, and `suite=[...]` JSON arrays for same-origin cold-to-warm reload checks). `crates/voice-wasm/js/loader.js` streams one shard at a time into `push_codec_shard` / `push_lm_shard` and keys shared 12Hz codec chunks under `shared_codec_12hz.cache_namespace` (`836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`) for cross-model reuse with zero re-download.
+Open `http://127.0.0.1:8765/?backend=auto&storage=auto&lang=en&seed=42&autorun=1` (supports `backend=auto|webgpu|cpu`, `storage=auto|cache-api|indexeddb`, `clearCache=1`, `lang=en|ko`, `batchFrames=8`, `topK=10`, `temperature=0.9`, `maxFrames=400`, `cancelAfterFrames=16`, `saveWav=out.wav`, and `suite=[...]` JSON arrays for same-origin cold-to-warm reload checks). `crates/voice-wasm/js/loader.js` streams one shard at a time into `push_codec_shard` / `push_lm_shard`, wires stage progress (`encoding` -> `generating` -> `decoding`) and cooperative cancellation into `synthesize_wav_with_callbacks`, and keys shared 12Hz codec chunks under `shared_codec_12hz.cache_namespace` (`836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`) for cross-model reuse with zero re-download.
 
 ## Build & Target Verification
 

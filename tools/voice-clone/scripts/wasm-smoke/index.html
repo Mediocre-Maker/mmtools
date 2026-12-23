@@ -97,13 +97,20 @@
         const seed = Number(params.get("seed") || "42");
         const greedy = params.get("greedy") === "1";
         const saveWav = params.get("saveWav") || "";
+        const batchFrames = params.get("batchFrames") ? Number(params.get("batchFrames")) : null;
+        const topK = params.get("topK") ? Number(params.get("topK")) : null;
+        const temperature = params.get("temperature") ? Number(params.get("temperature")) : null;
+        const maxFrames = params.get("maxFrames") ? Number(params.get("maxFrames")) : null;
+        const cancelAfterFrames = params.get("cancelAfterFrames")
+          ? Number(params.get("cancelAfterFrames"))
+          : null;
 
         if (params.get("resetStats") === "1") {
           await fetch("/api/reset-stats", { method: "POST" });
         }
 
         setStatus(`starting ${runId}`);
-        outputEl.textContent = JSON.stringify({ runId, backend, storage, lang }, null, 2);
+        outputEl.textContent = JSON.stringify({ runId, backend, storage, lang, batchFrames }, null, 2);
 
         const worker = new Worker("/worker.js", { type: "module" });
         const result = await new Promise((resolve) => {
@@ -120,9 +127,23 @@
                 const mib = ((p.wasmMemoryBytes || 0) / (1024 * 1024)).toFixed(1);
                 setStatus(`${p.stage} ${p.shardsLoaded}/${p.totalShards} (${tag}, wasm ${mib} MiB)`);
               }
+            } else if (msg.type === "synth_progress") {
+              const p = msg.progress || {};
+              setStatus(
+                `synth:${p.stage} ${p.framesGenerated || 0}/${p.maxFrames || "?"} (syncs=${p.lmReadbacks || 0})`
+              );
             } else if (msg.type === "done") {
               worker.terminate();
               resolve({ ok: true, telemetry: msg.telemetry, wavBytes: msg.wavBytes });
+            } else if (msg.type === "cancelled") {
+              worker.terminate();
+              resolve({
+                ok: true,
+                cancelled: true,
+                loadStats: msg.loadStats,
+                synthesisStages: msg.synthesisStages,
+                error: msg.error,
+              });
             } else if (msg.type === "error") {
               worker.terminate();
               resolve({ ok: false, error: msg.error });
@@ -140,11 +161,33 @@
             lang,
             seed,
             greedy,
+            batchFrames,
+            topK,
+            temperature,
+            maxFrames,
+            cancelAfterFrames,
           });
         });
 
         let report;
-        if (result.ok) {
+        if (result.ok && result.cancelled) {
+          report = {
+            runId,
+            ok: true,
+            cancelled: true,
+            lang,
+            seed,
+            greedy,
+            clearCache,
+            batchFrames,
+            cancelAfterFrames,
+            userAgent: navigator.userAgent,
+            ...(result.loadStats || {}),
+            synthesisStages: result.synthesisStages || [],
+            message: result.error,
+          };
+          setStatus(`cancelled (${report.backend}, stages=${report.synthesisStages.length})`);
+        } else if (result.ok) {
           if (saveWav) {
             await postWav(saveWav, result.wavBytes);
           }
@@ -181,7 +224,10 @@
         outputEl.textContent = JSON.stringify(report, null, 2);
         window.__LAST_REPORT__ = report;
         document.title = result.ok ? `DONE ${runId}` : `ERROR ${runId}`;
-        await advancePlanIfQueued();
+        const advanced = await advancePlanIfQueued();
+        if (!advanced && params.get("closeOnDone") === "1") {
+          window.close();
+        }
       }
 
       const params = new URLSearchParams(window.location.search);

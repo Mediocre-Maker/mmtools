@@ -97,6 +97,23 @@ pub async fn init_wgpu_device_async() -> Result<(Device, WgpuAdapterMetadata)> {
     Ok((device, meta))
 }
 
+/// Return `true` when `device` executes on a CPU backend (`burn-flex` or `burn-ndarray`).
+pub fn is_cpu_device(device: &Device) -> bool {
+    #[cfg(feature = "flex")]
+    if *device == Device::flex() {
+        return true;
+    }
+    #[cfg(feature = "ndarray")]
+    {
+        #[allow(deprecated)]
+        if *device == Device::ndarray() {
+            return true;
+        }
+    }
+    let _ = device;
+    false
+}
+
 /// Human-readable device description for diagnostics and JSON reports.
 pub fn device_summary(choice: BackendChoice, device: &Device) -> String {
     format!("{choice} ({device:?})")

@@ -1,4 +1,21 @@
+use burn::tensor::{Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, VoiceError};
+
+/// Default number of autoregressive frames buffered on GPU before one batched readback.
+///
+/// Tuned empirically on Firefox WebGPU (`B = 4` beat `B = 8` and `B = 16` by minimizing
+/// speculative post-EOS overshoot while reducing readbacks by >60x vs per-codebook sync).
+pub const DEFAULT_READBACK_BATCH_FRAMES: usize = 4;
+
+/// Maximum `k` routed through CubeCL's direct single-pass `TopK(k)` reduction kernel on GPU.
+/// Larger `k < vocab_size` uses an exact pairwise rank filter without calling `float_sort`.
+pub const MAX_GPU_TOPK_DIRECT: usize = 64;
+
+fn default_readback_batch_frames() -> usize {
+    DEFAULT_READBACK_BATCH_FRAMES
+}
 
 /// Decoding parameters for M5-TTS autoregressive generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -11,6 +28,9 @@ pub struct SamplingConfig {
     pub max_frames: usize,
     /// Optional consecutive identical `c0` repeat guard (always ignored under `greedy`).
     pub max_silence_frames: Option<usize>,
+    /// Number of frames generated per batched GPU->CPU token readback (clamped to `>= 1`).
+    #[serde(default = "default_readback_batch_frames")]
+    pub readback_batch_frames: usize,
 }
 
 impl Default for SamplingConfig {
@@ -23,8 +43,92 @@ impl Default for SamplingConfig {
             min_frames: 6,
             max_frames: 400,
             max_silence_frames: None,
+            readback_batch_frames: DEFAULT_READBACK_BATCH_FRAMES,
         }
     }
+}
+
+/// Decode an integer [`TensorData`] readback (`i64` or `i32` backend default) into `Vec<i64>`.
+pub fn tensor_data_to_i64_vec(data: TensorData) -> Result<Vec<i64>> {
+    if let Ok(v) = data.clone().try_to_vec::<i64>() {
+        Ok(v)
+    } else if let Ok(v) = data.try_to_vec::<i32>() {
+        Ok(v.into_iter().map(|x| x as i64).collect())
+    } else {
+        Err(VoiceError::Safetensors(
+            "unexpected integer tensor dtype (expected i64 or i32)".to_string(),
+        ))
+    }
+}
+
+fn sample_full_vocab_gpu(logits: &Tensor<2>, temperature: f32, u: f32) -> Tensor<1, Int> {
+    let vocab_size = logits.dims()[1];
+    let max_val = logits.clone().max_dim(1).clamp_min(-1e30);
+    let weights = ((logits.clone() - max_val) / temperature).exp();
+    let cdf = weights.cumsum(1);
+    let sum = cdf.clone().narrow(1, vocab_size - 1, 1);
+    let target = sum.clone() * u;
+    let valid = sum.greater_elem(0.0).int();
+    (cdf.lower_equal(target).int().sum_dim(1) * valid)
+        .clamp(0, (vocab_size - 1) as i64)
+        .reshape([1])
+}
+
+/// Select one token ID (`Tensor<1, Int>` shaped `[1]`) completely on device with zero readback.
+///
+/// Avoids Burn's default `float_sort` fallback (which calls `try_read_sync` and panics on
+/// browser WebGPU): `k <= MAX_GPU_TOPK_DIRECT` uses `topk_with_indices` (single-pass GPU kernel
+/// in CubeCL), `k >= vocab_size` samples full-vocab CDF directly, and intermediate `k` uses an
+/// exact pairwise rank mask with lower-index tie breaking.
+pub fn sample_logits_gpu(
+    logits: &Tensor<2>,
+    cfg: &SamplingConfig,
+    rng: &mut Xoshiro256StarStar,
+    device: &Device,
+) -> Tensor<1, Int> {
+    if cfg.greedy || cfg.temperature <= 0.0 {
+        return logits.clone().argmax(1).reshape([1]);
+    }
+
+    let vocab_size = logits.dims()[1];
+    let k = cfg.topk.clamp(1, vocab_size);
+    let u = (rng.next_f64() as f32).clamp(0.0, f32::from_bits(1.0f32.to_bits() - 1));
+
+    if k == 1 {
+        return logits.clone().argmax(1).reshape([1]);
+    }
+
+    if k <= MAX_GPU_TOPK_DIRECT {
+        let (top_vals, top_idx) = logits.clone().topk_with_indices(k, 1); // [1, k]
+        let max_val = top_vals.clone().narrow(1, 0, 1).clamp_min(-1e30);
+        let weights = ((top_vals - max_val) / cfg.temperature).exp();
+        let cdf = weights.cumsum(1);
+        let sum = cdf.clone().narrow(1, k - 1, 1);
+        let target = sum.clone() * u;
+        let valid = sum.greater_elem(0.0).int();
+        let slot = (cdf.lower_equal(target).int().sum_dim(1) * valid)
+            .clamp(0, (k - 1) as i64)
+            .reshape([1]);
+        return top_idx.reshape([k]).select(0, slot).reshape([1]);
+    }
+
+    if k >= vocab_size {
+        return sample_full_vocab_gpu(logits, cfg.temperature, u);
+    }
+
+    // Intermediate top-k (64 < k < vocab_size): exact descending rank filter on device without sort.
+    let row = logits.clone().reshape([vocab_size, 1]).expand([vocab_size, vocab_size]);
+    let col = logits.clone().reshape([1, vocab_size]).expand([vocab_size, vocab_size]);
+    let idx = Tensor::<1, Int>::arange(0..vocab_size as i64, device);
+    let idx_row = idx.clone().reshape([vocab_size, 1]).expand([vocab_size, vocab_size]);
+    let idx_col = idx.reshape([1, vocab_size]).expand([vocab_size, vocab_size]);
+    let beats = col.clone().greater(row.clone()).int()
+        + col.equal(row).int() * idx_col.lower(idx_row).int();
+    let rank = beats.sum_dim(1).reshape([1, vocab_size]);
+    let masked = logits
+        .clone()
+        .mask_fill(rank.greater_equal_elem(k as i64), f32::NEG_INFINITY);
+    sample_full_vocab_gpu(&masked, cfg.temperature, u)
 }
 
 /// Deterministic Xoshiro256** PRNG seeded through SplitMix64.
@@ -157,5 +261,150 @@ mod tests {
         let s2: Vec<usize> = (0..16).map(|_| sample_logits(&logits, &cfg, &mut r2)).collect();
         assert_eq!(s1, s2);
         assert!(s1.iter().all(|&tok| tok == 1 || tok == 2 || tok == 3));
+    }
+
+    #[test]
+    fn gpu_greedy_and_topk_sampling_match_cpu_semantics() {
+        let device = crate::backend::resolve_device(crate::backend::BackendChoice::Cpu).unwrap();
+        let vals = vec![-1.0f32, 2.5, 2.5, 0.3, -4.0, 1.8, 0.9, -0.5];
+        let logits = Tensor::<2>::from_data(TensorData::new(vals.clone(), [1, vals.len()]), &device);
+
+        // Greedy first-tie matching.
+        let greedy_cfg = SamplingConfig {
+            greedy: true,
+            ..Default::default()
+        };
+        let mut r = Xoshiro256StarStar::from_seed(42);
+        let tok = tensor_data_to_i64_vec(sample_logits_gpu(&logits, &greedy_cfg, &mut r, &device).to_data())
+            .unwrap()[0];
+        assert_eq!(tok, 1);
+
+        // k=1 matches argmax and stays deterministic.
+        let k1_cfg = SamplingConfig {
+            greedy: false,
+            temperature: 0.9,
+            topk: 1,
+            seed: 99,
+            ..Default::default()
+        };
+        let mut r1 = Xoshiro256StarStar::from_seed(99);
+        let t1 = tensor_data_to_i64_vec(sample_logits_gpu(&logits, &k1_cfg, &mut r1, &device).to_data())
+            .unwrap()[0];
+        assert_eq!(t1, 1);
+
+        // Direct top-k (k=3) matches CPU sample_logits exactly for repeated draws.
+        let k3_cfg = SamplingConfig {
+            greedy: false,
+            temperature: 0.9,
+            topk: 3,
+            seed: 12345,
+            ..Default::default()
+        };
+        let mut rg = Xoshiro256StarStar::from_seed(12345);
+        let mut rc = Xoshiro256StarStar::from_seed(12345);
+        for _ in 0..16 {
+            let tg =
+                tensor_data_to_i64_vec(sample_logits_gpu(&logits, &k3_cfg, &mut rg, &device).to_data())
+                    .unwrap()[0] as usize;
+            let tc = sample_logits(&vals, &k3_cfg, &mut rc);
+            assert_eq!(tg, tc);
+        }
+
+        // Full vocab (k >= V) and intermediate k (64 < k < V) sample from the exact same
+        // top-k categorical distribution in vocab-index order (avoiding `float_sort`).
+        let cpu_vocab_order_topk = |vals: &[f32], k: usize, temp: f32, u: f32| -> usize {
+            let mut order: Vec<(usize, f32)> = vals.iter().copied().enumerate().collect();
+            order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let keep: std::collections::HashSet<usize> =
+                order.into_iter().take(k).map(|(i, _)| i).collect();
+            let max_v = vals
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep.contains(i))
+                .map(|(_, &v)| v)
+                .fold(-1e30f32, f32::max);
+            let weights: Vec<f32> = vals
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    if keep.contains(&i) {
+                        ((v - max_v) / temp).exp()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let sum: f32 = weights.iter().sum();
+            let target = sum * u;
+            let mut cdf = 0.0f32;
+            let mut slot = 0usize;
+            for w in &weights {
+                cdf += *w;
+                if cdf <= target {
+                    slot += 1;
+                }
+            }
+            slot.min(vals.len() - 1)
+        };
+
+        let kv_cfg = SamplingConfig {
+            greedy: false,
+            temperature: 0.9,
+            topk: vals.len(),
+            seed: 77,
+            ..Default::default()
+        };
+        let mut rg = Xoshiro256StarStar::from_seed(77);
+        let mut rc = Xoshiro256StarStar::from_seed(77);
+        for _ in 0..12 {
+            // k == 8 <= MAX_GPU_TOPK_DIRECT, so sample_logits_gpu uses descending TopK order.
+            let tg =
+                tensor_data_to_i64_vec(sample_logits_gpu(&logits, &kv_cfg, &mut rg, &device).to_data())
+                    .unwrap()[0] as usize;
+            let tc = sample_logits(&vals, &kv_cfg, &mut rc);
+            assert_eq!(tg, tc);
+        }
+
+        // Direct full-vocab CDF helper uses vocab-index order.
+        let mut rc = Xoshiro256StarStar::from_seed(77);
+        for _ in 0..12 {
+            let u = (rc.next_f64() as f32).clamp(0.0, f32::from_bits(1.0f32.to_bits() - 1));
+            let tg = tensor_data_to_i64_vec(sample_full_vocab_gpu(&logits, 0.9, u).to_data())
+                .unwrap()[0] as usize;
+            let exp = cpu_vocab_order_topk(&vals, vals.len(), 0.9, u);
+            assert_eq!(tg, exp);
+        }
+
+        // Intermediate k path (64 < k < V) with synthetic 96-vocab logits matches exact vocab-order top-k.
+        let big_vals: Vec<f32> = (0..96).map(|i| ((i as f32) * 0.31).sin() * 2.0).collect();
+        let big_logits =
+            Tensor::<2>::from_data(TensorData::new(big_vals.clone(), [1, big_vals.len()]), &device);
+        let k70_cfg = SamplingConfig {
+            greedy: false,
+            temperature: 0.9,
+            topk: 70,
+            seed: 2026,
+            ..Default::default()
+        };
+        let mut rg = Xoshiro256StarStar::from_seed(2026);
+        let mut rc = Xoshiro256StarStar::from_seed(2026);
+        for _ in 0..16 {
+            let u = (rc.next_f64() as f32).clamp(0.0, f32::from_bits(1.0f32.to_bits() - 1));
+            let tg = tensor_data_to_i64_vec(
+                sample_logits_gpu(&big_logits, &k70_cfg, &mut rg, &device).to_data(),
+            )
+            .unwrap()[0] as usize;
+            let exp = cpu_vocab_order_topk(&big_vals, 70, 0.9, u);
+            assert_eq!(tg, exp);
+        }
+
+        // All -inf logits must return finite index 0 without NaN panic.
+        let neg_inf =
+            Tensor::<2>::from_data(TensorData::new(vec![f32::NEG_INFINITY; 8], [1, 8]), &device);
+        let mut r_inf = Xoshiro256StarStar::from_seed(7);
+        let t_inf =
+            tensor_data_to_i64_vec(sample_logits_gpu(&neg_inf, &k3_cfg, &mut r_inf, &device).to_data())
+                .unwrap()[0];
+        assert_eq!(t_inf, 0);
     }
 }

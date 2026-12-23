@@ -142,6 +142,8 @@ enum Commands {
         max_frames: usize,
         #[arg(long)]
         max_silence_frames: Option<usize>,
+        #[arg(long, default_value_t = voice_core::DEFAULT_READBACK_BATCH_FRAMES)]
+        batch_frames: usize,
         #[arg(long)]
         no_trim_ref_silence: bool,
         #[arg(long)]
@@ -266,6 +268,8 @@ struct SynthesizeReport {
     gen_frames: usize,
     eos_hit: bool,
     silence_guard_triggered: bool,
+    lm_readbacks: usize,
+    lm_batch_frames: usize,
     timings_ms: TimingsMs,
     rtf: f64,
     peak_rss_mb: Option<f64>,
@@ -339,6 +343,7 @@ fn build_schema() -> serde_json::Value {
                     { "name": "--min-frames", "type": "usize", "default": 6 },
                     { "name": "--max-frames", "type": "usize", "default": 400 },
                     { "name": "--max-silence-frames", "type": "usize?", "default": null },
+                    { "name": "--batch-frames", "type": "usize", "default": voice_core::DEFAULT_READBACK_BATCH_FRAMES },
                     { "name": "--no-trim-ref-silence", "type": "bool", "default": false },
                     { "name": "--json", "type": "bool", "default": false }
                 ]
@@ -513,6 +518,7 @@ fn run_synthesize(
     min_frames: usize,
     max_frames: usize,
     max_silence_frames: Option<usize>,
+    batch_frames: usize,
     trim_silence: bool,
 ) -> Result<SynthesizeReport> {
     if !(0.0..=5.0).contains(&temperature) {
@@ -547,6 +553,7 @@ fn run_synthesize(
         min_frames,
         max_frames,
         max_silence_frames,
+        readback_batch_frames: batch_frames.max(1),
     };
     let t_lm0 = Instant::now();
     let gen = lm.generate_codes(&prompt_ids, &ref_codes, &cfg, None)?;
@@ -585,6 +592,8 @@ fn run_synthesize(
         gen_frames: gen.codec_codes.len(),
         eos_hit: gen.eos_hit,
         silence_guard_triggered: gen.silence_guard_triggered,
+        lm_readbacks: gen.lm_readbacks,
+        lm_batch_frames: gen.lm_batch_frames,
         timings_ms: TimingsMs {
             load_ms: round2(load_ms),
             encoder_ms: round2(encoder_ms),
@@ -717,6 +726,7 @@ fn main() -> ExitCode {
             min_frames,
             max_frames,
             max_silence_frames,
+            batch_frames,
             no_trim_ref_silence,
             json,
         } => match run_synthesize(
@@ -736,6 +746,7 @@ fn main() -> ExitCode {
             min_frames,
             max_frames,
             max_silence_frames,
+            batch_frames,
             !no_trim_ref_silence,
         ) {
             Ok(rep) => {
