@@ -1,0 +1,13 @@
+[package]
+name = "voice-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WASM stub crate for voice-clone (full browser UI deferred to Phase M2)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+voice-core = { path = "../voice-core", default-features = false }

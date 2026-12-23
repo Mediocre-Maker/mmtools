@@ -1,0 +1,24 @@
+[package]
+name = "voice-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room MIT Rust + Burn 0.22.1 inference core for shared 12Hz audio codec and M5-TTS-50M-VoiceClone"
+
+[features]
+default = ["cpu"]
+cpu = ["burn/ndarray", "burn/simd", "burn/rayon"]
+flex = ["burn/flex"]
+wgpu = ["burn/wgpu"]
+
+[dependencies]
+burn = { workspace = true }
+half = { workspace = true }
+hound = { workspace = true }
+safetensors = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokenizers = { workspace = true }
