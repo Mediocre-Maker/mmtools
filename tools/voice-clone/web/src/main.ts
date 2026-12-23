@@ -17,8 +17,9 @@ import {
   DEFAULT_MIRROR_MODEL_URL,
   DEFAULT_PRIMARY_MODEL_URL,
   SHARED_CODEC_12HZ_SHA256,
-  probeModelVariants,
+  probeAllModels,
   resolveVariantEndpointUrls,
+  type ProbedModelVariants,
   type ProbedVariant,
 } from "./models.ts";
 import type {
@@ -26,11 +27,14 @@ import type {
   LoadProgressEvent,
   LoadStats,
   ManifestSummary,
+  ModelId,
   ModelVariantId,
+  Qwen3CloneMode,
   StorageOption,
   SynthOptions,
   SynthProgressEvent,
   SynthTelemetry,
+  TargetLangOption,
   UiLang,
   WorkerRequest,
   WorkerResponse,
@@ -39,6 +43,9 @@ import type {
 interface E2eSuiteStep {
   runId: string;
   lang: UiLang;
+  modelId?: ModelId;
+  mode?: Qwen3CloneMode;
+  targetLang?: TargetLangOption;
   backend?: BackendOption;
   storage?: StorageOption;
   clearCache?: boolean;
@@ -58,6 +65,10 @@ interface E2eSuiteStep {
 interface AppInspectionState {
   uiLang: UiLang;
   quickSampleLang: UiLang;
+  selectedModel: ModelId;
+  selectedMode: Qwen3CloneMode;
+  loadedModel: ModelId | null;
+  workerRecycleCount: number;
   isEmbedded: boolean;
   loadingModel: boolean;
   synthesizing: boolean;
@@ -76,6 +87,7 @@ interface AppInspectionState {
   cancelCount: number;
   lastCancelFrames: number | null;
   variants: ProbedVariant[];
+  allVariants: ProbedModelVariants;
   refAudio: {
     sourceSampleRate: number;
     sourceChannels: number;
@@ -85,10 +97,13 @@ interface AppInspectionState {
     autoTrim: boolean;
   } | null;
   outputAudio: { duration: number; readyState: number; srcPresent: boolean };
+  selectModel: (modelId: ModelId) => void;
+  selectMode: (mode: Qwen3CloneMode) => void;
   triggerDownload: () => boolean;
   exportLastWavBase64: () => string | null;
   loadModel: (clearCache?: boolean) => Promise<LoadStats>;
-  loadSampleRefUrl: (url: string, transcript?: string) => Promise<void>;
+  unloadModel: () => Promise<void>;
+  loadSampleRefUrl: (url: string, transcript?: string, preserveFullClip?: boolean) => Promise<void>;
   trySampleVoice: (sampleLang?: UiLang) => Promise<SynthTelemetry | null>;
   resetEndpointsToDefaults: () => Promise<void>;
   synthesize: () => Promise<SynthTelemetry | null>;
@@ -166,10 +181,26 @@ const isEmbedded = (() => {
 document.documentElement.classList.toggle("is-embedded", isEmbedded);
 
 const initialUiLang: UiLang = params.get("lang") === "ko" ? "ko" : "en";
+const initialModelParam = (params.get("model") || "").trim().toLowerCase();
+const initialSelectedModel: ModelId =
+  initialModelParam === "qwen3-tts-0.6b" || initialModelParam === "qwen3"
+    ? "qwen3-tts-0.6b"
+    : "m5-tts-50m";
+const initialModeParam = (params.get("mode") || "").trim().toLowerCase();
+const initialSelectedMode: Qwen3CloneMode = initialModeParam === "icl" ? "icl" : "xvector";
 
 const state = {
   uiLang: initialUiLang,
   quickSampleLang: initialUiLang,
+  selectedModel: initialSelectedModel as ModelId,
+  selectedMode: initialSelectedMode as Qwen3CloneMode,
+  loadedModel: null as ModelId | null,
+  workerHasLoadedEngine: false,
+  workerRecycleCount: 0,
+  allVariants: {
+    "m5-tts-50m": [],
+    "qwen3-tts-0.6b": [],
+  } as ProbedModelVariants,
   variants: [] as ProbedVariant[],
   selectedVariant: (params.get("variant") || "q4") as ModelVariantId,
   loadingModel: false,
@@ -212,13 +243,22 @@ const refs = {
   shardSourceBadge: el<HTMLElement>("shard-source-badge"),
   cacheHitBadge: el<HTMLElement>("cache-hit-badge"),
   sharedCodecBadge: el<HTMLElement>("shared-codec-badge"),
+  modelCardM5: el<HTMLElement>("model-card-m5"),
+  modelCardQwen3: el<HTMLElement>("model-card-qwen3"),
   m5Meta: el<HTMLElement>("m5-meta"),
   m5StatusPill: el<HTMLElement>("m5-status-pill"),
   variantLabel: el<HTMLElement>("variant-label"),
   variantSelect: el<HTMLSelectElement>("variant-select"),
   qwenMeta: el<HTMLElement>("qwen-meta"),
   qwenStatusPill: el<HTMLElement>("qwen-status-pill"),
+  qwenModeXvectorBtn: el<HTMLButtonElement>("qwen-mode-xvector-btn"),
+  qwenModeIclBtn: el<HTMLButtonElement>("qwen-mode-icl-btn"),
+  qwenVariantSelect: el<HTMLSelectElement>("qwen-variant-select"),
+  qwenModeHint: el<HTMLElement>("qwen-mode-hint"),
   qwenNote: el<HTMLElement>("qwen-note"),
+  sharedCodecBanner: el<HTMLElement>("shared-codec-banner"),
+  sharedCodecBannerText: el<HTMLElement>("shared-codec-banner-text"),
+  sharedCodecBannerDetail: el<HTMLElement>("shared-codec-banner-detail"),
   sovitsMeta: el<HTMLElement>("sovits-meta"),
   sovitsStatusPill: el<HTMLElement>("sovits-status-pill"),
   sovitsNote: el<HTMLElement>("sovits-note"),
@@ -265,6 +305,8 @@ const refs = {
   trimEndRange: el<HTMLInputElement>("trim-end-range"),
   refAudio: el<HTMLAudioElement>("ref-audio"),
   synthSectionTitle: el<HTMLElement>("synth-section-title"),
+  targetLangLabel: el<HTMLElement>("target-lang-label"),
+  targetLangSelect: el<HTMLSelectElement>("target-lang-select"),
   sampleEnBtn: el<HTMLButtonElement>("sample-en-btn"),
   sampleKoBtn: el<HTMLButtonElement>("sample-ko-btn"),
   targetTextLabel: el<HTMLElement>("target-text-label"),
@@ -324,9 +366,13 @@ const refs = {
 };
 
 const micRecorder = new MicRecorder();
-const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+function spawnWorker(): Worker {
+  return new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+}
+let worker = spawnWorker();
 
 let pendingLoad: { resolve: (s: LoadStats) => void; reject: (e: Error) => void } | null = null;
+let pendingUnload: { resolve: () => void } | null = null;
 let pendingClear: { resolve: () => void; reject: (e: Error) => void } | null = null;
 let pendingSynth: {
   resolve: (t: SynthTelemetry | null) => void;
@@ -381,17 +427,8 @@ function populatePresets(): void {
   }
 }
 
-function renderVariantOptions(): void {
-  const t = STRINGS[state.uiLang];
-  refs.variantSelect.innerHTML = "";
-  const list: ProbedVariant[] =
-    state.variants.length > 0
-      ? state.variants
-      : [
-          { id: "q4", available: true, subpath: "" },
-          { id: "q8", available: false, subpath: "q8/" },
-          { id: "f16", available: false, subpath: "f16/" },
-        ];
+function populateSelectVariants(selectEl: HTMLSelectElement, list: ProbedVariant[], t: (typeof STRINGS)["en"], currentSelected: ModelVariantId): ModelVariantId {
+  selectEl.innerHTML = "";
   for (const v of list) {
     const opt = document.createElement("option");
     opt.value = v.id;
@@ -404,12 +441,136 @@ function renderVariantOptions(): void {
     } else {
       opt.textContent = upper;
     }
-    refs.variantSelect.appendChild(opt);
+    selectEl.appendChild(opt);
   }
-  const chosen = list.find((v) => v.id === state.selectedVariant && v.available);
+  const chosen = list.find((v) => v.id === currentSelected && v.available);
   const fallback = list.find((v) => v.available);
-  state.selectedVariant = chosen?.id ?? fallback?.id ?? "q4";
-  refs.variantSelect.value = state.selectedVariant;
+  const finalId = chosen?.id ?? fallback?.id ?? "q4";
+  selectEl.value = finalId;
+  return finalId;
+}
+
+function renderVariantOptions(): void {
+  const t = STRINGS[state.uiLang];
+  const fallbackM5: ProbedVariant[] = [
+    { id: "q4", available: true, subpath: "", codecSubPath: "codec/", lmSubPath: "lm/" },
+    { id: "q8", available: false, subpath: "q8/", codecSubPath: "codec/", lmSubPath: "lm/" },
+    { id: "f16", available: false, subpath: "f16/", codecSubPath: "codec/", lmSubPath: "lm/" },
+  ];
+  const fallbackQwen: ProbedVariant[] = [
+    { id: "q4", available: true, subpath: "", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
+    { id: "q8", available: false, subpath: "q8/", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
+    { id: "f16", available: false, subpath: "f16/", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
+  ];
+  const m5List = state.allVariants["m5-tts-50m"].length > 0 ? state.allVariants["m5-tts-50m"] : fallbackM5;
+  const qwenList = state.allVariants["qwen3-tts-0.6b"].length > 0 ? state.allVariants["qwen3-tts-0.6b"] : fallbackQwen;
+
+  const m5Sel = populateSelectVariants(refs.variantSelect, m5List, t, state.selectedVariant);
+  const qwenSel = populateSelectVariants(refs.qwenVariantSelect, qwenList, t, state.selectedVariant);
+  state.variants = state.selectedModel === "qwen3-tts-0.6b" ? qwenList : m5List;
+  state.selectedVariant = state.selectedModel === "qwen3-tts-0.6b" ? qwenSel : m5Sel;
+}
+
+function renderModelSelection(): void {
+  const t = STRINGS[state.uiLang];
+  const isM5 = state.selectedModel === "m5-tts-50m";
+  const isQwen = state.selectedModel === "qwen3-tts-0.6b";
+  refs.modelCardM5.classList.toggle("active", isM5);
+  refs.modelCardM5.classList.toggle("selected", isM5);
+  refs.modelCardM5.setAttribute("aria-pressed", String(isM5));
+  refs.modelCardQwen3.classList.toggle("active", isQwen);
+  refs.modelCardQwen3.classList.toggle("selected", isQwen);
+  refs.modelCardQwen3.setAttribute("aria-pressed", String(isQwen));
+
+  if (isM5) {
+    refs.m5StatusPill.className = "pill pill-ok";
+    refs.m5StatusPill.textContent =
+      state.modelLoaded && state.loadedModel === "m5-tts-50m"
+        ? t.statusSelectedLoaded
+        : t.statusSelected;
+    refs.qwenStatusPill.className = "pill pill-accent";
+    refs.qwenStatusPill.textContent = t.statusAvailableSwitch;
+  } else {
+    refs.qwenStatusPill.className = "pill pill-ok";
+    refs.qwenStatusPill.textContent =
+      state.modelLoaded && state.loadedModel === "qwen3-tts-0.6b"
+        ? t.statusSelectedLoaded
+        : t.statusSelected;
+    refs.m5StatusPill.className = "pill pill-accent";
+    refs.m5StatusPill.textContent = t.statusAvailableSwitch;
+  }
+
+  refs.qwenModeXvectorBtn.classList.toggle("active", state.selectedMode === "xvector");
+  refs.qwenModeIclBtn.classList.toggle("active", state.selectedMode === "icl");
+  refs.qwenModeHint.textContent =
+    state.selectedMode === "icl" ? t.qwenModeHintIcl : t.qwenModeHintXvector;
+
+  if (isQwen) {
+    refs.refTextLabel.textContent =
+      state.selectedMode === "icl" ? t.refTextRequiredIcl : t.refTextOptionalXvec;
+    refs.loadPrivacyNote.textContent = t.loadPrivacyNoteQwen3;
+    refs.loaderPrivacyCopy.textContent = t.loadPrivacyNoteQwen3;
+  } else {
+    refs.refTextLabel.textContent = t.refTextLabel;
+    refs.loadPrivacyNote.textContent = t.loadPrivacyNote;
+    refs.loaderPrivacyCopy.textContent = t.loadPrivacyNote;
+  }
+
+  // Enable Qwen3-only languages when Qwen3 is active.
+  for (const code of ["Spanish", "Portuguese", "Russian", "Italian"]) {
+    const opt = refs.targetLangSelect.querySelector<HTMLOptionElement>(`option[value="${code}"]`);
+    if (opt) {
+      opt.disabled = !isQwen;
+    }
+  }
+  if (!isQwen && ["Spanish", "Portuguese", "Russian", "Italian"].includes(refs.targetLangSelect.value)) {
+    refs.targetLangSelect.value = "auto";
+  }
+}
+
+function prefillRefTranscriptIfEmpty(): void {
+  if (refs.refTextInput.value.trim().length > 0) {
+    return;
+  }
+  const sample = BUILTIN_SAMPLES[state.quickSampleLang];
+  refs.refTextInput.value = sample.refText;
+  refs.refPresetSelect.value = sample.presetId;
+}
+
+function selectModel(modelId: ModelId): void {
+  if (state.loadingModel || state.synthesizing || state.runningSampleDemo) {
+    return;
+  }
+  if (state.selectedModel === modelId) {
+    return;
+  }
+  state.selectedModel = modelId;
+  state.modelLoaded = state.loadedModel === modelId;
+  if (modelId === "qwen3-tts-0.6b") {
+    if (refs.topkInput.value === "10") {
+      refs.topkInput.value = "50";
+    }
+    prefillRefTranscriptIfEmpty();
+  } else if (refs.topkInput.value === "50") {
+    refs.topkInput.value = "10";
+  }
+  renderVariantOptions();
+  renderModelSelection();
+  updateButtons();
+}
+
+function selectMode(mode: Qwen3CloneMode): void {
+  if (state.loadingModel || state.synthesizing || state.runningSampleDemo) {
+    return;
+  }
+  state.selectedMode = mode;
+  if (state.selectedModel !== "qwen3-tts-0.6b") {
+    selectModel("qwen3-tts-0.6b");
+  }
+  if (mode === "icl") {
+    prefillRefTranscriptIfEmpty();
+  }
+  renderModelSelection();
 }
 
 function renderCacheBadges(): void {
@@ -421,15 +582,19 @@ function renderCacheBadges(): void {
     refs.cacheHitBadge.textContent = t.cacheNotLoaded;
     refs.sharedCodecBadge.className = "pill pill-neutral";
     refs.sharedCodecBadge.textContent = t.codecPending;
+    refs.sharedCodecBanner.className = "shared-codec-banner pending";
+    refs.sharedCodecBannerText.textContent = t.sharedCodecBannerIdle;
+    refs.sharedCodecBannerDetail.textContent = `codec_id: qwen3-tts-tokenizer-12hz-v2`;
     return;
   }
   const s = state.loadStats;
+  const activeSrc = s.activeSource || s.shardSource;
   const sourceClass =
-    s.shardSource === "Browser Cache" || s.shardSource === "Primary (R2)"
+    activeSrc === "Browser Cache" || activeSrc === "Primary (R2)"
       ? "pill pill-ok"
       : "pill pill-accent";
   refs.shardSourceBadge.className = sourceClass;
-  refs.shardSourceBadge.textContent = `${t.sourceLabelPrefix}: ${s.shardSource}`;
+  refs.shardSourceBadge.textContent = `${t.sourceLabelPrefix}: ${activeSrc}`;
 
   if (s.cacheHit) {
     refs.cacheHitBadge.className = "pill pill-ok";
@@ -438,9 +603,37 @@ function renderCacheBadges(): void {
     refs.cacheHitBadge.className = "pill pill-accent";
     refs.cacheHitBadge.textContent = `${t.coldLoadLabel}: ${s.cacheMisses} net / ${s.cacheHits} hit`;
   }
-  const sharedPct = s.sharedCodecHits > 0 && s.sharedCodecHits === s.sharedCodecTotal;
-  refs.sharedCodecBadge.className = sharedPct ? "pill pill-ok" : "pill pill-neutral";
-  refs.sharedCodecBadge.textContent = `${t.sharedCodecLabel}: ${s.sharedCodecHits}/${s.sharedCodecTotal}`;
+
+  const cCached = s.codecShardsCached ?? s.sharedCodecHits;
+  const cTotal = s.codecShardsTotal ?? s.sharedCodecTotal;
+  const cNet = s.codecShardsNetwork ?? Math.max(0, cTotal - cCached);
+  const cRedown = s.codecBytesRedownloaded ?? 0;
+  const mCached = s.modelShardsCached ?? Math.max(0, s.cacheHits - cCached);
+  const mNet = s.modelShardsNetwork ?? Math.max(0, s.cacheMisses - cNet);
+  const allCodecCached = cTotal > 0 && cCached === cTotal && cRedown === 0;
+
+  if (allCodecCached) {
+    refs.sharedCodecBadge.className = "pill pill-ok";
+    refs.sharedCodecBadge.textContent =
+      state.uiLang === "ko"
+        ? `12Hz 코덱: ${cCached}/${cTotal} 캐시됨 · 0 B`
+        : `Shared 12Hz Codec: ${cCached}/${cTotal} Cached · 0 B`;
+    refs.sharedCodecBanner.className = "shared-codec-banner hit";
+    refs.sharedCodecBannerText.textContent =
+      state.uiLang === "ko"
+        ? `공유 12Hz 코덱: ${cCached}/${cTotal} 캐시됨 · 재다운로드 0 B (Shared 12Hz Codec: ${cCached}/${cTotal} Cached · 0 B re-downloaded)`
+        : `Shared 12Hz Codec: ${cCached}/${cTotal} Cached · 0 B re-downloaded`;
+    refs.sharedCodecBannerDetail.textContent = `model ${s.modelId} · LM: ${mCached} cached / ${mNet} net · ${s.storageBackend}`;
+  } else {
+    refs.sharedCodecBadge.className = "pill pill-accent";
+    refs.sharedCodecBadge.textContent = `12Hz Codec: ${cCached}/${cTotal} (${fmtBytesMiB(cRedown)} net)`;
+    refs.sharedCodecBanner.className = "shared-codec-banner cold";
+    refs.sharedCodecBannerText.textContent =
+      state.uiLang === "ko"
+        ? `공유 12Hz 코덱: ${cCached}/${cTotal} 캐시 · ${cNet}개 다운로드 (${fmtBytesMiB(cRedown)})`
+        : `Shared 12Hz Codec: ${cCached}/${cTotal} Cached · ${cNet} downloaded (${fmtBytesMiB(cRedown)})`;
+    refs.sharedCodecBannerDetail.textContent = `model ${s.modelId} · LM: ${mCached} cached / ${mNet} net · ${activeSrc}`;
+  }
 }
 
 function renderBackendBadge(): void {
@@ -458,15 +651,20 @@ function renderBackendBadge(): void {
 function renderLoadTelemetry(s: LoadStats): void {
   const backendText =
     s.requestedBackend === "auto" && s.backend === "cpu" ? "cpu (auto)" : s.backend;
-  refs.tBackend.textContent = backendText;
-  refs.tSource.textContent = s.shardSource;
+  refs.tBackend.textContent = `${backendText} · ${s.modelId}`;
+  refs.tSource.textContent = s.activeSource || s.shardSource;
   refs.tBreakdown.textContent = `R2: ${s.primaryShardHits} · HF: ${s.mirrorShardHits} · Cache: ${s.cacheHits}`;
   refs.tFailovers.textContent =
     s.failoverCount > 0
       ? `${s.failoverCount} (${s.manifestFailovers}m / ${s.shardFailovers}s)`
       : "0";
   refs.tLoad.textContent = fmtMs(s.loadMs);
-  refs.tCache.textContent = `${s.cacheHits}/${s.totalShards} · 12Hz ${s.sharedCodecHits}/${s.sharedCodecTotal}`;
+  const cCached = s.codecShardsCached ?? s.sharedCodecHits;
+  const cTotal = s.codecShardsTotal ?? s.sharedCodecTotal;
+  const cRedown = s.codecBytesRedownloaded ?? 0;
+  const mCached = s.modelShardsCached ?? Math.max(0, s.cacheHits - cCached);
+  const mTotal = s.modelShardsTotal ?? Math.max(0, s.totalShards - cTotal);
+  refs.tCache.textContent = `codec ${cCached}/${cTotal} (${cRedown} B net) · LM ${mCached}/${mTotal}`;
   refs.tMem.textContent = `${(s.peakWasmBytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
@@ -501,10 +699,10 @@ function applyLanguage(lang: UiLang): void {
   refs.modelSectionTitle.textContent = t.modelSectionTitle;
   refs.modelSectionDesc.textContent = t.modelSectionDesc;
   refs.m5Meta.textContent = t.m5Meta;
-  refs.m5StatusPill.textContent = t.statusActive;
   refs.variantLabel.textContent = t.variantLabel;
   refs.qwenMeta.textContent = t.qwenMeta;
-  refs.qwenStatusPill.textContent = t.statusUpcoming;
+  refs.qwenModeXvectorBtn.textContent = t.qwenModeXvector;
+  refs.qwenModeIclBtn.textContent = t.qwenModeIcl;
   refs.qwenNote.textContent = t.qwenNote;
   refs.sovitsMeta.textContent = t.sovitsMeta;
   refs.sovitsStatusPill.textContent = t.statusUpcoming;
@@ -519,7 +717,6 @@ function applyLanguage(lang: UiLang): void {
   refs.clearCacheBtn.textContent = t.clearCacheBtn;
   refs.refSectionTitle.textContent = t.refSectionTitle;
   refs.presetLabel.textContent = t.presetLabel;
-  refs.refTextLabel.textContent = t.refTextLabel;
   refs.refTextInput.placeholder = t.refTextPlaceholder;
   refs.micBtn.textContent = micRecorder.isRecording ? t.stopMicBtn : t.recordMicBtn;
   refs.uploadBtnText.textContent = t.uploadAudioBtn;
@@ -530,6 +727,11 @@ function applyLanguage(lang: UiLang): void {
   refs.trimStartLabel.textContent = t.trimStartLabel;
   refs.trimEndLabel.textContent = t.trimEndLabel;
   refs.synthSectionTitle.textContent = t.synthSectionTitle;
+  refs.targetLangLabel.textContent = t.targetLangLabel;
+  const autoOpt = refs.targetLangSelect.querySelector<HTMLOptionElement>('option[value="auto"]');
+  if (autoOpt) {
+    autoOpt.textContent = t.targetLangAuto;
+  }
   refs.sampleEnBtn.textContent = t.enSampleBtn;
   refs.sampleKoBtn.textContent = t.koSampleBtn;
   refs.targetTextLabel.textContent = t.targetTextLabel;
@@ -563,6 +765,7 @@ function applyLanguage(lang: UiLang): void {
   refs.codecIdFooter.textContent = `12Hz codec: ${SHARED_CODEC_12HZ_SHA256.slice(0, 8)}…`;
 
   renderQuickSampleToggle();
+  renderModelSelection();
   renderBackendBadge();
   renderCacheBadges();
   renderVariantOptions();
@@ -712,12 +915,20 @@ async function loadSampleRefUrl(
 async function refreshVariants(): Promise<void> {
   const rawPrimary = refs.modelBaseInput.value.trim() || envDefaultModelBase;
   const rawMirror = refs.modelMirrorInput.value.trim();
-  state.variants = await probeModelVariants(rawPrimary, rawMirror, fetchTimeoutMs);
+  state.allVariants = await probeAllModels(rawPrimary, rawMirror, fetchTimeoutMs);
   renderVariantOptions();
 }
 
+function resolveSelectedVariantMeta(): ProbedVariant | null {
+  const list = state.allVariants[state.selectedModel];
+  if (!list || list.length === 0) {
+    return null;
+  }
+  return list.find((v) => v.id === state.selectedVariant && v.available) ?? list.find((v) => v.available) ?? null;
+}
+
 function resolveSelectedEndpointUrls(): string[] {
-  const chosen = state.variants.find((v) => v.id === state.selectedVariant && v.available);
+  const chosen = resolveSelectedVariantMeta();
   const subpath = chosen ? chosen.subpath : "";
   const rawPrimary = refs.modelBaseInput.value.trim() || envDefaultModelBase;
   const rawMirror = refs.modelMirrorInput.value.trim();
@@ -730,9 +941,50 @@ async function resetEndpointsToDefaults(): Promise<void> {
   await refreshVariants();
 }
 
-function loadModel(clearCache = false): Promise<LoadStats> {
+async function recycleWorkerIfNeeded(): Promise<void> {
+  if (!state.workerHasLoadedEngine) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const timer = window.setTimeout(() => {
+      pendingUnload = null;
+      resolve();
+    }, 1500);
+    pendingUnload = {
+      resolve: () => {
+        window.clearTimeout(timer);
+        resolve();
+      },
+    };
+    try {
+      worker.postMessage({ type: "unload" } satisfies WorkerRequest);
+    } catch {
+      window.clearTimeout(timer);
+      pendingUnload = null;
+      resolve();
+    }
+  });
+  worker.terminate();
+  worker = spawnWorker();
+  attachWorkerHandlers(worker);
+  state.workerHasLoadedEngine = false;
+  state.loadedModel = null;
+  state.modelLoaded = false;
+  state.workerRecycleCount += 1;
+}
+
+async function unloadModel(): Promise<void> {
+  if (state.loadingModel || state.synthesizing) {
+    return;
+  }
+  await recycleWorkerIfNeeded();
+  renderModelSelection();
+  updateButtons();
+}
+
+async function loadModel(clearCache = false): Promise<LoadStats> {
   if (pendingLoad) {
-    return Promise.reject(new Error("Model load already in progress."));
+    throw new Error("Model load already in progress.");
   }
   setError(null);
   state.loadingModel = true;
@@ -742,15 +994,25 @@ function loadModel(clearCache = false): Promise<LoadStats> {
   refs.loadProgressBar.style.width = "2%";
   refs.loadProgressTrack.setAttribute("aria-valuenow", "2");
 
+  // Free device buffers and terminate the old WASM linear memory before switching/reloading.
+  await recycleWorkerIfNeeded();
+
   const resolvedWasmUrl = new URL(wasmUrl, window.location.href).href;
   const modelBaseUrls = resolveSelectedEndpointUrls();
+  const chosenMeta = resolveSelectedVariantMeta();
   const backend = (refs.backendSelect.value || "auto") as BackendOption;
   const storage = (refs.storageSelect.value || "auto") as StorageOption;
+  const targetModelId = state.selectedModel;
 
   return new Promise<LoadStats>((resolve, reject) => {
     pendingLoad = { resolve, reject };
     const msg: WorkerRequest = {
       type: "load_bundle",
+      modelId: targetModelId,
+      codecSubPath: chosenMeta?.codecSubPath || "codec/",
+      lmSubPath:
+        chosenMeta?.lmSubPath ||
+        (targetModelId === "qwen3-tts-0.6b" ? "qwen3-tts-0.6b/lm/" : "lm/"),
       wasmUrl: resolvedWasmUrl,
       modelBaseUrls,
       fetchTimeoutMs,
@@ -776,14 +1038,26 @@ function clearCache(): Promise<void> {
 
 function buildSynthOptions(): SynthOptions {
   const target = refs.targetTextInput.value.trim();
+  const selectedLang = refs.targetLangSelect.value as TargetLangOption;
   const hasHangul = /[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/.test(target);
+  const lang =
+    selectedLang && selectedLang !== "auto"
+      ? selectedLang
+      : hasHangul
+        ? "Korean"
+        : "English";
+  const isQwen = state.selectedModel === "qwen3-tts-0.6b";
+  const defaultTopK = isQwen ? 50 : 10;
   const options: SynthOptions = {
-    lang: hasHangul ? "Korean" : "English",
+    mode: isQwen ? state.selectedMode : undefined,
+    lang,
     greedy: refs.greedyCheckbox.checked,
     temperature: Number(refs.tempInput.value || 0.9),
-    topK: Math.max(1, Math.round(Number(refs.topkInput.value || 10))),
+    topK: Math.max(1, Math.round(Number(refs.topkInput.value || defaultTopK))),
+    topP: 1.0,
+    repetitionPenalty: 1.05,
     seed: Math.max(0, Math.round(Number(refs.seedInput.value || 42))),
-    minFrames: 6,
+    minFrames: isQwen ? 2 : 6,
     maxFrames: Math.max(12, Math.round(Number(refs.maxFramesInput.value || 400))),
     trimRefSilence: false,
   };
@@ -806,8 +1080,14 @@ function synthesize(): Promise<SynthTelemetry | null> {
   }
   const refText = refs.refTextInput.value.trim();
   const targetText = refs.targetTextInput.value.trim();
-  if (!refText || !targetText) {
-    const err = new Error("Both reference transcript and target text are required.");
+  const refRequired =
+    state.selectedModel !== "qwen3-tts-0.6b" || state.selectedMode === "icl";
+  if ((refRequired && !refText) || !targetText) {
+    const err = new Error(
+      refRequired
+        ? "Both reference transcript and target text are required."
+        : "Target text is required."
+    );
     setError(err.message);
     return Promise.reject(err);
   }
@@ -853,7 +1133,7 @@ async function trySampleVoice(sampleLang?: UiLang): Promise<SynthTelemetry | nul
     refs.refPresetSelect.value = sample.presetId;
     refs.targetTextInput.value = sample.targetText;
     await loadSampleRefUrl(sample.url, sample.refText, true);
-    if (!state.modelLoaded) {
+    if (!state.modelLoaded || state.loadedModel !== state.selectedModel) {
       await loadModel(false);
     }
     return await synthesize();
@@ -893,146 +1173,162 @@ function triggerDownload(): boolean {
   return true;
 }
 
-worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-  const msg = event.data;
-  if (!msg) {
-    return;
-  }
-
-  if (msg.type === "load_progress") {
-    const p: LoadProgressEvent = msg.progress;
-    const pct =
-      p.totalBytes > 0
-        ? Math.min(100, Math.round(((p.downloadedBytes + p.cachedBytes) / p.totalBytes) * 100))
-        : p.overallTotalShards > 0
-          ? Math.round((p.overallShardsLoaded / p.overallTotalShards) * 100)
-          : 5;
-    refs.loadProgressBar.style.width = `${Math.max(4, pct)}%`;
-    refs.loadProgressTrack.setAttribute("aria-valuenow", String(pct));
-    refs.loadProgressDetail.textContent = `${p.overallShardsLoaded} / ${p.overallTotalShards} shards · ${fmtBytesMiB(
-      p.downloadedBytes + p.cachedBytes
-    )} / ${fmtBytesMiB(p.totalBytes)}${
-      p.downloadedBytes > 0 ? ` (${fmtBytesMiB(p.downloadedBytes)} net)` : ""
-    }`;
-    if (p.stage === "init") {
-      refs.loadStatusText.textContent = STRINGS[state.uiLang].loadStatusInit;
-    } else {
-      const src = p.source || (p.fromCache ? "Browser Cache" : "Primary (R2)");
-      const fo = p.failoverCount && p.failoverCount > 0 ? ` · ${p.failoverCount} failovers` : "";
-      refs.loadStatusText.textContent = `Loading ${p.stage} shard ${p.shardsLoaded ?? p.overallShardsLoaded}/${p.totalShards ?? p.overallTotalShards} (${src}${fo})…`;
+function attachWorkerHandlers(targetWorker: Worker): void {
+  targetWorker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+    const msg = event.data;
+    if (!msg) {
+      return;
     }
-    return;
-  }
 
-  if (msg.type === "bundle_loaded") {
-    state.loadingModel = false;
-    state.modelLoaded = true;
-    state.loadStats = msg.loadStats;
-    state.manifestSummary = msg.manifestSummary;
-    refs.loadProgressBar.style.width = "100%";
-    refs.loadProgressTrack.setAttribute("aria-valuenow", "100");
-    refs.loadProgressDetail.textContent = `${msg.loadStats.totalShards} / ${msg.loadStats.totalShards} shards · ${fmtBytesMiB(
-      msg.manifestSummary.totalBytes
-    )} (${msg.loadStats.cacheMisses === 0 ? "0 net" : `${msg.loadStats.cacheMisses} net`} · ${msg.loadStats.shardSource})`;
-    refs.loadStatusText.textContent = `${STRINGS[state.uiLang].loadStatusDone} (${msg.loadStats.backend}, ${msg.loadStats.shardSource}, ${fmtMs(
-      msg.loadStats.loadMs
-    )})`;
-    renderBackendBadge();
-    renderCacheBadges();
-    renderLoadTelemetry(msg.loadStats);
-    updateButtons();
-    if (state.refDecoded) {
-      refs.synthStatusText.textContent = STRINGS[state.uiLang].loadStatusDone;
+    if (msg.type === "unloaded") {
+      pendingUnload?.resolve();
+      pendingUnload = null;
+      return;
     }
-    pendingLoad?.resolve(msg.loadStats);
-    pendingLoad = null;
-    return;
-  }
 
-  if (msg.type === "cache_cleared") {
-    state.loadStats = null;
-    state.modelLoaded = false;
-    state.manifestSummary = null;
-    refs.loadProgressBar.style.width = "0%";
-    refs.loadProgressTrack.setAttribute("aria-valuenow", "0");
-    refs.loadProgressDetail.textContent = "0 / 0 shards · 0.0 / 0.0 MiB";
-    refs.loadStatusText.textContent = STRINGS[state.uiLang].cacheCleared;
-    refs.tSource.textContent = "—";
-    refs.tBreakdown.textContent = "—";
-    refs.tFailovers.textContent = "—";
-    renderBackendBadge();
-    renderCacheBadges();
-    updateButtons();
-    pendingClear?.resolve();
-    pendingClear = null;
-    return;
-  }
-
-  if (msg.type === "synth_progress") {
-    state.synthStages.push(msg.progress);
-    applyStageProgress(msg.progress);
-    return;
-  }
-
-  if (msg.type === "synth_done") {
-    state.synthesizing = false;
-    state.lastWavBytes = msg.wavBytes;
-    state.lastTelemetry = msg.telemetry;
-    state.outSamples = decodeOutputWavSamples(msg.wavBytes);
-
-    if (state.outBlobUrl) {
-      URL.revokeObjectURL(state.outBlobUrl);
+    if (msg.type === "load_progress") {
+      const p: LoadProgressEvent = msg.progress;
+      const pct =
+        p.totalBytes > 0
+          ? Math.min(100, Math.round(((p.downloadedBytes + p.cachedBytes) / p.totalBytes) * 100))
+          : p.overallTotalShards > 0
+            ? Math.round((p.overallShardsLoaded / p.overallTotalShards) * 100)
+            : 5;
+      refs.loadProgressBar.style.width = `${Math.max(4, pct)}%`;
+      refs.loadProgressTrack.setAttribute("aria-valuenow", String(pct));
+      refs.loadProgressDetail.textContent = `${p.overallShardsLoaded} / ${p.overallTotalShards} shards · ${fmtBytesMiB(
+        p.downloadedBytes + p.cachedBytes
+      )} / ${fmtBytesMiB(p.totalBytes)}${
+        p.downloadedBytes > 0 ? ` (${fmtBytesMiB(p.downloadedBytes)} net)` : ""
+      }`;
+      if (p.stage === "init") {
+        refs.loadStatusText.textContent = STRINGS[state.uiLang].loadStatusInit;
+      } else {
+        const src = p.source || (p.fromCache ? "Browser Cache" : "Primary (R2)");
+        const fo = p.failoverCount && p.failoverCount > 0 ? ` · ${p.failoverCount} failovers` : "";
+        refs.loadStatusText.textContent = `Loading ${p.stage} shard ${p.shardsLoaded ?? p.overallShardsLoaded}/${p.totalShards ?? p.overallTotalShards} (${src}${fo})…`;
+      }
+      return;
     }
-    state.outBlobUrl = URL.createObjectURL(
-      new Blob([msg.wavBytes.slice()], { type: "audio/wav" })
-    );
-    refs.outAudio.src = state.outBlobUrl;
-    refs.outDurationLabel.textContent = `${msg.telemetry.audioDurationSec.toFixed(2)} s · 24 kHz`;
-    drawOutputWaveform(refs.outWaveformCanvas, state.outSamples);
-    renderTelemetry(msg.telemetry);
 
-    refs.stageEncoding.className = "stage-step done";
-    refs.stageGenerating.className = "stage-step done";
-    refs.stageDecoding.className = "stage-step done";
-    refs.synthStatusText.textContent = `${STRINGS[state.uiLang].synthDone} (${msg.telemetry.framesGenerated}f, ${fmtMs(
-      msg.telemetry.totalInferMs
-    )}, RTF ${msg.telemetry.rtf.toFixed(2)}×)`;
-    updateButtons();
-    pendingSynth?.resolve(msg.telemetry);
-    pendingSynth = null;
-    return;
-  }
-
-  if (msg.type === "synth_cancelled") {
-    state.synthesizing = false;
-    state.lastCancelFrames = msg.framesGenerated;
-    resetStageStepper();
-    refs.synthStatusText.textContent = `${STRINGS[state.uiLang].synthCancelled} (${msg.framesGenerated}f)`;
-    updateButtons();
-    pendingSynth?.resolve(null);
-    pendingSynth = null;
-    return;
-  }
-
-  if (msg.type === "error") {
-    setError(msg.message);
-    if (msg.scope === "load") {
+    if (msg.type === "bundle_loaded") {
       state.loadingModel = false;
+      state.modelLoaded = true;
+      state.workerHasLoadedEngine = true;
+      state.loadedModel = msg.loadStats.modelId;
+      state.loadStats = msg.loadStats;
+      state.manifestSummary = msg.manifestSummary;
+      refs.loadProgressBar.style.width = "100%";
+      refs.loadProgressTrack.setAttribute("aria-valuenow", "100");
+      const activeSrc = msg.loadStats.activeSource || msg.loadStats.shardSource;
+      refs.loadProgressDetail.textContent = `${msg.loadStats.totalShards} / ${msg.loadStats.totalShards} shards · ${fmtBytesMiB(
+        msg.manifestSummary.totalBytes
+      )} (${msg.loadStats.cacheMisses === 0 ? "0 net" : `${msg.loadStats.cacheMisses} net`} · ${activeSrc})`;
+      refs.loadStatusText.textContent = `${STRINGS[state.uiLang].loadStatusDone} (${msg.loadStats.modelId}, ${msg.loadStats.backend}, ${activeSrc}, ${fmtMs(
+        msg.loadStats.loadMs
+      )})`;
+      renderModelSelection();
+      renderBackendBadge();
+      renderCacheBadges();
+      renderLoadTelemetry(msg.loadStats);
       updateButtons();
-      pendingLoad?.reject(new Error(msg.message));
+      if (state.refDecoded) {
+        refs.synthStatusText.textContent = STRINGS[state.uiLang].loadStatusDone;
+      }
+      pendingLoad?.resolve(msg.loadStats);
       pendingLoad = null;
-    } else if (msg.scope === "cache") {
-      pendingClear?.reject(new Error(msg.message));
-      pendingClear = null;
-    } else {
-      state.synthesizing = false;
-      resetStageStepper();
-      updateButtons();
-      pendingSynth?.reject(new Error(msg.message));
-      pendingSynth = null;
+      return;
     }
-  }
-};
+
+    if (msg.type === "cache_cleared") {
+      state.loadStats = null;
+      state.modelLoaded = false;
+      state.loadedModel = null;
+      state.manifestSummary = null;
+      refs.loadProgressBar.style.width = "0%";
+      refs.loadProgressTrack.setAttribute("aria-valuenow", "0");
+      refs.loadProgressDetail.textContent = "0 / 0 shards · 0.0 / 0.0 MiB";
+      refs.loadStatusText.textContent = STRINGS[state.uiLang].cacheCleared;
+      refs.tSource.textContent = "—";
+      refs.tBreakdown.textContent = "—";
+      refs.tFailovers.textContent = "—";
+      renderModelSelection();
+      renderBackendBadge();
+      renderCacheBadges();
+      updateButtons();
+      pendingClear?.resolve();
+      pendingClear = null;
+      return;
+    }
+
+    if (msg.type === "synth_progress") {
+      state.synthStages.push(msg.progress);
+      applyStageProgress(msg.progress);
+      return;
+    }
+
+    if (msg.type === "synth_done") {
+      state.synthesizing = false;
+      state.lastWavBytes = msg.wavBytes;
+      state.lastTelemetry = msg.telemetry;
+      state.outSamples = decodeOutputWavSamples(msg.wavBytes);
+
+      if (state.outBlobUrl) {
+        URL.revokeObjectURL(state.outBlobUrl);
+      }
+      state.outBlobUrl = URL.createObjectURL(
+        new Blob([msg.wavBytes.slice()], { type: "audio/wav" })
+      );
+      refs.outAudio.src = state.outBlobUrl;
+      refs.outDurationLabel.textContent = `${msg.telemetry.audioDurationSec.toFixed(2)} s · 24 kHz`;
+      drawOutputWaveform(refs.outWaveformCanvas, state.outSamples);
+      renderTelemetry(msg.telemetry);
+
+      refs.stageEncoding.className = "stage-step done";
+      refs.stageGenerating.className = "stage-step done";
+      refs.stageDecoding.className = "stage-step done";
+      const modeTag = msg.telemetry.mode ? ` · ${msg.telemetry.mode}` : "";
+      refs.synthStatusText.textContent = `${STRINGS[state.uiLang].synthDone} (${msg.telemetry.model}${modeTag}, ${msg.telemetry.framesGenerated}f, ${fmtMs(
+        msg.telemetry.totalInferMs
+      )}, RTF ${msg.telemetry.rtf.toFixed(2)}×)`;
+      updateButtons();
+      pendingSynth?.resolve(msg.telemetry);
+      pendingSynth = null;
+      return;
+    }
+
+    if (msg.type === "synth_cancelled") {
+      state.synthesizing = false;
+      state.lastCancelFrames = msg.framesGenerated;
+      resetStageStepper();
+      refs.synthStatusText.textContent = `${STRINGS[state.uiLang].synthCancelled} (${msg.framesGenerated}f)`;
+      updateButtons();
+      pendingSynth?.resolve(null);
+      pendingSynth = null;
+      return;
+    }
+
+    if (msg.type === "error") {
+      setError(msg.message);
+      if (msg.scope === "load") {
+        state.loadingModel = false;
+        updateButtons();
+        pendingLoad?.reject(new Error(msg.message));
+        pendingLoad = null;
+      } else if (msg.scope === "cache") {
+        pendingClear?.reject(new Error(msg.message));
+        pendingClear = null;
+      } else {
+        state.synthesizing = false;
+        resetStageStepper();
+        updateButtons();
+        pendingSynth?.reject(new Error(msg.message));
+        pendingSynth = null;
+      }
+    }
+  };
+}
+attachWorkerHandlers(worker);
 
 function bindEvents(): void {
   refs.langBtnEn.addEventListener("click", () => applyLanguage("en"));
@@ -1050,9 +1346,45 @@ function bindEvents(): void {
     void trySampleVoice(state.quickSampleLang).catch(() => {});
   });
 
+  refs.modelCardM5.addEventListener("click", (ev) => {
+    if ((ev.target as HTMLElement).closest("select,button")) {
+      return;
+    }
+    selectModel("m5-tts-50m");
+  });
+  refs.modelCardM5.addEventListener("keydown", (ev) => {
+    if (ev.target === refs.modelCardM5 && (ev.key === "Enter" || ev.key === " ")) {
+      ev.preventDefault();
+      selectModel("m5-tts-50m");
+    }
+  });
+  refs.modelCardQwen3.addEventListener("click", (ev) => {
+    if ((ev.target as HTMLElement).closest("select,button")) {
+      return;
+    }
+    selectModel("qwen3-tts-0.6b");
+  });
+  refs.modelCardQwen3.addEventListener("keydown", (ev) => {
+    if (ev.target === refs.modelCardQwen3 && (ev.key === "Enter" || ev.key === " ")) {
+      ev.preventDefault();
+      selectModel("qwen3-tts-0.6b");
+    }
+  });
+  refs.qwenModeXvectorBtn.addEventListener("click", () => selectMode("xvector"));
+  refs.qwenModeIclBtn.addEventListener("click", () => selectMode("icl"));
+
   refs.variantSelect.addEventListener("change", () => {
+    state.selectedModel = "m5-tts-50m";
     state.selectedVariant = refs.variantSelect.value as ModelVariantId;
     state.modelLoaded = false;
+    renderModelSelection();
+    updateButtons();
+  });
+  refs.qwenVariantSelect.addEventListener("change", () => {
+    state.selectedModel = "qwen3-tts-0.6b";
+    state.selectedVariant = refs.qwenVariantSelect.value as ModelVariantId;
+    state.modelLoaded = false;
+    renderModelSelection();
     updateButtons();
   });
 
@@ -1303,6 +1635,15 @@ async function maybeRunAutomation(): Promise<void> {
         await fetch("/api/reset-stats", { method: "POST" }).catch(() => {});
       }
       applyLanguage(step.lang);
+      if (step.modelId) {
+        selectModel(step.modelId);
+      }
+      if (step.mode) {
+        selectMode(step.mode);
+      }
+      if (step.targetLang) {
+        refs.targetLangSelect.value = step.targetLang;
+      }
       if (step.backend) {
         refs.backendSelect.value = step.backend;
       }
@@ -1310,7 +1651,8 @@ async function maybeRunAutomation(): Promise<void> {
         refs.storageSelect.value = step.storage;
       }
       refs.tempInput.value = String(step.temperature ?? 0.9);
-      refs.topkInput.value = String(step.topK ?? 10);
+      const defaultTopK = state.selectedModel === "qwen3-tts-0.6b" ? 50 : 10;
+      refs.topkInput.value = String(step.topK ?? defaultTopK);
       refs.seedInput.value = String(step.seed ?? 42);
       refs.maxFramesInput.value = String(step.maxFrames ?? 400);
       refs.greedyCheckbox.checked = Boolean(step.greedy);
@@ -1351,6 +1693,18 @@ function exposeInspectionHook(): void {
     },
     get quickSampleLang() {
       return state.quickSampleLang;
+    },
+    get selectedModel() {
+      return state.selectedModel;
+    },
+    get selectedMode() {
+      return state.selectedMode;
+    },
+    get loadedModel() {
+      return state.loadedModel;
+    },
+    get workerRecycleCount() {
+      return state.workerRecycleCount;
     },
     get isEmbedded() {
       return isEmbedded;
@@ -1406,6 +1760,9 @@ function exposeInspectionHook(): void {
     get variants() {
       return state.variants;
     },
+    get allVariants() {
+      return state.allVariants;
+    },
     get refAudio() {
       if (!state.refDecoded) {
         return null;
@@ -1426,9 +1783,12 @@ function exposeInspectionHook(): void {
         srcPresent: Boolean(refs.outAudio.src),
       };
     },
+    selectModel,
+    selectMode,
     triggerDownload,
     exportLastWavBase64: () => (state.lastWavBytes ? uint8ToBase64(state.lastWavBytes) : null),
     loadModel,
+    unloadModel,
     loadSampleRefUrl,
     trySampleVoice,
     resetEndpointsToDefaults,
@@ -1459,6 +1819,8 @@ async function initApp(): Promise<void> {
   }
   if (params.get("topK")) {
     refs.topkInput.value = params.get("topK")!;
+  } else if (state.selectedModel === "qwen3-tts-0.6b") {
+    refs.topkInput.value = "50";
   }
   if (params.get("seed")) {
     refs.seedInput.value = params.get("seed")!;

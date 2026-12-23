@@ -76,13 +76,20 @@
         </div>
 
         <div id="model-grid" class="model-grid" role="list">
-          <article class="model-card active" role="listitem" data-model-id="m5-tts-50m">
+          <article
+            id="model-card-m5"
+            class="model-card selectable active selected"
+            role="button"
+            tabindex="0"
+            aria-pressed="true"
+            data-model-id="m5-tts-50m"
+          >
             <div class="model-card-top">
               <div>
                 <h3 class="model-name">M5-TTS-50M-VoiceClone</h3>
                 <p id="m5-meta" class="model-meta">50M params · EN / KO · WebGPU &amp; CPU</p>
               </div>
-              <span id="m5-status-pill" class="pill pill-ok">Active</span>
+              <span id="m5-status-pill" class="pill pill-ok">Selected</span>
             </div>
             <div class="variant-row">
               <label id="variant-label" for="variant-select">Precision</label>
@@ -94,16 +101,51 @@
             </div>
           </article>
 
-          <article class="model-card upcoming" role="listitem" data-model-id="qwen3-tts-0.6b">
+          <article
+            id="model-card-qwen3"
+            class="model-card selectable"
+            role="button"
+            tabindex="0"
+            aria-pressed="false"
+            data-model-id="qwen3-tts-0.6b"
+          >
             <div class="model-card-top">
               <div>
                 <h3 class="model-name">Qwen3-TTS-12Hz-0.6B-Base</h3>
-                <p id="qwen-meta" class="model-meta">600M params · Higher naturalness</p>
+                <p id="qwen-meta" class="model-meta">600M params · 10 langs · x-vector &amp; ICL</p>
               </div>
-              <span id="qwen-status-pill" class="pill pill-upcoming">Upcoming</span>
+              <span id="qwen-status-pill" class="pill pill-accent">Available · Switch</span>
             </div>
+            <div class="qwen-controls-row">
+              <div class="mode-toggle" role="group" aria-label="Qwen3 cloning mode">
+                <button
+                  id="qwen-mode-xvector-btn"
+                  class="lang-btn active"
+                  type="button"
+                  data-clone-mode="xvector"
+                >
+                  x-vector
+                </button>
+                <button
+                  id="qwen-mode-icl-btn"
+                  class="lang-btn"
+                  type="button"
+                  data-clone-mode="icl"
+                >
+                  ICL
+                </button>
+              </div>
+              <select id="qwen-variant-select" class="select-input compact-select" aria-label="Qwen3 precision">
+                <option value="q4">Q4 (default)</option>
+                <option value="q8" disabled>Q8 (unavailable)</option>
+                <option value="f16" disabled>F16 (unavailable)</option>
+              </select>
+            </div>
+            <p id="qwen-mode-hint" class="model-note">
+              x-vector: Speaker embedding only (transcript optional).
+            </p>
             <p id="qwen-note" class="model-note">
-              Shares the exact 12Hz audio codec cache (0 MB codec re-download).
+              Shares the exact 12Hz audio codec cache (0 B codec re-download).
             </p>
           </article>
 
@@ -119,6 +161,13 @@
               Custom checkpoint loader hook (.ckpt / .safetensors slot reserved).
             </p>
           </article>
+        </div>
+
+        <div id="shared-codec-banner" class="shared-codec-banner pending" role="status" aria-live="polite">
+          <span id="shared-codec-banner-text">
+            Shared 12Hz Codec: Pending · Load M5-TTS-50M or Qwen3-TTS-0.6B once to reuse all 6 shards (147.3 MiB) with 0 B re-download.
+          </span>
+          <span id="shared-codec-banner-detail" class="mono muted">codec_id: qwen3-tts-tokenizer-12hz-v2</span>
         </div>
 
         <div class="loader-controls">
@@ -310,6 +359,20 @@
                 <h2 id="synth-section-title">Target Synthesis</h2>
               </div>
               <div class="quick-samples">
+                <label id="target-lang-label" class="sr-only" for="target-lang-select">Language</label>
+                <select id="target-lang-select" class="select-input compact-select" aria-label="Target language">
+                  <option value="auto">Auto (EN / KO)</option>
+                  <option value="English">English</option>
+                  <option value="Korean">Korean</option>
+                  <option value="Chinese">Chinese</option>
+                  <option value="Japanese">Japanese</option>
+                  <option value="German">German</option>
+                  <option value="French">French</option>
+                  <option value="Spanish">Spanish</option>
+                  <option value="Portuguese">Portuguese</option>
+                  <option value="Russian">Russian</option>
+                  <option value="Italian">Italian</option>
+                </select>
                 <button id="sample-en-btn" class="chip-btn" type="button">EN Sample</button>
                 <button id="sample-ko-btn" class="chip-btn" type="button">KO Sample</button>
               </div>

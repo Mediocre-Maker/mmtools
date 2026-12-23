@@ -1,4 +1,18 @@
 export type UiLang = "en" | "ko";
+export type ModelId = "m5-tts-50m" | "qwen3-tts-0.6b";
+export type Qwen3CloneMode = "xvector" | "icl";
+export type TargetLangOption =
+  | "auto"
+  | "English"
+  | "Korean"
+  | "Chinese"
+  | "Japanese"
+  | "German"
+  | "French"
+  | "Spanish"
+  | "Portuguese"
+  | "Russian"
+  | "Italian";
 export type BackendOption = "auto" | "webgpu" | "cpu";
 export type StorageOption = "auto" | "cache-api" | "indexeddb";
 export type ModelVariantId = "q4" | "q8" | "f16";
@@ -22,6 +36,7 @@ export interface FailoverEvent {
 }
 
 export interface LoadStats {
+  modelId: ModelId;
   backend: string;
   requestedBackend: string;
   fallbackReason: string | null;
@@ -39,6 +54,20 @@ export interface LoadStats {
   sharedCodecHits: number;
   sharedCodecCacheHits: number;
   sharedCodecTotal: number;
+  codecId: string;
+  codecShardsTotal: number;
+  codecShardsCached: number;
+  codecShardsNetwork: number;
+  codecBytesTotal: number;
+  codecBytesCached: number;
+  codecBytesRedownloaded: number;
+  codecSource: ShardSourceLabel;
+  modelShardsTotal: number;
+  modelShardsCached: number;
+  modelShardsNetwork: number;
+  modelBytesTotal: number;
+  modelBytesCached: number;
+  modelBytesNetwork: number;
   totalShards: number;
   storageBackend: string;
   peakWasmBytes: number;
@@ -46,6 +75,7 @@ export interface LoadStats {
   lmMaxTensorBufferBytes: number;
   lmHostEmbeddingBytes: number;
   shardSource: ShardSourceLabel;
+  activeSource: ShardSourceLabel;
   manifestSource: "Primary (R2)" | "Mirror (HF)";
   primaryShardHits: number;
   mirrorShardHits: number;
@@ -60,10 +90,13 @@ export interface LoadStats {
 }
 
 export interface SynthOptions {
+  mode?: Qwen3CloneMode;
   lang: string;
   greedy: boolean;
   temperature: number;
   topK: number;
+  topP?: number;
+  repetitionPenalty?: number;
   seed: number;
   minFrames: number;
   maxFrames: number;
@@ -85,7 +118,11 @@ export interface SynthProgressEvent {
 }
 
 export interface SynthTelemetry extends LoadStats {
+  model: string;
+  mode: Qwen3CloneMode | null;
   encodeMs: number;
+  speakerEncoderMs: number | null;
+  codecEncodeMs: number | null;
   lmMs: number;
   decodeMs: number;
   totalInferMs: number;
@@ -101,6 +138,7 @@ export interface SynthTelemetry extends LoadStats {
   greedy: boolean;
   temperature: number;
   topK: number;
+  repetitionPenalty: number | null;
   seed: number;
   maxFrames: number;
   sampleRate: number;
@@ -126,6 +164,11 @@ export interface LoadProgressEvent {
   downloadedBytes: number;
   cachedBytes: number;
   totalBytes: number;
+  codecShardsCached?: number;
+  codecShardsNetwork?: number;
+  codecBytesRedownloaded?: number;
+  modelShardsCached?: number;
+  modelShardsNetwork?: number;
   fromCache?: boolean;
   source?: string;
   failoverCount?: number;
@@ -133,23 +176,34 @@ export interface LoadProgressEvent {
 }
 
 export interface ManifestSummary {
+  modelId: ModelId;
+  packageKind: string;
   dtype: string;
   totalBytes: number;
   totalShards: number;
   codecShards: number;
   lmShards: number;
+  codecBytesTotal: number;
+  modelBytesTotal: number;
+  codecId: string;
   sharedCodecSha256: string;
 }
 
 export type WorkerRequest =
   | {
       type: "load_bundle";
+      modelId: ModelId;
+      codecSubPath?: string;
+      lmSubPath?: string;
       wasmUrl: string;
       modelBaseUrls: string[];
       fetchTimeoutMs?: number;
       backend: BackendOption;
       storage: StorageOption;
       clearCache: boolean;
+    }
+  | {
+      type: "unload";
     }
   | {
       type: "clear_cache";
@@ -173,6 +227,7 @@ export type WorkerResponse =
       loadStats: LoadStats;
       manifestSummary: ManifestSummary;
     }
+  | { type: "unloaded"; wasmMemoryBytes: number }
   | { type: "cache_cleared" }
   | { type: "synth_progress"; progress: SynthProgressEvent }
   | { type: "synth_done"; wavBytes: Uint8Array; telemetry: SynthTelemetry }

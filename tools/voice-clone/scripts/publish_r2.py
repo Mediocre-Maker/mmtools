@@ -49,13 +49,93 @@ def load_json(path: Path) -> dict[str, Any]:
     return data
 
 
-def verify_and_plan_bundle(weights_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def collect_package_shards(
+    pkg_root: Path,
+    remote_prefix: str,
+    pkg_label: str,
+    seen_rel: set[str],
+    seen_local_shas: dict[str, str],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    manifest = load_json(pkg_root / "manifest.json")
+    shard_list = manifest.get("shards")
+    if not isinstance(shard_list, list) or not shard_list:
+        raise ValueError(f"{remote_prefix}/manifest.json has no shards")
+    out: list[dict[str, Any]] = []
+    for shard in shard_list:
+        rel_inner = str(shard.get("path", "")).lstrip("/")
+        expected_bytes = int(shard.get("bytes", -1))
+        expected_sha = str(shard.get("sha256", "")).lower()
+        if not rel_inner or expected_bytes <= 0 or len(expected_sha) != 64:
+            raise ValueError(f"Invalid shard entry in {remote_prefix}/manifest.json: {shard}")
+        rel = f"{remote_prefix}/{rel_inner}"
+        if rel in seen_rel:
+            raise ValueError(f"Duplicate shard path in upload plan: {rel}")
+        seen_rel.add(rel)
+        if pkg_label == "codec" and expected_sha in seen_local_shas:
+            raise ValueError(
+                f"Duplicate shared 12Hz codec shard SHA-256 in upload plan: {expected_sha} "
+                f"({seen_local_shas[expected_sha]} and {rel})"
+            )
+        fpath = pkg_root / rel_inner
+        if not fpath.is_file():
+            raise FileNotFoundError(f"Missing shard file: {fpath}")
+        actual_sha, actual_bytes = sha256_file(fpath)
+        if actual_bytes != expected_bytes:
+            raise ValueError(
+                f"Shard size mismatch for {rel}: expected {expected_bytes}, got {actual_bytes}"
+            )
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"Shard SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}"
+            )
+        if pkg_label == "codec":
+            seen_local_shas[actual_sha] = rel
+        out.append(
+            {
+                "rel_path": rel,
+                "local_path": str(fpath),
+                "bytes": actual_bytes,
+                "sha256": actual_sha,
+                "content_type": "application/octet-stream",
+                "cache_control": IMMUTABLE_CACHE_CONTROL,
+                "kind": "shard",
+                "package": pkg_label,
+            }
+        )
+    return manifest, out
+
+
+def verify_codec_matches_shared(primary_codec_shards: list[dict[str, Any]], qwen_codec_root: Path) -> None:
+    qwen_codec_manifest = load_json(qwen_codec_root / "manifest.json")
+    shared = qwen_codec_manifest.get("shared_codec_12hz") or {}
+    if shared.get("upstream_safetensors_sha256") != EXPECTED_SHARED_CODEC_SHA256:
+        raise ValueError("Qwen3 codec manifest is missing verified shared 12Hz codec identity")
+    primary_map = {s["sha256"]: s["bytes"] for s in primary_codec_shards}
+    q_shards = qwen_codec_manifest.get("shards") or []
+    if len(q_shards) != len(primary_codec_shards):
+        raise ValueError(
+            f"Shared 12Hz codec shard count mismatch: primary={len(primary_codec_shards)} vs qwen3={len(q_shards)}"
+        )
+    for shard in q_shards:
+        rel_inner = str(shard.get("path", "")).lstrip("/")
+        fpath = qwen_codec_root / rel_inner
+        if not fpath.is_file():
+            raise FileNotFoundError(f"Missing Qwen3 codec shard: {fpath}")
+        actual_sha, actual_bytes = sha256_file(fpath)
+        if primary_map.get(actual_sha) != actual_bytes:
+            raise ValueError(
+                f"Qwen3 codec shard {rel_inner} ({actual_sha}) is not byte-identical to primary shared codec"
+            )
+
+
+def verify_and_plan_bundle(
+    weights_dir: Path, qwen3_dir: Path | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     root = weights_dir.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Weights directory does not exist: {root}")
 
-    bundle_manifest_path = root / "manifest.json"
-    bundle_manifest = load_json(bundle_manifest_path)
+    bundle_manifest = load_json(root / "manifest.json")
     if bundle_manifest.get("schema_version") != EXPECTED_SCHEMA_VERSION:
         raise ValueError(
             f"Unsupported bundle schema_version: {bundle_manifest.get('schema_version')} "
@@ -68,70 +148,89 @@ def verify_and_plan_bundle(weights_dir: Path) -> tuple[dict[str, Any], list[dict
             f"got {shared.get('upstream_safetensors_sha256')}"
         )
 
-    codec_manifest_path = root / "codec" / "manifest.json"
-    lm_manifest_path = root / "lm" / "manifest.json"
-    codec_manifest = load_json(codec_manifest_path)
-    lm_manifest = load_json(lm_manifest_path)
-
+    seen_rel: set[str] = set()
+    seen_codec_shas: dict[str, str] = {}
+    codec_manifest, codec_shards = collect_package_shards(
+        root / "codec", "codec", "codec", seen_rel, seen_codec_shas
+    )
     codec_shared = codec_manifest.get("shared_codec_12hz") or {}
     if codec_shared.get("upstream_safetensors_sha256") != EXPECTED_SHARED_CODEC_SHA256:
         raise ValueError("Codec manifest is missing verified shared 12Hz codec identity")
 
-    shards: list[dict[str, Any]] = []
-    seen_rel: set[str] = set()
-    for pkg_name, pkg_manifest in (("codec", codec_manifest), ("lm", lm_manifest)):
-        shard_list = pkg_manifest.get("shards")
-        if not isinstance(shard_list, list) or not shard_list:
-            raise ValueError(f"{pkg_name}/manifest.json has no shards")
-        for shard in shard_list:
-            rel_inner = str(shard.get("path", "")).lstrip("/")
-            expected_bytes = int(shard.get("bytes", -1))
-            expected_sha = str(shard.get("sha256", "")).lower()
-            if not rel_inner or expected_bytes <= 0 or len(expected_sha) != 64:
-                raise ValueError(f"Invalid shard entry in {pkg_name}/manifest.json: {shard}")
-            rel = f"{pkg_name}/{rel_inner}"
-            if rel in seen_rel:
-                raise ValueError(f"Duplicate shard path in manifests: {rel}")
-            seen_rel.add(rel)
-            fpath = root / rel
-            if not fpath.is_file():
-                raise FileNotFoundError(f"Missing shard file: {fpath}")
-            actual_sha, actual_bytes = sha256_file(fpath)
-            if actual_bytes != expected_bytes:
-                raise ValueError(
-                    f"Shard size mismatch for {rel}: expected {expected_bytes}, got {actual_bytes}"
-                )
-            if actual_sha != expected_sha:
-                raise ValueError(
-                    f"Shard SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}"
-                )
-            shards.append(
-                {
-                    "rel_path": rel,
-                    "local_path": str(fpath),
-                    "bytes": actual_bytes,
-                    "sha256": actual_sha,
-                    "content_type": "application/octet-stream",
-                    "cache_control": IMMUTABLE_CACHE_CONTROL,
-                    "kind": "shard",
-                }
-            )
+    lm_manifest, lm_shards = collect_package_shards(
+        root / "lm", "lm", "lm", seen_rel, seen_codec_shas
+    )
+    shards: list[dict[str, Any]] = list(codec_shards) + list(lm_shards)
+    models: list[str] = []
+    lm_kind = lm_manifest.get("package_kind", "m5-tts-lm")
+    models.append("qwen3-tts-0.6b" if lm_kind == "qwen3-tts-lm" else "m5-tts-50m")
+    lm_shard_counts: dict[str, int] = {models[0]: len(lm_shards)}
 
-    metadata_rels = [
-        "codec/config.json",
-        "lm/config.json",
-        "lm/conditioning.json",
-        "lm/tokenizer/tokenizer.json",
-        "codec/manifest.json",
-        "lm/manifest.json",
-        "manifest.json",
+    metadata_specs: list[tuple[str, Path]] = [
+        ("codec/config.json", root / "codec/config.json"),
+        ("lm/config.json", root / "lm/config.json"),
+        ("lm/tokenizer/tokenizer.json", root / "lm/tokenizer/tokenizer.json"),
+        ("codec/manifest.json", root / "codec/manifest.json"),
+        ("lm/manifest.json", root / "lm/manifest.json"),
+        ("manifest.json", root / "manifest.json"),
     ]
+    if lm_kind != "qwen3-tts-lm":
+        metadata_specs.insert(2, ("lm/conditioning.json", root / "lm/conditioning.json"))
+    elif (root / "lm/generation_config.json").is_file():
+        metadata_specs.insert(2, ("lm/generation_config.json", root / "lm/generation_config.json"))
+
+    # Optional coexisting Qwen3-TTS-0.6B sub-bundle (either staged inside weights_dir or via --qwen3-dir).
+    qwen_lm_root: Path | None = None
+    qwen_bundle_manifest_path: Path | None = None
+    if qwen3_dir is not None:
+        q_root = qwen3_dir.resolve()
+        if not q_root.is_dir():
+            raise FileNotFoundError(f"Qwen3 directory does not exist: {q_root}")
+        verify_codec_matches_shared(codec_shards, q_root / "codec")
+        qwen_lm_root = q_root / "lm"
+        if (q_root / "manifest.json").is_file():
+            qwen_bundle_manifest_path = q_root / "manifest.json"
+    elif (root / "qwen3-tts-0.6b" / "lm" / "manifest.json").is_file():
+        qwen_lm_root = root / "qwen3-tts-0.6b" / "lm"
+        if (root / "qwen3-tts-0.6b" / "manifest.json").is_file():
+            qwen_bundle_manifest_path = root / "qwen3-tts-0.6b" / "manifest.json"
+
+    if qwen_lm_root is not None:
+        q_manifest, q_shards = collect_package_shards(
+            qwen_lm_root, "qwen3-tts-0.6b/lm", "qwen3-tts-0.6b-lm", seen_rel, seen_codec_shas
+        )
+        if q_manifest.get("package_kind") != "qwen3-tts-lm":
+            raise ValueError(
+                f"Expected qwen3-tts-lm package_kind in {qwen_lm_root / 'manifest.json'}, got {q_manifest.get('package_kind')}"
+            )
+        shards.extend(q_shards)
+        if "qwen3-tts-0.6b" not in models:
+            models.append("qwen3-tts-0.6b")
+        lm_shard_counts["qwen3-tts-0.6b"] = len(q_shards)
+        metadata_specs.extend(
+            [
+                ("qwen3-tts-0.6b/lm/config.json", qwen_lm_root / "config.json"),
+                ("qwen3-tts-0.6b/lm/tokenizer/tokenizer.json", qwen_lm_root / "tokenizer/tokenizer.json"),
+                ("qwen3-tts-0.6b/lm/manifest.json", qwen_lm_root / "manifest.json"),
+            ]
+        )
+        if (qwen_lm_root / "generation_config.json").is_file():
+            metadata_specs.append(
+                ("qwen3-tts-0.6b/lm/generation_config.json", qwen_lm_root / "generation_config.json")
+            )
+        if qwen_bundle_manifest_path is not None:
+            metadata_specs.append(("qwen3-tts-0.6b/manifest.json", qwen_bundle_manifest_path))
+
+    # Deduplicate safety assertion for shared 12Hz codec shards.
+    codec_upload_paths = [item["rel_path"] for item in shards if item["package"] == "codec"]
+    duplicate_codec_uploads = len(codec_upload_paths) - len(set(codec_upload_paths))
+    if duplicate_codec_uploads != 0:
+        raise ValueError(f"Detected {duplicate_codec_uploads} duplicate shared 12Hz codec uploads")
+
     metadata_files: list[dict[str, Any]] = []
-    for rel in metadata_rels:
-        fpath = root / rel
+    for rel, fpath in metadata_specs:
         if not fpath.is_file():
             raise FileNotFoundError(f"Missing required companion/manifest file: {fpath}")
-        # Validate JSON syntax for all companion metadata and manifests.
         json.loads(fpath.read_text(encoding="utf-8"))
         digest, size = sha256_file(fpath)
         metadata_files.append(
@@ -153,7 +252,11 @@ def verify_and_plan_bundle(weights_dir: Path) -> tuple[dict[str, Any], list[dict
         "schema_version": bundle_manifest["schema_version"],
         "dtype": bundle_manifest.get("dtype"),
         "group_size": bundle_manifest.get("group_size"),
+        "models": models,
         "shared_codec_12hz_sha256": EXPECTED_SHARED_CODEC_SHA256,
+        "codec_shard_count": len(codec_shards),
+        "lm_shard_counts": lm_shard_counts,
+        "shared_codec_duplicate_uploads": duplicate_codec_uploads,
         "shard_count": len(shards),
         "metadata_count": len(metadata_files),
         "total_files": len(planned),
@@ -279,7 +382,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Verify and upload a chunked voice-clone model bundle to Cloudflare R2."
     )
-    parser.add_argument("--weights-dir", required=True, help="Path to voice-cli prep bundle dir")
+    parser.add_argument("--weights-dir", required=True, help="Path to primary/coexisting voice-cli prep bundle dir")
+    parser.add_argument(
+        "--qwen3-dir",
+        default=None,
+        help="Optional Qwen3-TTS-0.6B prep bundle dir to coexist under qwen3-tts-0.6b/lm/ sharing codec/",
+    )
     parser.add_argument(
         "--bucket",
         default=os.environ.get("R2_BUCKET", "mm-models"),
@@ -308,7 +416,8 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = parser.parse_args()
 
-    summary, planned = verify_and_plan_bundle(Path(args.weights_dir))
+    qwen3_dir = Path(args.qwen3_dir) if args.qwen3_dir else None
+    summary, planned = verify_and_plan_bundle(Path(args.weights_dir), qwen3_dir=qwen3_dir)
     cors_rules: list[dict[str, Any]] | None = None
     if args.cors_file:
         cors_rules = load_and_validate_cors(Path(args.cors_file))
@@ -345,6 +454,10 @@ def main() -> int:
             )
             print(f"Target bucket: {args.bucket} | prefix: {args.prefix.strip('/')}")
             print(f"Shared 12Hz codec SHA-256: {summary['shared_codec_12hz_sha256']}")
+            print(
+                f"Models: {', '.join(summary['models'])} | "
+                f"shared_codec_duplicate_uploads={summary['shared_codec_duplicate_uploads']}"
+            )
             if cors_rules is not None:
                 print(f"CORS rules validated: {len(cors_rules)}")
             print("Upload order (shards first, manifests last):")

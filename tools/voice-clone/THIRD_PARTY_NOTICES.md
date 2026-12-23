@@ -37,6 +37,11 @@ No pretrained model weights are committed to Git. Converted/quantized shards are
   - Upstream `model.safetensors` SHA-256: `6c1ac8578aafb07d444e284c76d16d6529e87e1971189c76ff1795bf1252d623`
   - Companion artifacts: `config.json`, `conditioning.json`, multilingual BPE `tokenizer/tokenizer.json`
   - Implementation note: The Rust + Burn (`0.22.1`) and Python baseline inference code in this repository are clean-room MIT implementations derived from the published weight format and configuration files; no code is copied or vendored from the unlicensed upstream `ASLP-lab/M5-TTS` GitHub repository.
+- **`Qwen/Qwen3-TTS-12Hz-0.6B-Base`** (`Apache-2.0`, <https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base>)
+  - Pinned revision: `5d83992436eae1d760afd27aff78a71d676296fc`
+  - Upstream `model.safetensors` SHA-256: `180b3b10eb1c9f1b4db7806d5475bae3071c0243c299d49926bab1da3b6946f6`
+  - Companion artifacts: `config.json`, `generation_config.json`, synthesized Qwen2 BPE `tokenizer/tokenizer.json` (built from `vocab.json`, `merges.txt`, and `tokenizer_config.json`)
+  - Bundled `speech_tokenizer/model.safetensors` is 100% byte-identical to the shared 12Hz audio tokenizer below (`0 B` duplication across `M5-TTS-50M` and `Qwen3-TTS-0.6B`).
 - **`ASLP-lab/M5-TTS-Audio-Tokenizer` / `Qwen/Qwen3-TTS-Tokenizer-12Hz`** (`Apache-2.0`)
   - Upstream repositories: <https://huggingface.co/ASLP-lab/M5-TTS-Audio-Tokenizer> (revision `1466860350eac199280b6eaa8e90e55dc5cf051e`) and <https://huggingface.co/Qwen/Qwen3-TTS-Tokenizer-12Hz> (revision `7dd38ad4e9bad454aae9cd937d0cd577604fe229`)
   - Byte-identical upstream `model.safetensors` SHA-256: `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`

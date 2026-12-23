@@ -16,8 +16,66 @@ pub use voice_core::{
 /// Canonical error prefix emitted when synthesis stops due to cooperative cancellation.
 pub const SYNTHESIS_CANCELLED_CODE: &str = "SYNTHESIS_CANCELLED";
 
-/// Minimum WebGPU buffer size / storage binding size required by the tiled Q4/Q8/F16 packages.
-pub const MIN_REQUIRED_GPU_BUFFER_BYTES: u64 = 18 * 1024 * 1024;
+/// Minimum WebGPU buffer size / storage binding size required by the tiled Q4/Q8/F16 packages
+/// (including Qwen3-TTS-0.6B's fused `gate_up_proj` runtime buffer of 24 MiB).
+pub const MIN_REQUIRED_GPU_BUFFER_BYTES: u64 = 24 * 1024 * 1024;
+
+/// Supported model identifiers exposed to browser JS callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WasmModelKind {
+    #[serde(rename = "m5-tts-50m")]
+    M5Tts50m,
+    #[serde(rename = "qwen3-tts-0.6b")]
+    Qwen3Tts06b,
+}
+
+impl WasmModelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::M5Tts50m => "m5-tts-50m",
+            Self::Qwen3Tts06b => "qwen3-tts-0.6b",
+        }
+    }
+}
+
+/// Parse a model ID string passed from JavaScript.
+pub fn parse_model_kind(raw: &str) -> Result<WasmModelKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "m5-tts-50m" | "m5" | "m5-tts" => Ok(WasmModelKind::M5Tts50m),
+        "qwen3-tts-0.6b" | "qwen3" | "qwen3-tts" => Ok(WasmModelKind::Qwen3Tts06b),
+        other => Err(format!(
+            "unsupported model `{other}` (expected m5-tts-50m|qwen3-tts-0.6b)"
+        )),
+    }
+}
+
+/// Supported Qwen3-TTS cloning modes exposed to browser JS callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WasmCloneMode {
+    Xvector,
+    Icl,
+}
+
+impl WasmCloneMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xvector => "xvector",
+            Self::Icl => "icl",
+        }
+    }
+}
+
+/// Parse a Qwen3 clone mode string passed from JavaScript.
+pub fn parse_clone_mode(raw: &str) -> Result<WasmCloneMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "xvector" | "x-vector" | "x_vector" => Ok(WasmCloneMode::Xvector),
+        "icl" => Ok(WasmCloneMode::Icl),
+        other => Err(format!(
+            "unsupported clone mode `{other}` (expected xvector|icl)"
+        )),
+    }
+}
 
 /// Returns the crate metadata version.
 pub fn crate_version() -> &'static str {
@@ -88,17 +146,68 @@ where
     Ok(Option::<usize>::deserialize(deserializer)?.unwrap_or_else(default_readback_batch_frames))
 }
 
+fn default_clone_mode() -> String {
+    "xvector".to_string()
+}
+
+fn default_top_p() -> f32 {
+    1.0
+}
+
+fn default_repetition_penalty() -> f32 {
+    1.05
+}
+
+fn default_subtalker_temperature() -> f32 {
+    0.9
+}
+
+fn default_subtalker_top_k() -> usize {
+    50
+}
+
 /// JSON synthesis options passed to `WasmVoiceEngine::synthesize_wav` and
 /// `WasmVoiceEngine::synthesize_wav_with_callbacks`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WasmSynthOptions {
+    #[serde(
+        default = "default_clone_mode",
+        alias = "cloneMode",
+        alias = "clone_mode"
+    )]
+    pub mode: String,
     pub lang: String,
     pub accent: String,
     pub greedy: bool,
     pub temperature: f32,
     #[serde(alias = "topK", alias = "top_k")]
     pub topk: usize,
+    #[serde(default = "default_top_p", alias = "topP", alias = "top_p")]
+    pub top_p: f32,
+    #[serde(
+        default = "default_repetition_penalty",
+        alias = "repetitionPenalty",
+        alias = "repetition_penalty"
+    )]
+    pub repetition_penalty: f32,
+    #[serde(
+        default = "default_subtalker_temperature",
+        alias = "subtalkerTemperature",
+        alias = "subtalker_temperature"
+    )]
+    pub subtalker_temperature: f32,
+    #[serde(
+        default = "default_subtalker_top_k",
+        alias = "subtalkerTopK",
+        alias = "subtalker_top_k"
+    )]
+    pub subtalker_top_k: usize,
+    #[serde(
+        alias = "noSubtalkerDosample",
+        alias = "no_subtalker_dosample"
+    )]
+    pub no_subtalker_dosample: bool,
     pub seed: u64,
     #[serde(alias = "min_frames")]
     pub min_frames: usize,
@@ -125,11 +234,17 @@ pub struct WasmSynthOptions {
 impl Default for WasmSynthOptions {
     fn default() -> Self {
         Self {
+            mode: default_clone_mode(),
             lang: "auto".to_string(),
             accent: String::new(),
             greedy: false,
             temperature: 0.9,
             topk: 10,
+            top_p: default_top_p(),
+            repetition_penalty: default_repetition_penalty(),
+            subtalker_temperature: default_subtalker_temperature(),
+            subtalker_top_k: default_subtalker_top_k(),
+            no_subtalker_dosample: false,
             seed: 42,
             min_frames: 6,
             max_frames: default_max_frames(),
@@ -140,8 +255,48 @@ impl Default for WasmSynthOptions {
     }
 }
 
+/// Parse synthesis options JSON with model-specific defaults for omitted `topK`/`minFrames`.
+pub fn parse_synth_options_for_model(
+    options_json: &str,
+    model: WasmModelKind,
+) -> Result<WasmSynthOptions, String> {
+    let trimmed = options_json.trim();
+    let mut opts: WasmSynthOptions = if trimmed.is_empty() {
+        WasmSynthOptions::default()
+    } else {
+        serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid synthesis options: {e}"))?
+    };
+
+    if model == WasmModelKind::Qwen3Tts06b {
+        let raw_obj = if trimmed.is_empty() {
+            None
+        } else {
+            serde_json::from_str::<serde_json::Value>(trimmed).ok()
+        };
+        let has_topk = raw_obj
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.contains_key("topk") || m.contains_key("topK") || m.contains_key("top_k"));
+        let has_min_frames = raw_obj
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.contains_key("minFrames") || m.contains_key("min_frames"));
+        if !has_topk {
+            opts.topk = 50;
+        }
+        if !has_min_frames {
+            opts.min_frames = 2;
+        }
+    }
+
+    validate_synth_options(&opts)?;
+    Ok(opts)
+}
+
 /// Validate user-supplied synthesis options prior to running inference.
 pub fn validate_synth_options(opts: &WasmSynthOptions) -> Result<(), String> {
+    parse_clone_mode(&opts.mode)?;
     if !opts.temperature.is_finite() || !(0.0..=5.0).contains(&opts.temperature) {
         return Err(format!(
             "temperature must be finite and within 0.0..=5.0 (got {})",
@@ -150,6 +305,29 @@ pub fn validate_synth_options(opts: &WasmSynthOptions) -> Result<(), String> {
     }
     if opts.topk == 0 {
         return Err("topK must be >= 1".to_string());
+    }
+    if !opts.top_p.is_finite() || !(0.0..=1.0).contains(&opts.top_p) {
+        return Err(format!(
+            "topP must be finite and within 0.0..=1.0 (got {})",
+            opts.top_p
+        ));
+    }
+    if !opts.repetition_penalty.is_finite() || opts.repetition_penalty <= 0.0 {
+        return Err(format!(
+            "repetitionPenalty must be finite and > 0.0 (got {})",
+            opts.repetition_penalty
+        ));
+    }
+    if !opts.subtalker_temperature.is_finite()
+        || !(0.0..=5.0).contains(&opts.subtalker_temperature)
+    {
+        return Err(format!(
+            "subtalkerTemperature must be finite and within 0.0..=5.0 (got {})",
+            opts.subtalker_temperature
+        ));
+    }
+    if opts.subtalker_top_k == 0 {
+        return Err("subtalkerTopK must be >= 1".to_string());
     }
     if opts.max_frames == 0 {
         return Err("maxFrames must be >= 1".to_string());
@@ -186,6 +364,9 @@ pub struct WasmRuntimeInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WasmSynthMetrics {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub backend: String,
     pub lang: String,
     pub ref_frames: usize,
@@ -198,9 +379,15 @@ pub struct WasmSynthMetrics {
     pub greedy: bool,
     pub temperature: f32,
     pub top_k: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repetition_penalty: Option<f32>,
     pub seed: u64,
     pub max_frames: usize,
     pub encode_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_encoder_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec_encode_ms: Option<f64>,
     pub lm_ms: f64,
     pub decode_ms: f64,
     pub total_infer_ms: f64,
@@ -229,8 +416,9 @@ mod wasm_bindings {
     use voice_core::m5_tts::{ConditioningConfig, M5Config, M5PackageLoader, M5Tts};
     use voice_core::package::PackageManifest;
     use voice_core::{
-        compute_audio_metrics, encode_wav_pcm16_bytes, read_wav_mono_24k_from_bytes,
-        resolve_lang_tag, SamplingConfig, VoiceError,
+        compute_audio_metrics, decode_qwen3_waveform_async, encode_wav_pcm16_bytes,
+        read_wav_mono_24k_from_bytes, resolve_lang_tag, resolve_qwen3_language, Qwen3CloneMode,
+        Qwen3Config, Qwen3PackageLoader, Qwen3SamplingConfig, Qwen3Tts, SamplingConfig, VoiceError,
     };
     use wasm_bindgen::prelude::*;
 
@@ -441,7 +629,27 @@ mod wasm_bindings {
         }
     }
 
-    /// Stateful browser voice-cloning engine supporting incremental shard loading and
+    enum ActiveLmLoader {
+        M5(M5PackageLoader),
+        Qwen3(Qwen3PackageLoader),
+    }
+
+    enum ActiveLm {
+        M5(M5Tts),
+        Qwen3(Box<Qwen3Tts>),
+    }
+
+    impl ActiveLm {
+        fn model_kind(&self) -> WasmModelKind {
+            match self {
+                Self::M5(_) => WasmModelKind::M5Tts50m,
+                Self::Qwen3(_) => WasmModelKind::Qwen3Tts06b,
+            }
+        }
+    }
+
+    /// Stateful browser voice-cloning engine supporting incremental shard loading,
+    /// both `M5-TTS-50M` and `Qwen3-TTS-0.6B` LMs atop the shared 12Hz codec, and
     /// WebGPU primary execution with `burn-flex` CPU fallback.
     #[wasm_bindgen]
     pub struct WasmVoiceEngine {
@@ -450,9 +658,9 @@ mod wasm_bindings {
         fallback_reason: Option<String>,
         adapter_info: Option<WasmAdapterInfo>,
         codec_loader: Option<CodecPackageLoader>,
-        lm_loader: Option<M5PackageLoader>,
+        lm_loader: Option<ActiveLmLoader>,
         codec: Option<Codec12Hz>,
-        lm: Option<M5Tts>,
+        lm: Option<ActiveLm>,
         cancel_flag: AtomicBool,
     }
 
@@ -605,6 +813,39 @@ mod wasm_bindings {
             Ok(out.into())
         }
 
+        /// Active model identifier if an LM is currently loaded.
+        pub fn active_model(&self) -> Option<String> {
+            self.lm.as_ref().map(|lm| lm.model_kind().as_str().to_string())
+        }
+
+        /// Whether the shared 12Hz codec is currently resident in memory.
+        pub fn has_codec(&self) -> bool {
+            self.codec.is_some()
+        }
+
+        /// Drop the active LM (and any in-progress LM loader) while retaining the shared 12Hz codec.
+        pub fn unload_lm(&mut self) -> JsValue {
+            self.lm = None;
+            self.lm_loader = None;
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("unloaded"), &JsValue::TRUE);
+            let _ = Reflect::set(&out, &JsValue::from_str("hasCodec"), &JsValue::from_bool(self.codec.is_some()));
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(wasm_memory_bytes() as f64));
+            out.into()
+        }
+
+        /// Drop both LM and shared 12Hz codec resources to release device and heap allocations.
+        pub fn unload_all(&mut self) -> JsValue {
+            self.lm = None;
+            self.lm_loader = None;
+            self.codec = None;
+            self.codec_loader = None;
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("unloaded"), &JsValue::TRUE);
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(wasm_memory_bytes() as f64));
+            out.into()
+        }
+
         /// Initialize incremental loading for the `M5-TTS-50M` LM package.
         pub fn begin_lm_load(
             &mut self,
@@ -613,6 +854,8 @@ mod wasm_bindings {
             conditioning_json: &str,
             tokenizer_bytes: &[u8],
         ) -> Result<JsValue, JsValue> {
+            self.lm = None;
+            self.lm_loader = None;
             let manifest: PackageManifest =
                 serde_json::from_str(manifest_json).map_err(|e| js_err(format!("lm manifest: {e}")))?;
             let config: M5Config =
@@ -623,9 +866,34 @@ mod wasm_bindings {
             let loader = M5PackageLoader::new(manifest, config, conditioning, tokenizer_bytes, &device)
                 .map_err(|e| js_err(e.to_string()))?;
             let shard_count = loader.shard_count();
-            self.lm = None;
-            self.lm_loader = Some(loader);
+            self.lm_loader = Some(ActiveLmLoader::M5(loader));
             let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("model"), &JsValue::from_str(WasmModelKind::M5Tts50m.as_str()));
+            let _ = Reflect::set(&out, &JsValue::from_str("shardCount"), &JsValue::from_f64(shard_count as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(wasm_memory_bytes() as f64));
+            Ok(out.into())
+        }
+
+        /// Initialize incremental loading for the `Qwen3-TTS-12Hz-0.6B-Base` LM package.
+        pub fn begin_qwen3_lm_load(
+            &mut self,
+            manifest_json: &str,
+            config_json: &str,
+            tokenizer_bytes: &[u8],
+        ) -> Result<JsValue, JsValue> {
+            self.lm = None;
+            self.lm_loader = None;
+            let manifest: PackageManifest =
+                serde_json::from_str(manifest_json).map_err(|e| js_err(format!("qwen3 manifest: {e}")))?;
+            let config: Qwen3Config =
+                serde_json::from_str(config_json).map_err(|e| js_err(format!("qwen3 config: {e}")))?;
+            let device = resolve_device(self.choice).map_err(|e| js_err(e.to_string()))?;
+            let loader = Qwen3PackageLoader::new(manifest, config, tokenizer_bytes, &device)
+                .map_err(|e| js_err(e.to_string()))?;
+            let shard_count = loader.shard_count();
+            self.lm_loader = Some(ActiveLmLoader::Qwen3(loader));
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("model"), &JsValue::from_str(WasmModelKind::Qwen3Tts06b.as_str()));
             let _ = Reflect::set(&out, &JsValue::from_str("shardCount"), &JsValue::from_f64(shard_count as f64));
             let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(wasm_memory_bytes() as f64));
             Ok(out.into())
@@ -640,10 +908,12 @@ mod wasm_bindings {
             let loader = self
                 .lm_loader
                 .as_mut()
-                .ok_or_else(|| js_err("LM loader not initialized; call begin_lm_load first"))?;
-            let prog = loader
-                .push_shard(shard_index, shard_bytes)
-                .map_err(|e| js_err(e.to_string()))?;
+                .ok_or_else(|| js_err("LM loader not initialized; call begin_lm_load or begin_qwen3_lm_load first"))?;
+            let prog = match loader {
+                ActiveLmLoader::M5(l) => l.push_shard(shard_index, shard_bytes),
+                ActiveLmLoader::Qwen3(l) => l.push_shard(shard_index, shard_bytes),
+            }
+            .map_err(|e| js_err(e.to_string()))?;
             let out = to_js_json(&prog)?;
             let _ = Reflect::set(
                 &out,
@@ -653,18 +923,36 @@ mod wasm_bindings {
             Ok(out)
         }
 
-        /// Finalize the `M5-TTS-50M` LM and drop its incremental accumulator.
+        /// Finalize the active LM (`M5-TTS-50M` or `Qwen3-TTS-0.6B`) and drop its accumulator.
         pub fn finish_lm_load(&mut self) -> Result<JsValue, JsValue> {
             let loader = self
                 .lm_loader
                 .take()
                 .ok_or_else(|| js_err("LM loader not initialized"))?;
-            let lm = loader.finish().map_err(|e| js_err(e.to_string()))?;
-            let max_buf = lm.max_tensor_buffer_bytes();
-            let host_emb = lm.host_embedding_bytes();
-            self.lm = Some(lm);
+            let (model_label, max_buf, host_emb, active_lm) = match loader {
+                ActiveLmLoader::M5(l) => {
+                    let lm = l.finish().map_err(|e| js_err(e.to_string()))?;
+                    (
+                        WasmModelKind::M5Tts50m.as_str(),
+                        lm.max_tensor_buffer_bytes(),
+                        lm.host_embedding_bytes(),
+                        ActiveLm::M5(lm),
+                    )
+                }
+                ActiveLmLoader::Qwen3(l) => {
+                    let lm = l.finish().map_err(|e| js_err(e.to_string()))?;
+                    (
+                        WasmModelKind::Qwen3Tts06b.as_str(),
+                        lm.max_tensor_buffer_bytes(),
+                        lm.host_embedding_bytes(),
+                        ActiveLm::Qwen3(Box::new(lm)),
+                    )
+                }
+            };
+            self.lm = Some(active_lm);
             let out = Object::new();
             let _ = Reflect::set(&out, &JsValue::from_str("ready"), &JsValue::TRUE);
+            let _ = Reflect::set(&out, &JsValue::from_str("model"), &JsValue::from_str(model_label));
             let _ = Reflect::set(&out, &JsValue::from_str("maxTensorBufferBytes"), &JsValue::from_f64(max_buf as f64));
             let _ = Reflect::set(&out, &JsValue::from_str("hostEmbeddingBytes"), &JsValue::from_f64(host_emb as f64));
             let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(wasm_memory_bytes() as f64));
@@ -687,18 +975,11 @@ mod wasm_bindings {
                 .codec
                 .as_ref()
                 .ok_or_else(|| js_err("codec not loaded"))?;
-            let lm = self.lm.as_ref().ok_or_else(|| js_err("LM not loaded"))?;
-            let opts: WasmSynthOptions = if options_json.trim().is_empty() {
-                WasmSynthOptions::default()
-            } else {
-                serde_json::from_str(options_json)
-                    .map_err(|e| js_err(format!("invalid synthesis options: {e}")))?
-            };
-            validate_synth_options(&opts).map_err(js_err)?;
+            let active_lm = self.lm.as_ref().ok_or_else(|| js_err("LM not loaded"))?;
+            let model_kind = active_lm.model_kind();
+            let opts = parse_synth_options_for_model(options_json, model_kind).map_err(js_err)?;
 
             let mut peak_wasm = wasm_memory_bytes();
-            let lang_tag =
-                resolve_lang_tag(&opts.lang, target_text).map_err(|e| js_err(e.to_string()))?;
             let (ref_wav, _trim) = read_wav_mono_24k_from_bytes(
                 ref_wav_bytes,
                 opts.trim_ref_silence,
@@ -719,107 +1000,327 @@ mod wasm_bindings {
             let _ = Reflect::set(&enc_ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(peak_wasm as f64));
             emit_stage_progress(on_progress.as_ref(), &enc_ev);
 
-            let t0 = now_ms();
-            let ref_codes = codec
-                .encode_async(&ref_wav)
-                .await
-                .map_err(|e| js_err(format!("encode failed: {e}")))?;
-            drop(ref_wav);
-            let encode_ms = now_ms() - t0;
-            peak_wasm = peak_wasm.max(wasm_memory_bytes());
-
-            if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
-                self.clear_cancel();
-                return Err(js_abort_error());
-            }
-
-            let prompt_ids = lm
-                .tokenize_prompt(ref_text, target_text, &lang_tag, &opts.accent)
-                .map_err(|e| js_err(format!("tokenize failed: {e}")))?;
-            let sample_cfg = SamplingConfig {
-                greedy: opts.greedy,
-                temperature: opts.temperature,
-                topk: opts.topk,
-                seed: opts.seed,
-                min_frames: opts.min_frames,
-                max_frames: opts.max_frames,
-                max_silence_frames: opts.max_silence_frames,
-                readback_batch_frames: opts.readback_batch_frames.max(1),
-            };
             let effective_temp = if opts.greedy { 0.0 } else { opts.temperature };
-            let ref_frames = ref_codes.len();
             let is_cpu = self.choice == BackendChoice::Cpu;
 
-            let t1 = now_ms();
-            let gen_res = lm
-                .generate_codes_with_callbacks_async(
-                    &prompt_ids,
-                    &ref_codes,
-                    &sample_cfg,
-                    |prog| {
-                        let mem = wasm_memory_bytes();
-                        peak_wasm = peak_wasm.max(mem);
-                        let ev = Object::new();
-                        let _ = Reflect::set(&ev, &JsValue::from_str("stage"), &JsValue::from_str("generating"));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(prog.frames_generated as f64));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(prog.max_frames as f64));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("batchFrames"), &JsValue::from_f64(prog.batch_frames as f64));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(prog.lm_readbacks as f64));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(prog.eos_hit));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("silenceGuardTriggered"), &JsValue::from_bool(prog.silence_guard_triggered));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("elapsedLmMs"), &JsValue::from_f64(round_2(now_ms() - t1)));
-                        let _ = Reflect::set(&ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
-                        emit_stage_progress(on_progress.as_ref(), &ev);
-                    },
-                    || {
-                        let cancel_cb = should_cancel.as_ref();
-                        let cancel_flag = &self.cancel_flag;
-                        async move {
-                            if is_cpu {
-                                yield_macrotask_js().await;
-                            }
-                            if should_cancel_now(cancel_flag, cancel_cb) {
-                                Err(VoiceError::Cancelled)
-                            } else {
-                                Ok(())
-                            }
+            let (
+                lang_tag,
+                mode_label,
+                ref_frames,
+                gen_frames,
+                eos_hit,
+                silence_guard_triggered,
+                lm_readbacks,
+                lm_batch_frames,
+                encode_ms,
+                speaker_encoder_ms,
+                codec_encode_ms,
+                lm_ms,
+                decode_ms,
+                wav_samples,
+                max_tensor_buffer_bytes,
+                host_embedding_bytes,
+                repetition_penalty,
+            ) = match active_lm {
+                ActiveLm::M5(lm) => {
+                    let lang_tag =
+                        resolve_lang_tag(&opts.lang, target_text).map_err(|e| js_err(e.to_string()))?;
+                    let t0 = now_ms();
+                    let ref_codes = codec
+                        .encode_async(&ref_wav)
+                        .await
+                        .map_err(|e| js_err(format!("encode failed: {e}")))?;
+                    drop(ref_wav);
+                    let encode_ms = now_ms() - t0;
+                    peak_wasm = peak_wasm.max(wasm_memory_bytes());
+
+                    if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
+                        self.clear_cancel();
+                        return Err(js_abort_error());
+                    }
+
+                    let prompt_ids = lm
+                        .tokenize_prompt(ref_text, target_text, &lang_tag, &opts.accent)
+                        .map_err(|e| js_err(format!("tokenize failed: {e}")))?;
+                    let sample_cfg = SamplingConfig {
+                        greedy: opts.greedy,
+                        temperature: opts.temperature,
+                        topk: opts.topk,
+                        seed: opts.seed,
+                        min_frames: opts.min_frames,
+                        max_frames: opts.max_frames,
+                        max_silence_frames: opts.max_silence_frames,
+                        readback_batch_frames: opts.readback_batch_frames.max(1),
+                    };
+                    let ref_frames = ref_codes.len();
+
+                    let t1 = now_ms();
+                    let gen_res = lm
+                        .generate_codes_with_callbacks_async(
+                            &prompt_ids,
+                            &ref_codes,
+                            &sample_cfg,
+                            |prog| {
+                                let mem = wasm_memory_bytes();
+                                peak_wasm = peak_wasm.max(mem);
+                                let ev = Object::new();
+                                let _ = Reflect::set(&ev, &JsValue::from_str("stage"), &JsValue::from_str("generating"));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(prog.frames_generated as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(prog.max_frames as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("batchFrames"), &JsValue::from_f64(prog.batch_frames as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(prog.lm_readbacks as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(prog.eos_hit));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("silenceGuardTriggered"), &JsValue::from_bool(prog.silence_guard_triggered));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("elapsedLmMs"), &JsValue::from_f64(round_2(now_ms() - t1)));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
+                                emit_stage_progress(on_progress.as_ref(), &ev);
+                            },
+                            || {
+                                let cancel_cb = should_cancel.as_ref();
+                                let cancel_flag = &self.cancel_flag;
+                                async move {
+                                    if is_cpu {
+                                        yield_macrotask_js().await;
+                                    }
+                                    if should_cancel_now(cancel_flag, cancel_cb) {
+                                        Err(VoiceError::Cancelled)
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                            },
+                        )
+                        .await;
+                    let gen = match gen_res {
+                        Ok(g) => g,
+                        Err(VoiceError::Cancelled) => {
+                            self.clear_cancel();
+                            return Err(js_abort_error());
                         }
-                    },
-                )
-                .await;
-            let gen = match gen_res {
-                Ok(g) => g,
-                Err(VoiceError::Cancelled) => {
-                    self.clear_cancel();
-                    return Err(js_abort_error());
+                        Err(e) => return Err(js_err(format!("LM generation failed: {e}"))),
+                    };
+                    let lm_ms = now_ms() - t1;
+                    peak_wasm = peak_wasm.max(wasm_memory_bytes());
+
+                    if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
+                        self.clear_cancel();
+                        return Err(js_abort_error());
+                    }
+
+                    let dec_ev = Object::new();
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("stage"), &JsValue::from_str("decoding"));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(gen.codec_codes.len() as f64));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(opts.max_frames as f64));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(gen.lm_readbacks as f64));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(gen.eos_hit));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(peak_wasm as f64));
+                    emit_stage_progress(on_progress.as_ref(), &dec_ev);
+
+                    let t2 = now_ms();
+                    let wav_samples = codec
+                        .decode_async(&gen.codec_codes)
+                        .await
+                        .map_err(|e| js_err(format!("decode failed: {e}")))?;
+                    let decode_ms = now_ms() - t2;
+
+                    (
+                        lang_tag,
+                        None,
+                        ref_frames,
+                        gen.codec_codes.len(),
+                        gen.eos_hit,
+                        gen.silence_guard_triggered,
+                        gen.lm_readbacks,
+                        gen.lm_batch_frames,
+                        encode_ms,
+                        None,
+                        None,
+                        lm_ms,
+                        decode_ms,
+                        wav_samples,
+                        codec.max_tensor_buffer_bytes().max(lm.max_tensor_buffer_bytes()),
+                        lm.host_embedding_bytes(),
+                        None,
+                    )
                 }
-                Err(e) => return Err(js_err(format!("LM generation failed: {e}"))),
+                ActiveLm::Qwen3(qwen) => {
+                    let parsed_mode = parse_clone_mode(&opts.mode).map_err(js_err)?;
+                    let clone_mode = match parsed_mode {
+                        WasmCloneMode::Xvector => Qwen3CloneMode::Xvector,
+                        WasmCloneMode::Icl => Qwen3CloneMode::Icl,
+                    };
+                    if clone_mode == Qwen3CloneMode::Icl && ref_text.trim().is_empty() {
+                        return Err(js_err(
+                            "reference transcript is required for Qwen3-TTS ICL mode",
+                        ));
+                    }
+                    let (lang_tag, language_id) = resolve_qwen3_language(&opts.lang, &qwen.config)
+                        .map_err(|e| js_err(e.to_string()))?;
+
+                    let t_spk0 = now_ms();
+                    let (spk_emb, _, _) = qwen
+                        .extract_speaker_embedding(&ref_wav)
+                        .map_err(|e| js_err(format!("speaker encoder failed: {e}")))?;
+                    let spk_ms = now_ms() - t_spk0;
+                    peak_wasm = peak_wasm.max(wasm_memory_bytes());
+
+                    if is_cpu {
+                        yield_macrotask_js().await;
+                    }
+                    if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
+                        self.clear_cancel();
+                        return Err(js_abort_error());
+                    }
+
+                    let (ref_codes_opt, codec_enc_ms) = if clone_mode == Qwen3CloneMode::Icl {
+                        let t_enc0 = now_ms();
+                        let codes = codec
+                            .encode_async(&ref_wav)
+                            .await
+                            .map_err(|e| js_err(format!("encode failed: {e}")))?;
+                        (Some(codes), now_ms() - t_enc0)
+                    } else {
+                        (None, 0.0)
+                    };
+                    drop(ref_wav);
+                    peak_wasm = peak_wasm.max(wasm_memory_bytes());
+
+                    if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
+                        self.clear_cancel();
+                        return Err(js_abort_error());
+                    }
+
+                    let target_toks = qwen
+                        .tokenize_target(target_text)
+                        .map_err(|e| js_err(format!("tokenize target failed: {e}")))?;
+                    let ref_toks_opt = if clone_mode == Qwen3CloneMode::Icl {
+                        Some(
+                            qwen.tokenize_ref(ref_text)
+                                .map_err(|e| js_err(format!("tokenize ref failed: {e}")))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let ref_frames = ref_codes_opt.as_ref().map_or(0, Vec::len);
+                    let q_cfg = Qwen3SamplingConfig {
+                        do_sample: !opts.greedy,
+                        temperature: opts.temperature,
+                        top_k: opts.topk,
+                        top_p: opts.top_p,
+                        repetition_penalty: opts.repetition_penalty,
+                        subtalker_dosample: !opts.greedy && !opts.no_subtalker_dosample,
+                        subtalker_temperature: opts.subtalker_temperature,
+                        subtalker_top_k: opts.subtalker_top_k,
+                        subtalker_top_p: 1.0,
+                        min_new_tokens: opts.min_frames,
+                        max_new_tokens: opts.max_frames,
+                        seed: opts.seed,
+                        readback_batch_frames: opts.readback_batch_frames.max(1),
+                    };
+
+                    let t1 = now_ms();
+                    let gen_res = qwen
+                        .generate_codes_with_callbacks_async(
+                            clone_mode,
+                            &target_toks,
+                            ref_toks_opt.as_ref(),
+                            &spk_emb,
+                            ref_codes_opt.as_deref(),
+                            language_id,
+                            &q_cfg,
+                            |prog| {
+                                let mem = wasm_memory_bytes();
+                                peak_wasm = peak_wasm.max(mem);
+                                let ev = Object::new();
+                                let _ = Reflect::set(&ev, &JsValue::from_str("stage"), &JsValue::from_str("generating"));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(prog.frames_generated as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(prog.max_frames as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("batchFrames"), &JsValue::from_f64(prog.batch_frames as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(prog.lm_readbacks as f64));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(prog.eos_hit));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("silenceGuardTriggered"), &JsValue::from_bool(prog.silence_guard_triggered));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("elapsedLmMs"), &JsValue::from_f64(round_2(now_ms() - t1)));
+                                let _ = Reflect::set(&ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
+                                emit_stage_progress(on_progress.as_ref(), &ev);
+                            },
+                            || {
+                                let cancel_cb = should_cancel.as_ref();
+                                let cancel_flag = &self.cancel_flag;
+                                async move {
+                                    if is_cpu {
+                                        yield_macrotask_js().await;
+                                    }
+                                    if should_cancel_now(cancel_flag, cancel_cb) {
+                                        Err(VoiceError::Cancelled)
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                            },
+                        )
+                        .await;
+                    drop(spk_emb);
+                    let gen = match gen_res {
+                        Ok(g) => g,
+                        Err(VoiceError::Cancelled) => {
+                            self.clear_cancel();
+                            return Err(js_abort_error());
+                        }
+                        Err(e) => return Err(js_err(format!("Qwen3 generation failed: {e}"))),
+                    };
+                    let lm_ms = now_ms() - t1;
+                    peak_wasm = peak_wasm.max(wasm_memory_bytes());
+
+                    if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
+                        self.clear_cancel();
+                        return Err(js_abort_error());
+                    }
+
+                    let dec_ev = Object::new();
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("stage"), &JsValue::from_str("decoding"));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(gen.codec_codes.len() as f64));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(opts.max_frames as f64));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(gen.lm_readbacks as f64));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(gen.eos_hit));
+                    let _ = Reflect::set(&dec_ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(peak_wasm as f64));
+                    emit_stage_progress(on_progress.as_ref(), &dec_ev);
+
+                    let t2 = now_ms();
+                    let wav_samples = decode_qwen3_waveform_async(
+                        codec,
+                        clone_mode,
+                        ref_codes_opt.as_deref(),
+                        &gen.codec_codes,
+                    )
+                    .await
+                    .map_err(|e| js_err(format!("decode failed: {e}")))?;
+                    let decode_ms = now_ms() - t2;
+
+                    (
+                        lang_tag,
+                        Some(parsed_mode.as_str().to_string()),
+                        ref_frames,
+                        gen.codec_codes.len(),
+                        gen.eos_hit,
+                        false,
+                        gen.lm_readbacks,
+                        gen.lm_batch_frames,
+                        spk_ms + codec_enc_ms,
+                        Some(round_2(spk_ms)),
+                        Some(round_2(codec_enc_ms)),
+                        lm_ms,
+                        decode_ms,
+                        wav_samples,
+                        codec.max_tensor_buffer_bytes().max(qwen.max_tensor_buffer_bytes()),
+                        qwen.host_embedding_bytes(),
+                        Some(opts.repetition_penalty),
+                    )
+                }
             };
-            let lm_ms = now_ms() - t1;
-            peak_wasm = peak_wasm.max(wasm_memory_bytes());
-
-            if should_cancel_now(&self.cancel_flag, should_cancel.as_ref()) {
-                self.clear_cancel();
-                return Err(js_abort_error());
-            }
-
-            let dec_ev = Object::new();
-            let _ = Reflect::set(&dec_ev, &JsValue::from_str("stage"), &JsValue::from_str("decoding"));
-            let _ = Reflect::set(&dec_ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(gen.codec_codes.len() as f64));
-            let _ = Reflect::set(&dec_ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(opts.max_frames as f64));
-            let _ = Reflect::set(&dec_ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
-            let _ = Reflect::set(&dec_ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(gen.lm_readbacks as f64));
-            let _ = Reflect::set(&dec_ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(gen.eos_hit));
-            let _ = Reflect::set(&dec_ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(peak_wasm as f64));
-            emit_stage_progress(on_progress.as_ref(), &dec_ev);
-
-            let t2 = now_ms();
-            let wav_samples = codec
-                .decode_async(&gen.codec_codes)
-                .await
-                .map_err(|e| js_err(format!("decode failed: {e}")))?;
-            let decode_ms = now_ms() - t2;
             peak_wasm = peak_wasm.max(wasm_memory_bytes());
 
             let wav_bytes =
@@ -837,21 +1338,26 @@ mod wasm_bindings {
             peak_wasm = peak_wasm.max(cur_wasm);
 
             let metrics = WasmSynthMetrics {
+                model: model_kind.as_str().to_string(),
+                mode: mode_label,
                 backend: self.backend(),
                 lang: lang_tag,
                 ref_frames,
-                frames: gen.codec_codes.len(),
-                frames_generated: gen.codec_codes.len(),
-                eos_hit: gen.eos_hit,
-                silence_guard_triggered: gen.silence_guard_triggered,
-                lm_readbacks: gen.lm_readbacks,
-                lm_batch_frames: gen.lm_batch_frames,
+                frames: gen_frames,
+                frames_generated: gen_frames,
+                eos_hit,
+                silence_guard_triggered,
+                lm_readbacks,
+                lm_batch_frames,
                 greedy: opts.greedy,
                 temperature: effective_temp,
                 top_k: opts.topk,
+                repetition_penalty,
                 seed: opts.seed,
                 max_frames: opts.max_frames,
                 encode_ms: round_2(encode_ms),
+                speaker_encoder_ms,
+                codec_encode_ms,
                 lm_ms: round_2(lm_ms),
                 decode_ms: round_2(decode_ms),
                 total_infer_ms: round_2(total_infer_ms),
@@ -865,10 +1371,8 @@ mod wasm_bindings {
                 wav_sha256,
                 wasm_memory_bytes: cur_wasm,
                 peak_wasm_bytes: peak_wasm,
-                max_tensor_buffer_bytes: codec
-                    .max_tensor_buffer_bytes()
-                    .max(lm.max_tensor_buffer_bytes()),
-                host_embedding_bytes: lm.host_embedding_bytes(),
+                max_tensor_buffer_bytes,
+                host_embedding_bytes,
             };
 
             let result = Object::new();
@@ -969,5 +1473,52 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_synth_options(&bad_max).is_err());
+    }
+
+    #[test]
+    fn parses_model_kind_clone_mode_and_qwen3_defaults() {
+        assert_eq!(parse_model_kind("").unwrap(), WasmModelKind::M5Tts50m);
+        assert_eq!(parse_model_kind("m5-tts-50m").unwrap(), WasmModelKind::M5Tts50m);
+        assert_eq!(parse_model_kind("qwen3-tts-0.6b").unwrap(), WasmModelKind::Qwen3Tts06b);
+        assert_eq!(parse_model_kind("Qwen3").unwrap(), WasmModelKind::Qwen3Tts06b);
+        assert!(parse_model_kind("unknown").is_err());
+
+        assert_eq!(parse_clone_mode("").unwrap(), WasmCloneMode::Xvector);
+        assert_eq!(parse_clone_mode("x-vector").unwrap(), WasmCloneMode::Xvector);
+        assert_eq!(parse_clone_mode("ICL").unwrap(), WasmCloneMode::Icl);
+        assert!(parse_clone_mode("zero").is_err());
+
+        let q_default = parse_synth_options_for_model("{}", WasmModelKind::Qwen3Tts06b).unwrap();
+        assert_eq!(q_default.topk, 50);
+        assert_eq!(q_default.min_frames, 2);
+        assert_eq!(q_default.repetition_penalty, 1.05);
+        assert_eq!(q_default.mode, "xvector");
+
+        let q_icl = parse_synth_options_for_model(
+            r#"{"mode":"icl","topK":32,"minFrames":4,"repetitionPenalty":1.1,"topP":0.95}"#,
+            WasmModelKind::Qwen3Tts06b,
+        )
+        .unwrap();
+        assert_eq!(q_icl.mode, "icl");
+        assert_eq!(q_icl.topk, 32);
+        assert_eq!(q_icl.min_frames, 4);
+        assert_eq!(q_icl.repetition_penalty, 1.1);
+        assert_eq!(q_icl.top_p, 0.95);
+
+        assert!(parse_synth_options_for_model(
+            r#"{"mode":"bad"}"#,
+            WasmModelKind::Qwen3Tts06b
+        )
+        .is_err());
+        assert!(parse_synth_options_for_model(
+            r#"{"repetitionPenalty":0.0}"#,
+            WasmModelKind::Qwen3Tts06b
+        )
+        .is_err());
+        assert!(parse_synth_options_for_model(
+            r#"{"topP":1.5}"#,
+            WasmModelKind::Qwen3Tts06b
+        )
+        .is_err());
     }
 }

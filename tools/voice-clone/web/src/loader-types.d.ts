@@ -2,15 +2,21 @@ import type {
   LoadStats,
   ManifestSummary,
   ModelEndpoint,
+  ModelId,
   SynthOptions,
   SynthProgressEvent,
   SynthTelemetry,
 } from "./types.ts";
 
 export const SHARED_CODEC_12HZ_SHA256: string;
+export const SHARED_CODEC_12HZ_ID: string;
+export const SUPPORTED_MODELS: ModelId[];
 export const DEFAULT_PRIMARY_MODEL_URL: string;
 export const DEFAULT_MIRROR_MODEL_URL: string;
 export const DEFAULT_FETCH_TIMEOUT_MS: number;
+
+export function normalizeModelId(raw?: string): ModelId;
+export function unloadLoadedBundle(loaded: LoadedBundleHandle | null): void;
 
 export interface LoadedBundleHandle {
   engine: unknown;
@@ -30,6 +36,11 @@ export interface RawLoadProgress {
   downloadedBytes?: number;
   cachedBytes?: number;
   totalBytes?: number;
+  codecShardsCached?: number;
+  codecShardsNetwork?: number;
+  codecBytesRedownloaded?: number;
+  modelShardsCached?: number;
+  modelShardsNetwork?: number;
   fromCache?: boolean;
   source?: string;
   failoverCount?: number;
@@ -55,6 +66,10 @@ export function fetchJsonWithFailover<T = unknown>(
 export function clearVoiceCloneCache(mode?: string): Promise<void>;
 export function loadVoiceCloneBundle(opts: {
   wasmModule: unknown;
+  modelId?: ModelId | string;
+  codecSubPath?: string;
+  lmSubPath?: string;
+  previousLoaded?: LoadedBundleHandle | null;
   modelBaseUrl?: string | string[];
   modelMirrorUrl?: string;
   modelBaseUrls?: Array<string | Partial<ModelEndpoint>>;

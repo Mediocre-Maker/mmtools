@@ -6,7 +6,7 @@ import {
   fetchJsonWithFailover,
   normalizeModelEndpoints,
 } from "voice-clone-loader";
-import type { ModelEndpoint, ModelVariantId } from "./types.ts";
+import type { ModelEndpoint, ModelId, ModelVariantId } from "./types.ts";
 
 export {
   DEFAULT_FETCH_TIMEOUT_MS,
@@ -16,7 +16,7 @@ export {
 };
 
 export interface ModelRegistryEntry {
-  id: "m5-tts-50m" | "qwen3-tts-0.6b" | "gpt-sovits-v2proplus";
+  id: ModelId | "gpt-sovits-v2proplus";
   displayName: string;
   status: "available" | "upcoming";
   variants: ModelVariantId[];
@@ -36,8 +36,8 @@ export const MODEL_REGISTRY: ModelRegistryEntry[] = [
   {
     id: "qwen3-tts-0.6b",
     displayName: "Qwen3-TTS-12Hz-0.6B-Base",
-    status: "upcoming",
-    variants: ["q4", "q8"],
+    status: "available",
+    variants: ["q4", "q8", "f16"],
     shares12HzCodec: true,
     supportsCustomCheckpoint: false,
   },
@@ -55,7 +55,11 @@ export interface ProbedVariant {
   id: ModelVariantId;
   available: boolean;
   subpath: string;
+  codecSubPath: string;
+  lmSubPath: string;
 }
+
+export type ProbedModelVariants = Record<ModelId, ProbedVariant[]>;
 
 export function resolveAbsoluteBaseUrl(rawBase: string): string {
   const trimmed = (rawBase || DEFAULT_PRIMARY_MODEL_URL).trim();
@@ -93,45 +97,135 @@ export function resolveVariantEndpointUrls(
   );
 }
 
-async function probeBundleSubpath(
+async function probeManifest(
   endpoints: ModelEndpoint[],
-  subpath: string,
+  relPath: string,
   fetchTimeoutMs: number
-): Promise<{ ok: boolean; dtype: string | null }> {
+): Promise<{ ok: boolean; dtype: string | null; packageKind: string | null }> {
   try {
-    const [codecRes, lmRes] = await Promise.all([
-      fetchJsonWithFailover<{ shards?: unknown[] }>(endpoints, `${subpath}codec/manifest.json`, {
-        fetchTimeoutMs,
-        kind: "manifest",
-        validateJson: (json) => {
-          const m = json as { shards?: unknown[] } | null;
-          return m && Array.isArray(m.shards) && m.shards.length > 0
-            ? null
-            : "Invalid codec manifest";
-        },
-      }),
-      fetchJsonWithFailover<{ dtype?: string; shards?: unknown[] }>(
-        endpoints,
-        `${subpath}lm/manifest.json`,
-        {
-          fetchTimeoutMs,
-          kind: "manifest",
-          validateJson: (json) => {
-            const m = json as { shards?: unknown[] } | null;
-            return m && Array.isArray(m.shards) && m.shards.length > 0
-              ? null
-              : "Invalid LM manifest";
-          },
-        }
-      ),
-    ]);
-    if (codecRes.json && lmRes.json) {
-      return { ok: true, dtype: String(lmRes.json.dtype || "q4").toLowerCase() };
+    const res = await fetchJsonWithFailover<{
+      dtype?: string;
+      package_kind?: string;
+      shards?: unknown[];
+    }>(endpoints, relPath, {
+      fetchTimeoutMs,
+      kind: "manifest",
+      validateJson: (json) => {
+        const m = json as { shards?: unknown[] } | null;
+        return m && Array.isArray(m.shards) && m.shards.length > 0
+          ? null
+          : `Invalid manifest at ${relPath}`;
+      },
+    });
+    if (res.json) {
+      return {
+        ok: true,
+        dtype: String(res.json.dtype || "q4").toLowerCase(),
+        packageKind: res.json.package_kind ? String(res.json.package_kind) : null,
+      };
     }
-    return { ok: false, dtype: null };
+    return { ok: false, dtype: null, packageKind: null };
   } catch {
-    return { ok: false, dtype: null };
+    return { ok: false, dtype: null, packageKind: null };
   }
+}
+
+export async function probeAllModels(
+  rawPrimaryBase: string,
+  rawMirrorBase?: string,
+  fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS
+): Promise<ProbedModelVariants> {
+  const candidates: ModelVariantId[] = ["q4", "q8", "f16"];
+  const urls = resolveOrderedEndpointUrls(rawPrimaryBase, rawMirrorBase);
+  const endpoints = normalizeModelEndpoints({ modelBaseUrls: urls });
+
+  const makeDefault = (modelId: ModelId): ProbedVariant[] =>
+    candidates.map((id) => ({
+      id,
+      available: id === "q4",
+      subpath: "",
+      codecSubPath: "codec/",
+      lmSubPath: modelId === "qwen3-tts-0.6b" ? "qwen3-tts-0.6b/lm/" : "lm/",
+    }));
+
+  const rootCodec = await probeManifest(endpoints, "codec/manifest.json", fetchTimeoutMs);
+  if (rootCodec.ok) {
+    const [rootLm, qwenLm] = await Promise.all([
+      probeManifest(endpoints, "lm/manifest.json", fetchTimeoutMs),
+      probeManifest(endpoints, "qwen3-tts-0.6b/lm/manifest.json", fetchTimeoutMs),
+    ]);
+
+    const m5Variants: ProbedVariant[] = candidates.map((id) => {
+      const hit = rootLm.ok && (rootLm.packageKind === "m5-tts-lm" || !rootLm.packageKind) && rootLm.dtype === id;
+      return { id, available: hit, subpath: "", codecSubPath: "codec/", lmSubPath: "lm/" };
+    });
+
+    const qwenVariants: ProbedVariant[] = candidates.map((id) => {
+      if (qwenLm.ok && qwenLm.dtype === id) {
+        return {
+          id,
+          available: true,
+          subpath: "",
+          codecSubPath: "codec/",
+          lmSubPath: "qwen3-tts-0.6b/lm/",
+        };
+      }
+      if (rootLm.ok && rootLm.packageKind === "qwen3-tts-lm" && rootLm.dtype === id) {
+        return {
+          id,
+          available: true,
+          subpath: "",
+          codecSubPath: "codec/",
+          lmSubPath: "lm/",
+        };
+      }
+      return {
+        id,
+        available: false,
+        subpath: "",
+        codecSubPath: "codec/",
+        lmSubPath: "qwen3-tts-0.6b/lm/",
+      };
+    });
+
+    return {
+      "m5-tts-50m": m5Variants.some((v) => v.available) ? m5Variants : makeDefault("m5-tts-50m"),
+      "qwen3-tts-0.6b": qwenVariants.some((v) => v.available)
+        ? qwenVariants
+        : makeDefault("qwen3-tts-0.6b"),
+    };
+  }
+
+  // Multi-variant subdirectory fallback (q4/, q8/, f16/).
+  const m5List: ProbedVariant[] = [];
+  const qwenList: ProbedVariant[] = [];
+  for (const id of candidates) {
+    const sub = `${id}/`;
+    const [cSub, lmSub, qSub] = await Promise.all([
+      probeManifest(endpoints, `${sub}codec/manifest.json`, fetchTimeoutMs),
+      probeManifest(endpoints, `${sub}lm/manifest.json`, fetchTimeoutMs),
+      probeManifest(endpoints, `${sub}qwen3-tts-0.6b/lm/manifest.json`, fetchTimeoutMs),
+    ]);
+    m5List.push({
+      id,
+      available: cSub.ok && lmSub.ok && lmSub.packageKind !== "qwen3-tts-lm",
+      subpath: sub,
+      codecSubPath: "codec/",
+      lmSubPath: "lm/",
+    });
+    qwenList.push({
+      id,
+      available: cSub.ok && (qSub.ok || (lmSub.ok && lmSub.packageKind === "qwen3-tts-lm")),
+      subpath: sub,
+      codecSubPath: "codec/",
+      lmSubPath: qSub.ok ? "qwen3-tts-0.6b/lm/" : "lm/",
+    });
+  }
+
+  return {
+    "m5-tts-50m": m5List.some((v) => v.available) ? m5List : makeDefault("m5-tts-50m"),
+    "qwen3-tts-0.6b": qwenList.some((v) => v.available) ? qwenList : makeDefault("qwen3-tts-0.6b"),
+  };
 }
 
 export async function probeModelVariants(
@@ -139,37 +233,6 @@ export async function probeModelVariants(
   rawMirrorBase?: string,
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS
 ): Promise<ProbedVariant[]> {
-  const candidates: ModelVariantId[] = ["q4", "q8", "f16"];
-  const urls = resolveOrderedEndpointUrls(rawPrimaryBase, rawMirrorBase);
-  const endpoints = normalizeModelEndpoints({ modelBaseUrls: urls });
-
-  // Probe root bundle layout first (matches R2/HF direct bundle layout and single-URL mock servers).
-  const rootProbe = await probeBundleSubpath(endpoints, "", fetchTimeoutMs);
-  if (rootProbe.ok) {
-    const dtype = rootProbe.dtype || "q4";
-    return candidates.map((id) => ({
-      id,
-      available: id === dtype,
-      subpath: "",
-    }));
-  }
-
-  // Fallback to multi-variant subdirectories (q4/, q8/, f16/).
-  const subResults = await Promise.all(
-    candidates.map(async (id): Promise<ProbedVariant> => {
-      const sub = `${id}/`;
-      const probe = await probeBundleSubpath(endpoints, sub, fetchTimeoutMs);
-      return { id, available: probe.ok, subpath: sub };
-    })
-  );
-  if (subResults.some((r) => r.available)) {
-    return subResults;
-  }
-
-  // Graceful default so Load / Try Sample still invokes the failover loader and surfaces real errors.
-  return candidates.map((id) => ({
-    id,
-    available: id === "q4",
-    subpath: "",
-  }));
+  const all = await probeAllModels(rawPrimaryBase, rawMirrorBase, fetchTimeoutMs);
+  return all["m5-tts-50m"];
 }

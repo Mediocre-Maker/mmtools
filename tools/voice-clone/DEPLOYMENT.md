@@ -1,6 +1,6 @@
 # Deployment Guide (`voice-clone`)
 
-This guide covers hosting the quantized `M5-TTS-50M-VoiceClone` model bundle on **Cloudflare R2** (primary) with **Hugging Face Hub** (automatic failover mirror) and building the static web bundle (`web/dist/`).
+This guide covers hosting the coexisting quantized **`M5-TTS-50M-VoiceClone`** and **`Qwen3-TTS-12Hz-0.6B-Base`** model bundles on **Cloudflare R2** (primary) with **Hugging Face Hub** (automatic failover mirror) sharing a single deduplicated 6-shard 12Hz audio codec (`0 B` duplication), and building the static web bundle (`web/dist/`).
 
 ## Architecture Overview
 
@@ -22,7 +22,32 @@ cargo run --release -p voice-cli -- prep \
   --json
 ```
 
-Expected output: `manifest.json`, `codec/` (`6` shards + `manifest.json` + `config.json`), and `lm/` (`5` shards + `manifest.json` + `config.json` + `conditioning.json` + `tokenizer/tokenizer.json`), ~`261 MiB` total shards.
+Expected M5 output: `manifest.json`, `codec/` (`6` shards + `manifest.json` + `config.json`), and `lm/` (`5` shards + `manifest.json` + `config.json` + `conditioning.json` + `tokenizer/tokenizer.json`), ~`261 MiB` total shards.
+
+### Coexisting Multi-Model Layout (`M5-TTS-50M` + `Qwen3-TTS-0.6B`)
+
+Export Qwen3 reusing the exact `6`-shard `q4` codec from `out-q4/codec`, then stage both models under one root directory so `codec/` is stored and uploaded **once** (`0 B` duplication):
+
+```bash
+cargo run --release -p voice-cli -- prep \
+  --model qwen3-tts-0.6b \
+  --model-dir /path/to/Qwen3-TTS-12Hz-0.6B-Base \
+  --codec-dir /path/to/out-q4/codec \
+  --out-dir /path/to/qwen3-q4 \
+  --dtype q4 \
+  --chunked \
+  --group-size 32 \
+  --json
+```
+
+Coexisting `weights/` layout (`38` unique shards, `879.96 MiB` total):
+
+- `manifest.json` (root bundle manifest listing shared 12Hz codec, M5 `lm/`, and `qwen3-tts-0.6b/lm/`)
+- `codec/` (`6` shared shards, `147.34 MiB`, `codec_id: qwen3-tts-tokenizer-12hz-v2`, SHA-256 `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`)
+- `lm/` (`5` M5-TTS-50M shards, `113.61 MiB`)
+- `qwen3-tts-0.6b/lm/` (`27` Qwen3-TTS-0.6B shards, `619.00 MiB`) + `qwen3-tts-0.6b/manifest.json` (`codec.dir: "../codec"`)
+
+Both `publish_r2.py` and `publish_hf.py` accept either a pre-staged coexisting `--weights-dir` or separate `--weights-dir /path/to/out-q4 --qwen3-dir /path/to/qwen3-q4`, verify byte-for-byte shared codec equality, and assert `shared_codec_duplicate_uploads = 0`.
 
 ## 2. Configure Cloudflare R2 (`mm-models`)
 
@@ -113,7 +138,7 @@ Verify `tools/voice-clone/web/dist/`:
 
 ## 7. Failover Verification Checklist
 
-1. **Normal Primary Load**: Open the deployed page with default settings, click **Try with Sample Voice (No Mic Needed)**, and confirm telemetry shows `Shard Source: Primary (R2)`, `Failovers: 0`, and valid synthesized speech.
-2. **Warm Reload Cache Check**: Reload the page and load again; confirm `Shard Source: Browser Cache`, `0 net`, and `12Hz Codec Reused: 6/6`.
-3. **Forced Mirror Failover Test**: Open with `?modelBase=https://invalid.example/voice-clone&fetchTimeoutMs=2000` (leaving mirror enabled) after clearing cache; confirm automatic failover to `Mirror (HF)`, SHA-256 verification passing, and clean synthesis.
+1. **Normal Primary Load & Shared Codec Switch**: Open the deployed page with default settings, load `M5-TTS-50M` (`net=11`: `5` LM + `6` codec), switch to `Qwen3-TTS-0.6B`, and confirm the UI displays `Shared 12Hz Codec: 6/6 Cached · 0 B re-downloaded` while fetching only the `27` Qwen3 LM shards (`codec_net=0`).
+2. **Warm Reload Cache Check**: Switch back to `M5-TTS-50M` (or reload) and confirm telemetry shows `Shard Source: Browser Cache`, `0 net`, and `Shared 12Hz Codec: 6/6 Cached · 0 B re-downloaded`.
+3. **Forced Mirror Failover Test**: Open with `?modelBase=https://invalid.example/voice-clone&fetchTimeoutMs=2000` (leaving mirror enabled) after clearing cache; confirm automatic failover to `Mirror (HF)`, SHA-256 verification passing, and clean synthesis on both `M5-TTS-50M` and `Qwen3-TTS-0.6B`.
 4. **Mirror-Disabled Test**: Pass explicit empty `?modelMirror=` to verify single-endpoint behavior when debugging primary CORS/WAF headers.

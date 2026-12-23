@@ -114,10 +114,23 @@ export interface UiStrings {
   statusActive: string;
   variantLabel: string;
   qwenMeta: string;
-  statusUpcoming: string;
   qwenNote: string;
+  qwenModeXvector: string;
+  qwenModeIcl: string;
+  qwenModeHintXvector: string;
+  qwenModeHintIcl: string;
+  statusUpcoming: string;
+  statusSelected: string;
+  statusSelectedLoaded: string;
+  statusAvailableSwitch: string;
+  loadPrivacyNoteQwen3: string;
   sovitsMeta: string;
   sovitsNote: string;
+  targetLangLabel: string;
+  targetLangAuto: string;
+  refTextRequiredIcl: string;
+  refTextOptionalXvec: string;
+  sharedCodecBannerIdle: string;
   endpointSettingsSummary: string;
   modelBaseLabel: string;
   modelMirrorLabel: string;
@@ -212,11 +225,26 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     m5Meta: "50M params · EN / KO · WebGPU & CPU",
     statusActive: "Active",
     variantLabel: "Precision",
-    qwenMeta: "600M params · Higher naturalness",
+    qwenMeta: "600M params · 10 langs · x-vector & ICL",
+    qwenNote: "Shares the exact 12Hz audio codec cache (0 B codec re-download).",
+    qwenModeXvector: "x-vector",
+    qwenModeIcl: "ICL",
+    qwenModeHintXvector: "x-vector: Speaker embedding only (transcript optional).",
+    qwenModeHintIcl: "ICL: Reference audio + prefilled transcript (higher fidelity).",
     statusUpcoming: "Upcoming",
-    qwenNote: "Shares the exact 12Hz audio codec cache (0 MB codec re-download).",
+    statusSelected: "Selected",
+    statusSelectedLoaded: "Selected · Loaded",
+    statusAvailableSwitch: "Available · Switch",
+    loadPrivacyNoteQwen3:
+      "~766 MiB total (~619 MiB delta if 12Hz codec cached) · 100% local, your voice is never uploaded",
     sovitsMeta: "1-min fine-tuned custom voices",
     sovitsNote: "Custom checkpoint loader hook (.ckpt / .safetensors slot reserved).",
+    targetLangLabel: "Language",
+    targetLangAuto: "Auto (EN / KO)",
+    refTextRequiredIcl: "Reference Transcript (Required for ICL)",
+    refTextOptionalXvec: "Reference Transcript (Optional in x-vector)",
+    sharedCodecBannerIdle:
+      "Shared 12Hz Codec: Pending · Load M5-TTS-50M or Qwen3-TTS-0.6B once to reuse all 6 shards (147.3 MiB) with 0 B re-download.",
     endpointSettingsSummary: "Endpoint & Failover Settings (R2 + Hugging Face)",
     modelBaseLabel: "Primary Base URL (Cloudflare R2)",
     modelMirrorLabel: "Mirror Fallback URL (Hugging Face Hub)",
@@ -310,11 +338,26 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     m5Meta: "50M 파라미터 · 영어 / 한국어 · WebGPU & CPU",
     statusActive: "사용 가능",
     variantLabel: "양자화",
-    qwenMeta: "600M 파라미터 · 고자연도",
+    qwenMeta: "600M 파라미터 · 10개 언어 · x-vector & ICL",
+    qwenNote: "동일한 12Hz 오디오 코덱 캐시를 공유합니다 (코덱 재다운로드 0 B).",
+    qwenModeXvector: "x-vector",
+    qwenModeIcl: "ICL",
+    qwenModeHintXvector: "x-vector: 화자 임베딩만 사용 (대본 선택 사항).",
+    qwenModeHintIcl: "ICL: 참조 오디오 + 대본 자동 입력 (높은 유사도).",
     statusUpcoming: "예정",
-    qwenNote: "동일한 12Hz 오디오 코덱 캐시를 공유합니다 (코덱 재다운로드 0 MB).",
+    statusSelected: "선택됨",
+    statusSelectedLoaded: "선택됨 · 로드됨",
+    statusAvailableSwitch: "전환 가능",
+    loadPrivacyNoteQwen3:
+      "총 약 766 MiB (12Hz 코덱 캐시 시 약 619 MiB 추가) · 100% 로컬 실행, 음성은 절대 업로드되지 않습니다",
     sovitsMeta: "1분 파인튜닝 커스텀 보이스",
     sovitsNote: "커스텀 체크포인트 로더 훅 (.ckpt / .safetensors 슬롯 예약됨).",
+    targetLangLabel: "언어",
+    targetLangAuto: "자동 (EN / KO)",
+    refTextRequiredIcl: "참조 음성 대본 (ICL 필수)",
+    refTextOptionalXvec: "참조 음성 대본 (x-vector 선택)",
+    sharedCodecBannerIdle:
+      "공유 12Hz 코덱: 대기 중 · M5-TTS-50M 또는 Qwen3-TTS-0.6B 로드 시 6개 샤드(147.3 MiB)를 0 B 재다운로드로 공유합니다.",
     endpointSettingsSummary: "엔드포인트 및 페일오버 설정 (R2 + Hugging Face)",
     modelBaseLabel: "기본 모델 URL (Cloudflare R2)",
     modelMirrorLabel: "미러 폴백 URL (Hugging Face Hub)",

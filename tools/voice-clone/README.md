@@ -8,10 +8,10 @@ Clean-room MIT Rust + Burn `0.22.1` workspace for zero-shot TTS voice cloning (`
   - Default CPU backend: `burn-flex` (`0.22.1`, SIMD + native Rayon; `wasm32` uses SIMD without threads). Opt-in `ndarray` feature retained for benchmarking.
   - GPU backend: `burn-wgpu` (`DefaultDevice`, Vulkan/Metal/DX12/WebGPU).
 - `crates/voice-cli/`: Agent-friendly CLI (`schema --json`, `inspect`, `prep`, `synthesize`, `verify-golden`, `compare-wav`). Exit codes: `0` success/pass, `1` error, `2` golden gate failure.
-- `crates/voice-wasm/`: Browser `wasm-bindgen` bindings (`burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, GPU-resident token selection & batched `[B, 16]` `into_data_async()` readbacks, stage progress callbacks, cooperative cancellation, incremental `push_*_shard` loading, `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader keyed by shared 12Hz codec SHA-256).
+- `crates/voice-wasm/`: Browser `wasm-bindgen` bindings for both `M5-TTS-50M` and `Qwen3-TTS-0.6B` (`x-vector` and `ICL` modes) atop the shared 12Hz codec (`burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, GPU-resident token selection & batched `[B, 16]` `into_data_async()` readbacks, stage progress callbacks, cooperative cancellation, incremental `push_*_shard` loading, clean `unload_lm`/`unload_all` teardown, `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader with R2 -> HF failover and shared 12Hz codec telemetry).
 - `patches/gemm-f16/`: Clean-room MIT `gemm-f16 0.19.0` shim delegating to `gemm-f32`, avoiding missing `#[target_feature(enable = "fp16")]` annotations in upstream `gemm-common 0.19.0` on aarch64 under Rust 1.99+ without requiring global `+fp16`.
 - `scripts/`: Clean-room MIT Python (`uv`) baseline, Golden Test fixture exporter, and zero-dependency `scripts/wasm-smoke/` browser E2E verification harness.
-- `web/`: Embed-ready Vite + TypeScript + Web Worker interactive browser demo (`EN`/`KO` UI toggle, mic recording/upload/URL reference loader, 24 kHz mono resampling & auto/manual waveform trim, shard streaming + cache/shared-codec badges, live stage progress, cooperative cancel, WAV download, telemetry).
+- `web/`: Embed-ready Vite + TypeScript + Web Worker interactive browser demo (`M5-TTS-50M` <-> `Qwen3-TTS-0.6B` model switcher, `x-vector` / `ICL` mode toggle with prefilled reference transcript, language selector, `EN`/`KO` UI toggle, 1-click CC-BY-4.0 sample voice for both models, mic recording/upload/URL reference loader, 24 kHz mono resampling & auto/manual waveform trim, prominent Shared 12Hz Codec cache-hit telemetry, live stage progress, cooperative cancel, WAV download, Worker recycling on switch).
 
 ## Quantized Chunked Packaging (`schema_version = 2`)
 
@@ -127,7 +127,7 @@ VITE_MODEL_MIRROR_URL=https://huggingface.co/Mediocre-Maker/voice-clone-weights/
 npm run build
 ```
 
-Useful URL query overrides: `?modelBase=<url>`, `?modelMirror=<url>` (pass empty `?modelMirror=` to disable mirror failover), `?fetchTimeoutMs=<ms>`, `?variant=q4|q8|f16`, `?backend=auto|webgpu|cpu`, `?storage=auto|cache-api|indexeddb`, `?lang=en|ko`, `?sampleRefUrl=<url>&sampleTranscript=<text>`, and `?targetText=<text>`.
+Useful URL query overrides: `?model=m5-tts-50m|qwen3-tts-0.6b`, `?mode=xvector|icl`, `?modelBase=<url>`, `?modelMirror=<url>` (pass empty `?modelMirror=` to disable mirror failover), `?fetchTimeoutMs=<ms>`, `?variant=q4|q8|f16`, `?backend=auto|webgpu|cpu`, `?storage=auto|cache-api|indexeddb`, `?lang=en|ko`, `?sampleRefUrl=<url>&sampleTranscript=<text>`, and `?targetText=<text>`.
 
 ### Instant Sample Voice & Failover Publishing
 

@@ -4,11 +4,45 @@
 
 export const SHARED_CODEC_12HZ_SHA256 =
   "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258";
+export const SHARED_CODEC_12HZ_ID = "qwen3-tts-tokenizer-12hz-v2";
+export const SUPPORTED_MODELS = ["m5-tts-50m", "qwen3-tts-0.6b"];
 
 export const DEFAULT_PRIMARY_MODEL_URL = "https://models.mediocremaker.org/voice-clone";
 export const DEFAULT_MIRROR_MODEL_URL =
   "https://huggingface.co/Mediocre-Maker/voice-clone-weights/resolve/main";
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+
+export function normalizeModelId(raw = "m5-tts-50m") {
+  const norm = String(raw || "m5-tts-50m").trim().toLowerCase();
+  if (!norm || norm === "m5-tts-50m" || norm === "m5" || norm === "m5-tts") {
+    return "m5-tts-50m";
+  }
+  if (norm === "qwen3-tts-0.6b" || norm === "qwen3" || norm === "qwen3-tts") {
+    return "qwen3-tts-0.6b";
+  }
+  throw new Error(`Unsupported modelId: ${raw}`);
+}
+
+function expectedPackageKindForModel(modelId) {
+  return modelId === "qwen3-tts-0.6b" ? "qwen3-tts-lm" : "m5-tts-lm";
+}
+
+export function unloadLoadedBundle(loaded) {
+  if (!loaded || !loaded.engine) {
+    return;
+  }
+  const engine = loaded.engine;
+  loaded.engine = null;
+  try {
+    if (typeof engine.unload_all === "function") {
+      engine.unload_all();
+    }
+  } finally {
+    if (typeof engine.free === "function") {
+      engine.free();
+    }
+  }
+}
 
 const CACHE_NAME = "voice-clone-shards-v2";
 const IDB_NAME = "voice-clone-shards-v2";
@@ -607,7 +641,7 @@ export function deriveLmShardCacheKey(_lmManifest, shard) {
   return `lm-sha256/${shard.sha256}.bin`;
 }
 
-function validatePackageManifest(manifest, label, requireSharedCodec) {
+function validatePackageManifest(manifest, label, requireSharedCodec, expectedKind = null) {
   if (!manifest || !Array.isArray(manifest.shards) || manifest.shards.length === 0) {
     return `${label} manifest is missing a non-empty shards list`;
   }
@@ -616,6 +650,9 @@ function validatePackageManifest(manifest, label, requireSharedCodec) {
     if (!shared || shared.upstream_safetensors_sha256 !== SHARED_CODEC_12HZ_SHA256) {
       return "Codec manifest is missing verified shared 12Hz codec identity";
     }
+  }
+  if (expectedKind && manifest.package_kind && manifest.package_kind !== expectedKind) {
+    return `${label} manifest package_kind mismatch: expected ${expectedKind}, got ${manifest.package_kind}`;
   }
   for (const shard of manifest.shards) {
     if (typeof shard.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(shard.sha256)) {
@@ -626,6 +663,14 @@ function validatePackageManifest(manifest, label, requireSharedCodec) {
     }
   }
   return null;
+}
+
+function trackSourceHit(bucket, endpointId) {
+  if (endpointId === "primary") {
+    bucket.primary += 1;
+  } else {
+    bucket.mirror += 1;
+  }
 }
 
 async function streamPackageShards({
@@ -659,6 +704,10 @@ async function streamPackageShards({
         stats.sha256VerifiedShards += 1;
         if (isSharedCodec) {
           stats.sharedCodecCacheHits += 1;
+          stats.codecBytesCached += shard.bytes;
+        } else {
+          stats.modelShardsCached += 1;
+          stats.modelBytesCached += shard.bytes;
         }
       } else {
         // Corrupt cache entry; discard reference and re-fetch cleanly from primary/mirror.
@@ -704,6 +753,15 @@ async function streamPackageShards({
       } else {
         stats.mirrorShardHits += 1;
       }
+      if (isSharedCodec) {
+        stats.codecShardsNetwork += 1;
+        stats.codecBytesRedownloaded += shard.bytes;
+        trackSourceHit(stats.codecSources, fetched.endpoint.id);
+      } else {
+        stats.modelShardsNetwork += 1;
+        stats.modelBytesNetwork += shard.bytes;
+        trackSourceHit(stats.modelSources, fetched.endpoint.id);
+      }
       await store.put(cacheKey, shardBytes);
     }
 
@@ -734,6 +792,11 @@ async function streamPackageShards({
         downloadedBytes: progressState.downloadedBytes,
         cachedBytes: progressState.cachedBytes,
         totalBytes: progressState.totalBytes,
+        codecShardsCached: stats.sharedCodecCacheHits,
+        codecShardsNetwork: stats.codecShardsNetwork,
+        codecBytesRedownloaded: stats.codecBytesRedownloaded,
+        modelShardsCached: stats.modelShardsCached,
+        modelShardsNetwork: stats.modelShardsNetwork,
         fromCache,
         source: sourceLabel,
         failoverCount: stats.failoverCount,
@@ -743,20 +806,73 @@ async function streamPackageShards({
   }
 }
 
-function resolveShardSourceLabel(stats, totalShards) {
-  if (totalShards > 0 && stats.cacheMisses === 0) {
+function resolveSourceFromCounts(totalShards, cacheMisses, primaryHits, mirrorHits) {
+  if (totalShards > 0 && cacheMisses === 0) {
     return "Browser Cache";
   }
-  if (stats.mirrorShardHits > 0 && stats.primaryShardHits === 0) {
+  if (mirrorHits > 0 && primaryHits === 0) {
     return "Mirror (HF)";
   }
-  if (stats.primaryShardHits > 0 && stats.mirrorShardHits === 0) {
+  if (primaryHits > 0 && mirrorHits === 0) {
     return "Primary (R2)";
   }
-  if (stats.primaryShardHits > 0 && stats.mirrorShardHits > 0) {
+  if (primaryHits > 0 && mirrorHits > 0) {
     return "Primary (R2) + Mirror (HF)";
   }
   return "Primary (R2)";
+}
+
+function resolveShardSourceLabel(stats, totalShards) {
+  return resolveSourceFromCounts(
+    totalShards,
+    stats.cacheMisses,
+    stats.primaryShardHits,
+    stats.mirrorShardHits
+  );
+}
+
+async function resolveLmManifest(endpoints, modelId, explicitLmSubPath, timeoutMs, stats) {
+  const expectedKind = expectedPackageKindForModel(modelId);
+  const candidates = explicitLmSubPath
+    ? [ensureTrailingSlash(explicitLmSubPath.replace(/^\/+/, ""))]
+    : modelId === "qwen3-tts-0.6b"
+      ? ["qwen3-tts-0.6b/lm/", "lm/"]
+      : ["lm/"];
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const lmPrefix = candidates[i];
+    const snap = {
+      failoverCount: stats.failoverCount,
+      manifestFailovers: stats.manifestFailovers,
+      shardFailovers: stats.shardFailovers,
+      sha256Failures: stats.sha256Failures,
+      evLen: stats.failoverEvents.length,
+    };
+    try {
+      const res = await fetchJsonWithFailover(endpoints, `${lmPrefix}manifest.json`, {
+        fetchTimeoutMs: timeoutMs,
+        kind: "manifest",
+        stats,
+        validateJson: (m) => validatePackageManifest(m, "lm", false, expectedKind),
+      });
+      return { lmPrefix, res };
+    } catch (err) {
+      lastErr = err;
+      const isNotFound = err instanceof Error && /HTTP 404\b/.test(err.message);
+      const isKindMismatch = err instanceof Error && /package_kind mismatch/.test(err.message);
+      if (i < candidates.length - 1 && (isNotFound || isKindMismatch)) {
+        stats.failoverCount = snap.failoverCount;
+        stats.manifestFailovers = snap.manifestFailovers;
+        stats.shardFailovers = snap.shardFailovers;
+        stats.sha256Failures = snap.sha256Failures;
+        stats.failoverEvents.length = snap.evLen;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error(`Failed loading LM manifest for ${modelId}`);
 }
 
 export async function loadVoiceCloneBundle(opts) {
@@ -767,10 +883,16 @@ export async function loadVoiceCloneBundle(opts) {
     clearCache = false,
     onProgress = null,
     cacheStore = null,
+    previousLoaded = null,
   } = opts;
 
+  const modelId = normalizeModelId(opts.modelId);
+  const codecPrefix = ensureTrailingSlash(String(opts.codecSubPath || "codec/").replace(/^\/+/, ""));
   const endpoints = normalizeModelEndpoints(opts);
   const timeoutMs = normalizeTimeoutMs(opts.fetchTimeoutMs);
+  if (previousLoaded) {
+    unloadLoadedBundle(previousLoaded);
+  }
   if (clearCache) {
     if (cacheStore && typeof cacheStore.clear === "function") {
       await cacheStore.clear();
@@ -782,7 +904,7 @@ export async function loadVoiceCloneBundle(opts) {
   const tStart = nowMs();
 
   if (onProgress) {
-    onProgress({ stage: "init", backend });
+    onProgress({ stage: "init", backend, modelId });
   }
   const engine = await wasmModule.WasmVoiceEngine.create(backend);
   const runtimeInfo = engine.runtime_info();
@@ -791,6 +913,15 @@ export async function loadVoiceCloneBundle(opts) {
     cacheHits: 0,
     cacheMisses: 0,
     sharedCodecCacheHits: 0,
+    codecShardsNetwork: 0,
+    codecBytesCached: 0,
+    codecBytesRedownloaded: 0,
+    codecSources: { primary: 0, mirror: 0 },
+    modelShardsCached: 0,
+    modelShardsNetwork: 0,
+    modelBytesCached: 0,
+    modelBytesNetwork: 0,
+    modelSources: { primary: 0, mirror: 0 },
     primaryShardHits: 0,
     mirrorShardHits: 0,
     failoverCount: 0,
@@ -804,7 +935,7 @@ export async function loadVoiceCloneBundle(opts) {
   };
 
   // Fetch manifests via failover first so progress totals stay exact without duplicate pre-fetches.
-  const codecManifestRes = await fetchJsonWithFailover(endpoints, "codec/manifest.json", {
+  const codecManifestRes = await fetchJsonWithFailover(endpoints, `${codecPrefix}manifest.json`, {
     fetchTimeoutMs: timeoutMs,
     kind: "manifest",
     stats,
@@ -813,12 +944,13 @@ export async function loadVoiceCloneBundle(opts) {
   const codecManifestText = codecManifestRes.text;
   const codecManifest = codecManifestRes.json;
 
-  const lmManifestRes = await fetchJsonWithFailover(endpoints, "lm/manifest.json", {
-    fetchTimeoutMs: timeoutMs,
-    kind: "manifest",
-    stats,
-    validateJson: (m) => validatePackageManifest(m, "lm", false),
-  });
+  const { lmPrefix, res: lmManifestRes } = await resolveLmManifest(
+    endpoints,
+    modelId,
+    opts.lmSubPath,
+    timeoutMs,
+    stats
+  );
   const lmManifestText = lmManifestRes.text;
   const lmManifest = lmManifestRes.json;
 
@@ -829,9 +961,9 @@ export async function loadVoiceCloneBundle(opts) {
 
   const codecShards = codecManifest.shards;
   const lmShards = lmManifest.shards;
-  const totalBytes =
-    codecShards.reduce((sum, s) => sum + s.bytes, 0) +
-    lmShards.reduce((sum, s) => sum + s.bytes, 0);
+  const codecBytesTotal = codecShards.reduce((sum, s) => sum + s.bytes, 0);
+  const modelBytesTotal = lmShards.reduce((sum, s) => sum + s.bytes, 0);
+  const totalBytes = codecBytesTotal + modelBytesTotal;
   const overallTotalShards = codecShards.length + lmShards.length;
   const progressState = {
     overallShardsLoaded: 0,
@@ -845,7 +977,7 @@ export async function loadVoiceCloneBundle(opts) {
   engine.begin_codec_load(codecManifestText);
   await streamPackageShards({
     endpoints,
-    pkgSubPath: "codec/",
+    pkgSubPath: codecPrefix,
     manifest: codecManifest,
     store,
     keyForShard: deriveCodecShardCacheKey,
@@ -861,45 +993,64 @@ export async function loadVoiceCloneBundle(opts) {
   const codecReady = engine.finish_codec_load();
   stats.peakWasmBytes = Math.max(stats.peakWasmBytes, codecReady.wasmMemoryBytes || 0);
 
-  // Load M5-TTS LM companion metadata via failover, then stream LM shards one at a time.
-  const [lmConfigRes, lmCondRes, tokenizerRes] = await Promise.all([
-    fetchJsonWithFailover(endpoints, "lm/config.json", {
-      fetchTimeoutMs: timeoutMs,
-      kind: "config",
-      stats,
-    }),
-    fetchJsonWithFailover(endpoints, "lm/conditioning.json", {
-      fetchTimeoutMs: timeoutMs,
-      kind: "config",
-      stats,
-    }),
-    fetchWithFailover({
-      endpoints,
-      relPath: "lm/tokenizer/tokenizer.json",
-      timeoutMs,
-      kind: "config",
-      stats,
-      validate: async (bytes) => {
-        try {
-          JSON.parse(new TextDecoder().decode(bytes));
-        } catch (err) {
-          return {
-            ok: false,
-            reason: "invalid_json",
-            message: `Invalid tokenizer JSON: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-        return { ok: true, value: bytes };
-      },
-    }),
-  ]);
-  let tokenizerBytes = tokenizerRes.bytes;
-  engine.begin_lm_load(lmManifestText, lmConfigRes.text, lmCondRes.text, tokenizerBytes);
-  tokenizerBytes = null;
+  // Load model-specific LM companion metadata via failover, then stream LM shards one at a time.
+  const tokenizerFetch = fetchWithFailover({
+    endpoints,
+    relPath: `${lmPrefix}tokenizer/tokenizer.json`,
+    timeoutMs,
+    kind: "config",
+    stats,
+    validate: async (bytes) => {
+      try {
+        JSON.parse(new TextDecoder().decode(bytes));
+      } catch (err) {
+        return {
+          ok: false,
+          reason: "invalid_json",
+          message: `Invalid tokenizer JSON: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      return { ok: true, value: bytes };
+    },
+  });
+
+  if (modelId === "qwen3-tts-0.6b") {
+    if (typeof engine.begin_qwen3_lm_load !== "function") {
+      throw new Error("WASM build does not expose begin_qwen3_lm_load");
+    }
+    const [lmConfigRes, tokenizerRes] = await Promise.all([
+      fetchJsonWithFailover(endpoints, `${lmPrefix}config.json`, {
+        fetchTimeoutMs: timeoutMs,
+        kind: "config",
+        stats,
+      }),
+      tokenizerFetch,
+    ]);
+    let tokenizerBytes = tokenizerRes.bytes;
+    engine.begin_qwen3_lm_load(lmManifestText, lmConfigRes.text, tokenizerBytes);
+    tokenizerBytes = null;
+  } else {
+    const [lmConfigRes, lmCondRes, tokenizerRes] = await Promise.all([
+      fetchJsonWithFailover(endpoints, `${lmPrefix}config.json`, {
+        fetchTimeoutMs: timeoutMs,
+        kind: "config",
+        stats,
+      }),
+      fetchJsonWithFailover(endpoints, `${lmPrefix}conditioning.json`, {
+        fetchTimeoutMs: timeoutMs,
+        kind: "config",
+        stats,
+      }),
+      tokenizerFetch,
+    ]);
+    let tokenizerBytes = tokenizerRes.bytes;
+    engine.begin_lm_load(lmManifestText, lmConfigRes.text, lmCondRes.text, tokenizerBytes);
+    tokenizerBytes = null;
+  }
 
   await streamPackageShards({
     endpoints,
-    pkgSubPath: "lm/",
+    pkgSubPath: lmPrefix,
     manifest: lmManifest,
     store,
     keyForShard: deriveLmShardCacheKey,
@@ -917,16 +1068,31 @@ export async function loadVoiceCloneBundle(opts) {
 
   const loadMs = Math.round((nowMs() - tStart) * 100) / 100;
   const totalShards = stats.cacheHits + stats.cacheMisses;
-  const sharedCodecTotal = codecShards.length;
+  const codecShardsTotal = codecShards.length;
+  const modelShardsTotal = lmShards.length;
   const cacheHit = totalShards > 0 && stats.cacheMisses === 0;
-  const shardSource = resolveShardSourceLabel(stats, totalShards);
+  const activeSource = resolveShardSourceLabel(stats, totalShards);
+  const codecSource = resolveSourceFromCounts(
+    codecShardsTotal,
+    stats.codecShardsNetwork,
+    stats.codecSources.primary,
+    stats.codecSources.mirror
+  );
+  const codecId =
+    (codecManifest.shared_codec_12hz && codecManifest.shared_codec_12hz.codec_id) ||
+    SHARED_CODEC_12HZ_ID;
 
   const manifestSummary = {
+    modelId,
+    packageKind: lmManifest.package_kind || expectedPackageKindForModel(modelId),
     dtype: lmManifest.dtype || "q4",
     totalBytes,
     totalShards: overallTotalShards,
-    codecShards: codecShards.length,
-    lmShards: lmShards.length,
+    codecShards: codecShardsTotal,
+    lmShards: modelShardsTotal,
+    codecBytesTotal,
+    modelBytesTotal,
+    codecId,
     sharedCodecSha256: SHARED_CODEC_12HZ_SHA256,
   };
 
@@ -935,6 +1101,7 @@ export async function loadVoiceCloneBundle(opts) {
     runtimeInfo,
     manifestSummary,
     loadStats: {
+      modelId,
       backend: runtimeInfo.backend,
       requestedBackend: runtimeInfo.requestedBackend,
       fallbackReason: runtimeInfo.fallbackReason || null,
@@ -945,14 +1112,29 @@ export async function loadVoiceCloneBundle(opts) {
       cacheMisses: stats.cacheMisses,
       sharedCodecHits: stats.sharedCodecCacheHits,
       sharedCodecCacheHits: stats.sharedCodecCacheHits,
-      sharedCodecTotal,
+      sharedCodecTotal: codecShardsTotal,
+      codecId,
+      codecShardsTotal,
+      codecShardsCached: stats.sharedCodecCacheHits,
+      codecShardsNetwork: stats.codecShardsNetwork,
+      codecBytesTotal,
+      codecBytesCached: stats.codecBytesCached,
+      codecBytesRedownloaded: stats.codecBytesRedownloaded,
+      codecSource,
+      modelShardsTotal,
+      modelShardsCached: stats.modelShardsCached,
+      modelShardsNetwork: stats.modelShardsNetwork,
+      modelBytesTotal,
+      modelBytesCached: stats.modelBytesCached,
+      modelBytesNetwork: stats.modelBytesNetwork,
       totalShards,
       storageBackend: stats.storageBackend,
       peakWasmBytes: stats.peakWasmBytes,
       codecMaxTensorBufferBytes: codecReady.maxTensorBufferBytes || 0,
       lmMaxTensorBufferBytes: lmReady.maxTensorBufferBytes || 0,
       lmHostEmbeddingBytes: lmReady.hostEmbeddingBytes || 0,
-      shardSource,
+      shardSource: activeSource,
+      activeSource,
       manifestSource,
       primaryShardHits: stats.primaryShardHits,
       mirrorShardHits: stats.mirrorShardHits,
@@ -1041,7 +1223,11 @@ export async function synthesizeWithTelemetry(loaded, params) {
     typeof m.framesGenerated === "number" ? m.framesGenerated : m.frames;
   const telemetry = {
     ...loaded.loadStats,
+    model: m.model || loaded.loadStats.modelId || "m5-tts-50m",
+    mode: m.mode ?? null,
     encodeMs: m.encodeMs,
+    speakerEncoderMs: typeof m.speakerEncoderMs === "number" ? m.speakerEncoderMs : null,
+    codecEncodeMs: typeof m.codecEncodeMs === "number" ? m.codecEncodeMs : null,
     lmMs: m.lmMs,
     decodeMs: m.decodeMs,
     totalInferMs: m.totalInferMs,
@@ -1057,6 +1243,7 @@ export async function synthesizeWithTelemetry(loaded, params) {
     greedy: Boolean(m.greedy),
     temperature: m.temperature,
     topK: m.topK,
+    repetitionPenalty: typeof m.repetitionPenalty === "number" ? m.repetitionPenalty : null,
     seed: m.seed,
     maxFrames: m.maxFrames,
     sampleRate: m.sampleRate,

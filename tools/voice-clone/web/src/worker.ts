@@ -5,6 +5,7 @@ import {
   loadVoiceCloneBundle,
   requestEngineCancel,
   synthesizeWithTelemetry,
+  unloadLoadedBundle,
   type LoadedBundleHandle,
 } from "voice-clone-loader";
 import type { SynthProgressEvent, WorkerRequest, WorkerResponse } from "./types.ts";
@@ -39,6 +40,16 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     return;
   }
 
+  if (msg.type === "unload") {
+    unloadLoadedBundle(activeLoaded);
+    activeLoaded = null;
+    const mem = wasmInitialized && typeof voiceWasm.wasm_memory_bytes === "function"
+      ? voiceWasm.wasm_memory_bytes()
+      : 0;
+    post({ type: "unloaded", wasmMemoryBytes: mem });
+    return;
+  }
+
   if (msg.type === "clear_cache") {
     try {
       await clearVoiceCloneCache(msg.storage);
@@ -56,16 +67,15 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   if (msg.type === "load_bundle") {
     try {
       await ensureWasm(msg.wasmUrl);
-      if (activeLoaded) {
-        const prevEngine = activeLoaded.engine as { free?: () => void } | null;
-        if (prevEngine && typeof prevEngine.free === "function") {
-          prevEngine.free();
-        }
-        activeLoaded = null;
-      }
+      const prev = activeLoaded;
+      activeLoaded = null;
 
       const loaded = await loadVoiceCloneBundle({
         wasmModule: voiceWasm,
+        modelId: msg.modelId,
+        codecSubPath: msg.codecSubPath,
+        lmSubPath: msg.lmSubPath,
+        previousLoaded: prev,
         modelBaseUrls: msg.modelBaseUrls,
         fetchTimeoutMs: msg.fetchTimeoutMs,
         backend: msg.backend,
@@ -85,6 +95,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
               downloadedBytes: p.downloadedBytes ?? 0,
               cachedBytes: p.cachedBytes ?? 0,
               totalBytes: p.totalBytes ?? 0,
+              codecShardsCached: p.codecShardsCached,
+              codecShardsNetwork: p.codecShardsNetwork,
+              codecBytesRedownloaded: p.codecBytesRedownloaded,
+              modelShardsCached: p.modelShardsCached,
+              modelShardsNetwork: p.modelShardsNetwork,
               fromCache: p.fromCache,
               source: p.source,
               failoverCount: p.failoverCount,
