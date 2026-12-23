@@ -322,6 +322,580 @@ fn round_digits(val: f64, digits: i32) -> f64 {
     (val * scale).round() / scale
 }
 
+/// Comprehensive acoustic, spectral, and intelligibility comparison between a reference
+/// waveform (`fp32`) and a candidate waveform (`f16`/`q8`/`q4`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaveformComparisonReport {
+    pub sample_rate: u32,
+    pub ref_metrics: AudioMetrics,
+    pub cand_metrics: AudioMetrics,
+    pub duration_diff_s: f64,
+    pub duration_ratio: f64,
+    pub exact_length_match: bool,
+    pub aligned_samples: usize,
+    pub aligned_snr_db: Option<f64>,
+    pub aligned_pearson_r: Option<f64>,
+    pub prefix_snr_db: f64,
+    pub prefix_pearson_r: f64,
+    pub best_lag_samples: i64,
+    pub best_lag_snr_db: f64,
+    pub best_lag_pearson_r: f64,
+    pub stft_spectral_convergence: f64,
+    pub stft_log_mag_l1_db: f64,
+    pub stft_log_mag_rmse_db: f64,
+    pub log_mel_l1_db: f64,
+    pub log_mel_cosine_sim: f64,
+    pub envelope_20ms_corr: f64,
+    pub hf_energy_ratio_ref: f64,
+    pub hf_energy_ratio_cand: f64,
+    pub spectral_flatness_ref: f64,
+    pub spectral_flatness_cand: f64,
+    pub voiced_periodicity_ref: f64,
+    pub voiced_periodicity_cand: f64,
+    pub clean_speech_verdict: bool,
+}
+
+/// Pure-Rust iterative radix-2 Cooley-Tukey FFT (requires power-of-two length).
+fn fft_radix2_in_place(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle = -2.0 * PI / (len as f64);
+        let wlen_re = angle.cos();
+        let wlen_im = angle.sin();
+        for start in (0..n).step_by(len) {
+            let mut w_re = 1.0f64;
+            let mut w_im = 0.0f64;
+            for k in 0..half {
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let v_re = re[start + k + half] * w_re - im[start + k + half] * w_im;
+                let v_im = re[start + k + half] * w_im + im[start + k + half] * w_re;
+                re[start + k] = u_re + v_re;
+                im[start + k] = u_im + v_im;
+                re[start + k + half] = u_re - v_re;
+                im[start + k + half] = u_im - v_im;
+                let nw_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = nw_re;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+fn hann_window(n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos())
+        .collect()
+}
+
+fn compute_stft_mag(samples: &[f32], fft_size: usize, hop: usize, window: &[f64]) -> Vec<Vec<f64>> {
+    let bins = fft_size / 2 + 1;
+    if samples.len() < fft_size {
+        let mut re = vec![0.0f64; fft_size];
+        let mut im = vec![0.0f64; fft_size];
+        for (i, &s) in samples.iter().enumerate() {
+            re[i] = (s as f64) * window[i];
+        }
+        fft_radix2_in_place(&mut re, &mut im);
+        return vec![(0..bins)
+            .map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt())
+            .collect()];
+    }
+    let num_frames = (samples.len() - fft_size) / hop + 1;
+    let mut frames = Vec::with_capacity(num_frames);
+    let mut re = vec![0.0f64; fft_size];
+    let mut im = vec![0.0f64; fft_size];
+    for f in 0..num_frames {
+        let off = f * hop;
+        for i in 0..fft_size {
+            re[i] = (samples[off + i] as f64) * window[i];
+            im[i] = 0.0;
+        }
+        fft_radix2_in_place(&mut re, &mut im);
+        let mag: Vec<f64> = (0..bins)
+            .map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt())
+            .collect();
+        frames.push(mag);
+    }
+    frames
+}
+
+fn slice_snr_and_pearson(a: &[f32], b: &[f32]) -> (f64, f64) {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let mut sig = 0.0f64;
+    let mut err = 0.0f64;
+    let mut mean_a = 0.0f64;
+    let mut mean_b = 0.0f64;
+    for i in 0..n {
+        let af = a[i] as f64;
+        let bf = b[i] as f64;
+        sig += af * af;
+        let d = af - bf;
+        err += d * d;
+        mean_a += af;
+        mean_b += bf;
+    }
+    mean_a /= n as f64;
+    mean_b /= n as f64;
+    let mut cov = 0.0f64;
+    let mut va = 0.0f64;
+    let mut vb = 0.0f64;
+    for i in 0..n {
+        let da = a[i] as f64 - mean_a;
+        let db = b[i] as f64 - mean_b;
+        cov += da * db;
+        va += da * da;
+        vb += db * db;
+    }
+    let snr = if err <= 1e-24 {
+        120.0
+    } else if sig <= 1e-24 {
+        -120.0
+    } else {
+        10.0 * (sig / err).log10()
+    };
+    let r = if va > 0.0 && vb > 0.0 {
+        cov / (va.sqrt() * vb.sqrt())
+    } else {
+        0.0
+    };
+    (snr, r)
+}
+
+fn vec_pearson(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let ma: f64 = a[..n].iter().sum::<f64>() / n as f64;
+    let mb: f64 = b[..n].iter().sum::<f64>() / n as f64;
+    let mut cov = 0.0f64;
+    let mut va = 0.0f64;
+    let mut vb = 0.0f64;
+    for i in 0..n {
+        let da = a[i] - ma;
+        let db = b[i] - mb;
+        cov += da * db;
+        va += da * da;
+        vb += db * db;
+    }
+    if va > 1e-24 && vb > 1e-24 {
+        cov / (va.sqrt() * vb.sqrt())
+    } else {
+        0.0
+    }
+}
+
+fn hz_to_mel(hz: f64) -> f64 {
+    2595.0 * (1.0 + hz / 700.0).log10()
+}
+
+fn mel_to_hz(mel: f64) -> f64 {
+    700.0 * (10.0f64.powf(mel / 2595.0) - 1.0)
+}
+
+fn build_mel_filterbank(
+    n_mels: usize,
+    fft_size: usize,
+    sample_rate: u32,
+    f_min: f64,
+    f_max: f64,
+) -> Vec<Vec<(usize, f64)>> {
+    let bins = fft_size / 2 + 1;
+    let mel_min = hz_to_mel(f_min);
+    let mel_max = hz_to_mel(f_max);
+    let mut pts = Vec::with_capacity(n_mels + 2);
+    for i in 0..(n_mels + 2) {
+        let m = mel_min + (mel_max - mel_min) * (i as f64) / ((n_mels + 1) as f64);
+        pts.push(mel_to_hz(m));
+    }
+    let bin_hz = (sample_rate as f64) / (fft_size as f64);
+    let mut filters = Vec::with_capacity(n_mels);
+    for m in 0..n_mels {
+        let f_l = pts[m];
+        let f_c = pts[m + 1];
+        let f_r = pts[m + 2];
+        let mut weights = Vec::new();
+        for b in 0..bins {
+            let hz = b as f64 * bin_hz;
+            let w = if hz >= f_l && hz <= f_c && f_c > f_l {
+                (hz - f_l) / (f_c - f_l)
+            } else if hz > f_c && hz <= f_r && f_r > f_c {
+                (f_r - hz) / (f_r - f_c)
+            } else {
+                0.0
+            };
+            if w > 0.0 {
+                weights.push((b, w));
+            }
+        }
+        filters.push(weights);
+    }
+    filters
+}
+
+fn stft_frame_idx(i: usize, n_ref: usize, n_cand: usize) -> usize {
+    if n_ref <= 1 || n_cand <= 1 {
+        return 0;
+    }
+    ((i * (n_cand - 1)) + (n_ref - 1) / 2) / (n_ref - 1)
+}
+
+fn compute_hf_and_flatness(frames: &[Vec<f64>], fft_size: usize, sample_rate: u32) -> (f64, f64) {
+    let bin_hz = (sample_rate as f64) / (fft_size as f64);
+    let mut hf_sum = 0.0f64;
+    let mut flat_sum = 0.0f64;
+    let mut active_count = 0usize;
+
+    let lo_b = (100.0 / bin_hz).floor() as usize;
+    let mid_hi_b = (4_000.0 / bin_hz).ceil().min((fft_size / 2) as f64) as usize;
+    let hf_lo_b = (6_000.0 / bin_hz).floor() as usize;
+    let hf_hi_b = (12_000.0 / bin_hz).ceil().min((fft_size / 2) as f64) as usize;
+    let flat_hi_b = (8_000.0 / bin_hz).ceil().min((fft_size / 2) as f64) as usize;
+
+    for frame in frames {
+        let mut mid_pow = 0.0f64;
+        let mut hf_pow = 0.0f64;
+        for (b, &m) in frame.iter().enumerate() {
+            let p = m * m;
+            if b >= lo_b && b <= mid_hi_b {
+                mid_pow += p;
+            }
+            if b >= hf_lo_b && b <= hf_hi_b {
+                hf_pow += p;
+            }
+        }
+        if mid_pow + hf_pow < 1e-4 {
+            continue;
+        }
+        hf_sum += hf_pow / mid_pow.max(1e-12);
+
+        let mut log_sum = 0.0f64;
+        let mut lin_sum = 0.0f64;
+        let mut cnt = 0usize;
+        for &m in &frame[lo_b..=flat_hi_b.min(frame.len() - 1)] {
+            let p = (m * m).max(1e-12);
+            log_sum += p.ln();
+            lin_sum += p;
+            cnt += 1;
+        }
+        if cnt > 0 && lin_sum > 1e-12 {
+            let geom = (log_sum / cnt as f64).exp();
+            let arith = lin_sum / cnt as f64;
+            flat_sum += (geom / arith).clamp(0.0, 1.0);
+        }
+        active_count += 1;
+    }
+
+    if active_count == 0 {
+        (0.0, 1.0)
+    } else {
+        (hf_sum / active_count as f64, flat_sum / active_count as f64)
+    }
+}
+
+fn compute_voiced_periodicity(samples: &[f32], sample_rate: u32) -> f64 {
+    let win = ((sample_rate as usize) * 40) / 1000;
+    let hop = ((sample_rate as usize) * 20) / 1000;
+    let lag_min = (sample_rate as usize) / 400; // 400 Hz
+    let lag_max = (sample_rate as usize) / 60; // 60 Hz
+    if samples.len() < win || lag_max >= win {
+        return 0.0;
+    }
+    let mut sum_peak = 0.0f64;
+    let mut active = 0usize;
+    let mut off = 0usize;
+    while off + win <= samples.len() {
+        let frame = &samples[off..off + win];
+        let e0: f64 = frame.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let rms = (e0 / win as f64).sqrt();
+        if rms > 0.015 {
+            let mut best = 0.0f64;
+            for lag in lag_min..=lag_max {
+                let mut dot = 0.0f64;
+                let mut ea = 0.0f64;
+                let mut eb = 0.0f64;
+                let len = win - lag;
+                for i in 0..len {
+                    let a = frame[i] as f64;
+                    let b = frame[i + lag] as f64;
+                    dot += a * b;
+                    ea += a * a;
+                    eb += b * b;
+                }
+                if ea > 1e-12 && eb > 1e-12 {
+                    let corr = dot / (ea.sqrt() * eb.sqrt());
+                    if corr > best {
+                        best = corr;
+                    }
+                }
+            }
+            sum_peak += best.clamp(0.0, 1.0);
+            active += 1;
+        }
+        off += hop;
+    }
+    if active == 0 {
+        0.0
+    } else {
+        sum_peak / active as f64
+    }
+}
+
+/// Compare two mono waveforms (typically `fp32` reference vs quantized `f16`/`q8`/`q4`).
+pub fn compare_waveforms(
+    ref_samples: &[f32],
+    cand_samples: &[f32],
+    sample_rate: u32,
+) -> Result<WaveformComparisonReport> {
+    if ref_samples.is_empty() || cand_samples.is_empty() {
+        return Err(VoiceError::Audio(
+            "cannot compare empty waveform(s)".to_string(),
+        ));
+    }
+    let ref_metrics = compute_audio_metrics(ref_samples, sample_rate);
+    let cand_metrics = compute_audio_metrics(cand_samples, sample_rate);
+    let duration_diff_s = cand_metrics.duration_s - ref_metrics.duration_s;
+    let duration_ratio = if ref_metrics.duration_s > 0.0 {
+        cand_metrics.duration_s / ref_metrics.duration_s
+    } else {
+        0.0
+    };
+    let exact_length_match = ref_samples.len() == cand_samples.len();
+    let overlap = ref_samples.len().min(cand_samples.len());
+    let (prefix_snr_db, prefix_pearson_r) =
+        slice_snr_and_pearson(&ref_samples[..overlap], &cand_samples[..overlap]);
+    let (aligned_snr_db, aligned_pearson_r) = if exact_length_match {
+        (
+            Some(round_digits(prefix_snr_db, 3)),
+            Some(round_digits(prefix_pearson_r, 6)),
+        )
+    } else {
+        (None, None)
+    };
+
+    // Bounded lag search (-40ms..=+40ms) using coarse step 16 then fine refinement.
+    let max_lag = (((sample_rate as usize) * 40) / 1000).min(overlap / 4) as isize;
+    let eval_lag = |lag: isize| -> (f64, f64) {
+        let (r_slice, c_slice) = if lag >= 0 {
+            let l = lag as usize;
+            let len = overlap.saturating_sub(l);
+            (&ref_samples[..len], &cand_samples[l..l + len])
+        } else {
+            let l = (-lag) as usize;
+            let len = overlap.saturating_sub(l);
+            (&ref_samples[l..l + len], &cand_samples[..len])
+        };
+        slice_snr_and_pearson(r_slice, c_slice)
+    };
+    let mut best_lag = 0isize;
+    let (mut best_snr, mut best_r) = eval_lag(0);
+    let mut lag = -max_lag;
+    while lag <= max_lag {
+        let (s, r) = eval_lag(lag);
+        if r > best_r {
+            best_r = r;
+            best_snr = s;
+            best_lag = lag;
+        }
+        lag += 16;
+    }
+    let refine_lo = (best_lag - 16).max(-max_lag);
+    let refine_hi = (best_lag + 16).min(max_lag);
+    for l in refine_lo..=refine_hi {
+        let (s, r) = eval_lag(l);
+        if r > best_r {
+            best_r = r;
+            best_snr = s;
+            best_lag = l;
+        }
+    }
+
+    // Multi-resolution STFT distance.
+    let mut sc_acc = 0.0f64;
+    let mut l1_acc = 0.0f64;
+    let mut rmse_acc = 0.0f64;
+    let fft_sizes = [512usize, 1_024, 2_048];
+    let mut stft_1024_ref = Vec::new();
+    let mut stft_1024_cand = Vec::new();
+
+    for &fft_size in &fft_sizes {
+        let hop = fft_size / 4;
+        let win = hann_window(fft_size);
+        let r_frames = compute_stft_mag(ref_samples, fft_size, hop, &win);
+        let c_frames = compute_stft_mag(cand_samples, fft_size, hop, &win);
+        let n_ref = r_frames.len();
+        let n_cand = c_frames.len();
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        let mut log_abs_sum = 0.0f64;
+        let mut log_sq_sum = 0.0f64;
+        let mut elem_cnt = 0usize;
+        for (i, rf) in r_frames.iter().enumerate() {
+            let cf = &c_frames[stft_frame_idx(i, n_ref, n_cand)];
+            for (&rv, &cv) in rf.iter().zip(cf.iter()) {
+                let d = rv - cv;
+                diff_sq += d * d;
+                ref_sq += rv * rv;
+                let l_r = 20.0 * rv.max(1e-5).log10();
+                let l_c = 20.0 * cv.max(1e-5).log10();
+                let ld = l_r - l_c;
+                log_abs_sum += ld.abs();
+                log_sq_sum += ld * ld;
+                elem_cnt += 1;
+            }
+        }
+        sc_acc += diff_sq.sqrt() / ref_sq.sqrt().max(1e-12);
+        if elem_cnt > 0 {
+            l1_acc += log_abs_sum / elem_cnt as f64;
+            rmse_acc += (log_sq_sum / elem_cnt as f64).sqrt();
+        }
+        if fft_size == 1_024 {
+            stft_1024_ref = r_frames;
+            stft_1024_cand = c_frames;
+        }
+    }
+    let stft_spectral_convergence = sc_acc / fft_sizes.len() as f64;
+    let stft_log_mag_l1_db = l1_acc / fft_sizes.len() as f64;
+    let stft_log_mag_rmse_db = rmse_acc / fft_sizes.len() as f64;
+
+    // 80-bin Log-Mel distance and cosine similarity (using 1024-pt STFT frames).
+    let n_mels = 80usize;
+    let f_max = (sample_rate as f64 / 2.0).min(12_000.0);
+    let mel_fb = build_mel_filterbank(n_mels, 1_024, sample_rate, 40.0, f_max);
+    let to_log_mel = |frames: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        frames
+            .iter()
+            .map(|f| {
+                mel_fb
+                    .iter()
+                    .map(|fb| {
+                        let e: f64 = fb.iter().map(|&(b, w)| f[b] * w).sum();
+                        20.0 * e.max(1e-5).log10()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let r_mel = to_log_mel(&stft_1024_ref);
+    let c_mel = to_log_mel(&stft_1024_cand);
+    let mut mel_l1 = 0.0f64;
+    let mut mel_dot = 0.0f64;
+    let mut mel_nr = 0.0f64;
+    let mut mel_nc = 0.0f64;
+    let mut mel_cnt = 0usize;
+    for (i, rf) in r_mel.iter().enumerate() {
+        let cf = &c_mel[stft_frame_idx(i, r_mel.len(), c_mel.len())];
+        for (&rv, &cv) in rf.iter().zip(cf.iter()) {
+            mel_l1 += (rv - cv).abs();
+            // Shift by +100 dB floor so cosine similarity reflects relative spectral envelope.
+            let rpos = (rv + 100.0).max(0.0);
+            let cpos = (cv + 100.0).max(0.0);
+            mel_dot += rpos * cpos;
+            mel_nr += rpos * rpos;
+            mel_nc += cpos * cpos;
+            mel_cnt += 1;
+        }
+    }
+    let log_mel_l1_db = if mel_cnt > 0 {
+        mel_l1 / mel_cnt as f64
+    } else {
+        0.0
+    };
+    let log_mel_cosine_sim = if mel_nr > 0.0 && mel_nc > 0.0 {
+        mel_dot / (mel_nr.sqrt() * mel_nc.sqrt())
+    } else {
+        0.0
+    };
+
+    // 20 ms RMS envelope correlation across timeline-mapped frames.
+    let win_20 = ((sample_rate as usize) * 20) / 1000;
+    let frame_rms = |s: &[f32]| -> Vec<f64> {
+        if win_20 == 0 || s.len() < win_20 {
+            return vec![compute_audio_metrics(s, sample_rate).rms];
+        }
+        s.chunks_exact(win_20)
+            .map(|ch| {
+                (ch.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / win_20 as f64).sqrt()
+            })
+            .collect()
+    };
+    let env_r = frame_rms(ref_samples);
+    let env_c = frame_rms(cand_samples);
+    let env_c_aligned: Vec<f64> = (0..env_r.len())
+        .map(|i| env_c[stft_frame_idx(i, env_r.len(), env_c.len())])
+        .collect();
+    let envelope_20ms_corr = vec_pearson(&env_r, &env_c_aligned);
+
+    let (hf_energy_ratio_ref, spectral_flatness_ref) =
+        compute_hf_and_flatness(&stft_1024_ref, 1_024, sample_rate);
+    let (hf_energy_ratio_cand, spectral_flatness_cand) =
+        compute_hf_and_flatness(&stft_1024_cand, 1_024, sample_rate);
+    let voiced_periodicity_ref = compute_voiced_periodicity(ref_samples, sample_rate);
+    let voiced_periodicity_cand = compute_voiced_periodicity(cand_samples, sample_rate);
+
+    let clean_speech_verdict = cand_metrics.non_empty
+        && cand_metrics.non_nan
+        && cand_metrics.non_inf
+        && cand_metrics.non_silent
+        && cand_metrics.clipping_samples == 0
+        && (0.45..=2.2).contains(&duration_ratio)
+        && cand_metrics.active_frame_ratio >= 0.25
+        && hf_energy_ratio_cand <= (hf_energy_ratio_ref * 4.0 + 0.15)
+        && spectral_flatness_cand <= 0.45
+        && voiced_periodicity_cand >= 0.25;
+
+    Ok(WaveformComparisonReport {
+        sample_rate,
+        ref_metrics,
+        cand_metrics,
+        duration_diff_s: round_digits(duration_diff_s, 4),
+        duration_ratio: round_digits(duration_ratio, 4),
+        exact_length_match,
+        aligned_samples: overlap,
+        aligned_snr_db,
+        aligned_pearson_r,
+        prefix_snr_db: round_digits(prefix_snr_db, 3),
+        prefix_pearson_r: round_digits(prefix_pearson_r, 6),
+        best_lag_samples: best_lag as i64,
+        best_lag_snr_db: round_digits(best_snr, 3),
+        best_lag_pearson_r: round_digits(best_r, 6),
+        stft_spectral_convergence: round_digits(stft_spectral_convergence, 5),
+        stft_log_mag_l1_db: round_digits(stft_log_mag_l1_db, 3),
+        stft_log_mag_rmse_db: round_digits(stft_log_mag_rmse_db, 3),
+        log_mel_l1_db: round_digits(log_mel_l1_db, 3),
+        log_mel_cosine_sim: round_digits(log_mel_cosine_sim, 6),
+        envelope_20ms_corr: round_digits(envelope_20ms_corr, 6),
+        hf_energy_ratio_ref: round_digits(hf_energy_ratio_ref, 5),
+        hf_energy_ratio_cand: round_digits(hf_energy_ratio_cand, 5),
+        spectral_flatness_ref: round_digits(spectral_flatness_ref, 5),
+        spectral_flatness_cand: round_digits(spectral_flatness_cand, 5),
+        voiced_periodicity_ref: round_digits(voiced_periodicity_ref, 5),
+        voiced_periodicity_cand: round_digits(voiced_periodicity_cand, 5),
+        clean_speech_verdict,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +934,35 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_err < 1e-3);
+    }
+
+    #[test]
+    fn compare_waveforms_detects_identical_and_noisy_signals() {
+        let n = 12_000usize; // 0.5s at 24 kHz
+        let clean: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / SAMPLE_RATE as f64;
+                ((2.0 * PI * 180.0 * t).sin() * 0.25 + (2.0 * PI * 360.0 * t).sin() * 0.12) as f32
+            })
+            .collect();
+        let ident = compare_waveforms(&clean, &clean, SAMPLE_RATE).unwrap();
+        assert!(ident.exact_length_match);
+        assert_eq!(ident.aligned_snr_db, Some(120.0));
+        assert_eq!(ident.stft_log_mag_l1_db, 0.0);
+        assert!(ident.voiced_periodicity_cand > 0.8);
+        assert!(ident.clean_speech_verdict);
+
+        // Deterministic pseudo-white noise should fail flatness/periodicity cleanliness.
+        let mut seed = 1234567u64;
+        let noisy: Vec<f32> = (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) as f32 / (u32::MAX as f32) - 0.5) * 0.4
+            })
+            .collect();
+        let cmp = compare_waveforms(&clean, &noisy, SAMPLE_RATE).unwrap();
+        assert!(cmp.aligned_snr_db.unwrap() < 5.0);
+        assert!(cmp.spectral_flatness_cand > 0.5);
+        assert!(!cmp.clean_speech_verdict);
     }
 }

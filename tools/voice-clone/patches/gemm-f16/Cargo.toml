@@ -1,0 +1,22 @@
+[package]
+name = "gemm-f16"
+version = "0.19.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Mediocre-Maker/mmtools"
+description = "Clean-room MIT f16 GEMM wrapper delegating to gemm-f32 (avoids aarch64 fullfp16 target_feature error in upstream gemm-common 0.19.0)"
+
+[features]
+default = ["std", "rayon"]
+std = ["gemm-common/std", "gemm-f32/std"]
+rayon = ["std", "gemm-common/rayon", "gemm-f32/rayon"]
+x86-v4 = ["gemm-common/x86-v4", "gemm-f32/x86-v4"]
+experimental-apple-amx = [
+    "gemm-common/experimental-apple-amx",
+    "gemm-f32/experimental-apple-amx",
+]
+
+[dependencies]
+gemm-common = { version = "0.19.0", default-features = false }
+gemm-f32 = { version = "0.19.0", default-features = false }
+half = { version = "2.7", default-features = false, features = ["num-traits"] }

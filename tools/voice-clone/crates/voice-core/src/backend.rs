@@ -30,21 +30,21 @@ impl fmt::Display for BackendChoice {
 pub fn resolve_device(choice: BackendChoice) -> Result<Device> {
     match choice {
         BackendChoice::Cpu => {
-            #[cfg(feature = "cpu")]
+            #[cfg(feature = "flex")]
+            {
+                Ok(Device::flex())
+            }
+            #[cfg(all(not(feature = "flex"), feature = "ndarray"))]
             {
                 // `Device::ndarray()` is deprecated in Burn 0.22 in favor of Flex,
-                // but remains isolated here so the CPU feature tracks burn-ndarray cleanly.
+                // retained here as an opt-in backend for CPU benchmarking.
                 #[allow(deprecated)]
-                return Ok(Device::ndarray());
+                Ok(Device::ndarray())
             }
-            #[cfg(all(not(feature = "cpu"), feature = "flex"))]
-            {
-                return Ok(Device::flex());
-            }
-            #[cfg(all(not(feature = "cpu"), not(feature = "flex")))]
+            #[cfg(all(not(feature = "flex"), not(feature = "ndarray")))]
             {
                 Err(VoiceError::BackendUnavailable(
-                    "CPU backend feature (`cpu` or `flex`) is not enabled".to_string(),
+                    "CPU backend feature (`cpu`/`flex` or `ndarray`) is not enabled".to_string(),
                 ))
             }
         }

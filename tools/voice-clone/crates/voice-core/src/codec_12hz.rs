@@ -7,14 +7,19 @@ use std::path::Path;
 
 use burn::nn::{LayerNorm, Linear, RmsNorm};
 use burn::tensor::activation::{elu, gelu, silu, softmax};
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{Bool, Device, Tensor, TensorData};
 
 use crate::error::{Result, VoiceError};
 use crate::nn_layers::{
-    causal_attn_mask, load_layer_norm, load_linear, load_rms_norm, CausalConv1d, CausalTransConv1d,
-    LayerScale, PadMode, RotaryEmbedding, SnakeBeta,
+    causal_attn_mask, linear_weight_bytes, load_fused_linear, load_layer_norm, load_linear,
+    load_rms_norm, CausalConv1d, CausalTransConv1d, LayerScale, PadMode, RotaryEmbedding,
+    SnakeBeta, DEFAULT_ROPE_CACHE_LEN,
 };
-use crate::safetensors_io::{read_file_bytes, StReader};
+use crate::package::{
+    load_package_manifest, resolve_package_dir, stream_package_shards_from_dir, PackageManifest,
+    PackageTensorAccumulator, ShardLoadProgress, StWeightSource, WeightSource,
+};
+use crate::safetensors_io::read_file_bytes;
 
 /// Verified SHA-256 of the byte-identical Apache-2.0 12Hz audio tokenizer (`model.safetensors`).
 pub const SHARED_CODEC_12HZ_SHA256: &str =
@@ -78,39 +83,17 @@ struct NormalizedCodebook {
 
 impl NormalizedCodebook {
     fn load(
-        r: &StReader<'_>,
+        ws: &mut dyn WeightSource,
         prenorm_key: &str,
         sum_key: &str,
         usage_key: &str,
         device: &Device,
     ) -> Result<Self> {
-        let embed_cpu = if r.contains(prenorm_key) {
-            let (vals, shape) = r.read_f32_vec(prenorm_key)?;
-            if shape != [CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM] {
-                return Err(VoiceError::ShapeMismatch {
-                    name: prenorm_key.to_string(),
-                    expected: vec![CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM],
-                    actual: shape,
-                });
-            }
-            vals
+        let embed_cpu = if ws.contains(prenorm_key) {
+            ws.host_f32_vec(prenorm_key, &[CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM])?
         } else {
-            let (sum, sum_shape) = r.read_f32_vec(sum_key)?;
-            if sum_shape != [CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM] {
-                return Err(VoiceError::ShapeMismatch {
-                    name: sum_key.to_string(),
-                    expected: vec![CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM],
-                    actual: sum_shape,
-                });
-            }
-            let (usage, usage_shape) = r.read_f32_vec(usage_key)?;
-            if usage_shape != [CODEC_CODEBOOK_SIZE] {
-                return Err(VoiceError::ShapeMismatch {
-                    name: usage_key.to_string(),
-                    expected: vec![CODEC_CODEBOOK_SIZE],
-                    actual: usage_shape,
-                });
-            }
+            let sum = ws.host_f32_vec(sum_key, &[CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM])?;
+            let usage = ws.host_f32_vec(usage_key, &[CODEC_CODEBOOK_SIZE])?;
             let mut normalized = vec![0f32; CODEC_CODEBOOK_SIZE * CODEC_CODEBOOK_DIM];
             for (row, &u) in usage.iter().enumerate().take(CODEC_CODEBOOK_SIZE) {
                 let denom = u.max(CODEC_EMA_EPS);
@@ -149,7 +132,6 @@ impl NormalizedCodebook {
     }
 
     fn quantize_residual(&self, residual: &Tensor<2>, device: &Device) -> (Vec<i64>, Tensor<2>) {
-        // residual: [T, 256]
         let t = residual.dims()[0];
         let r_norm_sq = residual.clone().square().sum_dim(1); // [T, 1]
         let dots = residual.clone().matmul(self.embed_t.clone()); // [T, 2048]
@@ -186,10 +168,10 @@ struct SeanetResBlock {
 }
 
 impl SeanetResBlock {
-    fn load(r: &StReader<'_>, prefix: &str, dim: usize, device: &Device) -> Result<Self> {
+    fn load(ws: &mut dyn WeightSource, prefix: &str, dim: usize, device: &Device) -> Result<Self> {
         let hidden = dim / 2;
         let conv1 = CausalConv1d::load(
-            r,
+            ws,
             &format!("{prefix}.block.1.conv"),
             dim,
             hidden,
@@ -202,7 +184,7 @@ impl SeanetResBlock {
             device,
         )?;
         let conv2 = CausalConv1d::load(
-            r,
+            ws,
             &format!("{prefix}.block.3.conv"),
             hidden,
             dim,
@@ -217,6 +199,10 @@ impl SeanetResBlock {
         Ok(Self { conv1, conv2 })
     }
 
+    fn max_buffer_bytes(&self) -> usize {
+        self.conv1.max_buffer_bytes().max(self.conv2.max_buffer_bytes())
+    }
+
     fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         let h = self.conv1.forward(elu(x.clone(), 1.0));
         let h = self.conv2.forward(elu(h, 1.0));
@@ -227,9 +213,7 @@ impl SeanetResBlock {
 #[derive(Debug, Clone)]
 struct EncoderTransformerLayer {
     input_layernorm: LayerNorm,
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv_proj: Linear,
     o_proj: Linear,
     self_attn_scale: LayerScale,
     post_attention_layernorm: LayerNorm,
@@ -239,41 +223,31 @@ struct EncoderTransformerLayer {
 }
 
 impl EncoderTransformerLayer {
-    fn load(r: &StReader<'_>, prefix: &str, device: &Device) -> Result<Self> {
+    fn load(ws: &mut dyn WeightSource, prefix: &str, device: &Device) -> Result<Self> {
+        let q_prefix = format!("{prefix}.self_attn.q_proj");
+        let k_prefix = format!("{prefix}.self_attn.k_proj");
+        let v_prefix = format!("{prefix}.self_attn.v_proj");
         Ok(Self {
             input_layernorm: load_layer_norm(
-                r,
+                ws,
                 &format!("{prefix}.input_layernorm"),
                 CODEC_HIDDEN_DIM,
                 ENC_NORM_EPS,
                 device,
             )?,
-            q_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.q_proj"),
-                CODEC_HIDDEN_DIM,
-                CODEC_HIDDEN_DIM,
-                false,
-                device,
-            )?,
-            k_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.k_proj"),
-                CODEC_HIDDEN_DIM,
-                CODEC_HIDDEN_DIM,
-                false,
-                device,
-            )?,
-            v_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.v_proj"),
-                CODEC_HIDDEN_DIM,
+            qkv_proj: load_fused_linear(
+                ws,
+                &[
+                    (&q_prefix, CODEC_HIDDEN_DIM),
+                    (&k_prefix, CODEC_HIDDEN_DIM),
+                    (&v_prefix, CODEC_HIDDEN_DIM),
+                ],
                 CODEC_HIDDEN_DIM,
                 false,
                 device,
             )?,
             o_proj: load_linear(
-                r,
+                ws,
                 &format!("{prefix}.self_attn.o_proj"),
                 CODEC_HIDDEN_DIM,
                 CODEC_HIDDEN_DIM,
@@ -281,20 +255,20 @@ impl EncoderTransformerLayer {
                 device,
             )?,
             self_attn_scale: LayerScale::load(
-                r,
+                ws,
                 &format!("{prefix}.self_attn_layer_scale.scale"),
                 CODEC_HIDDEN_DIM,
                 device,
             )?,
             post_attention_layernorm: load_layer_norm(
-                r,
+                ws,
                 &format!("{prefix}.post_attention_layernorm"),
                 CODEC_HIDDEN_DIM,
                 ENC_NORM_EPS,
                 device,
             )?,
             fc1: load_linear(
-                r,
+                ws,
                 &format!("{prefix}.mlp.fc1"),
                 CODEC_HIDDEN_DIM,
                 ENC_MLP_DIM,
@@ -302,7 +276,7 @@ impl EncoderTransformerLayer {
                 device,
             )?,
             fc2: load_linear(
-                r,
+                ws,
                 &format!("{prefix}.mlp.fc2"),
                 ENC_MLP_DIM,
                 CODEC_HIDDEN_DIM,
@@ -310,7 +284,7 @@ impl EncoderTransformerLayer {
                 device,
             )?,
             mlp_scale: LayerScale::load(
-                r,
+                ws,
                 &format!("{prefix}.mlp_layer_scale.scale"),
                 CODEC_HIDDEN_DIM,
                 device,
@@ -318,32 +292,43 @@ impl EncoderTransformerLayer {
         })
     }
 
-    fn forward(&self, x: Tensor<3>, rope: &RotaryEmbedding, device: &Device) -> Tensor<3> {
+    fn max_buffer_bytes(&self) -> usize {
+        linear_weight_bytes(&self.qkv_proj)
+            .max(linear_weight_bytes(&self.o_proj))
+            .max(linear_weight_bytes(&self.fc1))
+            .max(linear_weight_bytes(&self.fc2))
+    }
+
+    fn forward(
+        &self,
+        x: Tensor<3>,
+        cos: &Tensor<4>,
+        sin: &Tensor<4>,
+        mask: Option<&Tensor<4, Bool>>,
+    ) -> Tensor<3> {
         let [b, t, _] = x.dims();
         let h = self.input_layernorm.forward(x.clone());
-        let q = self
-            .q_proj
-            .forward(h.clone())
+        let qkv = self.qkv_proj.forward(h);
+        let q = qkv
+            .clone()
+            .narrow(2, 0, CODEC_HIDDEN_DIM)
             .reshape([b, t, ENC_NUM_HEADS, ENC_HEAD_DIM])
             .swap_dims(1, 2);
-        let k = self
-            .k_proj
-            .forward(h.clone())
+        let k = qkv
+            .clone()
+            .narrow(2, CODEC_HIDDEN_DIM, CODEC_HIDDEN_DIM)
             .reshape([b, t, ENC_NUM_HEADS, ENC_HEAD_DIM])
             .swap_dims(1, 2);
-        let v = self
-            .v_proj
-            .forward(h)
+        let v = qkv
+            .narrow(2, CODEC_HIDDEN_DIM * 2, CODEC_HIDDEN_DIM)
             .reshape([b, t, ENC_NUM_HEADS, ENC_HEAD_DIM])
             .swap_dims(1, 2);
 
-        let (q, k) = rope.apply(q, k, 0, device);
+        let (q, k) = RotaryEmbedding::apply_with_cos_sin(q, k, cos, sin);
         let scale = (ENC_HEAD_DIM as f32).powf(-0.5);
         let mut scores = q.matmul(k.swap_dims(2, 3)) * scale;
-        if t > 1 {
-            // Runtime Mimi encoder uses full causal masking (layer_types is None).
-            let mask = causal_attn_mask(t, t, None, device);
-            scores = scores.mask_fill(mask, f32::NEG_INFINITY);
+        if let Some(m) = mask {
+            scores = scores.mask_fill(m.clone(), f32::NEG_INFINITY);
         }
         let probs = softmax(scores, 3);
         let attn = probs
@@ -374,9 +359,9 @@ struct CodecEncoder {
 }
 
 impl CodecEncoder {
-    fn load(r: &StReader<'_>, device: &Device) -> Result<Self> {
+    fn load(ws: &mut dyn WeightSource, device: &Device) -> Result<Self> {
         let init_conv = CausalConv1d::load(
-            r,
+            ws,
             "encoder.encoder.layers.0.conv",
             1,
             64,
@@ -396,9 +381,9 @@ impl CodecEncoder {
         ];
         let mut stages = Vec::with_capacity(stage_specs.len());
         for (res_idx, down_idx, c_in, c_out, k, s) in stage_specs {
-            let res = SeanetResBlock::load(r, &format!("encoder.encoder.layers.{res_idx}"), c_in, device)?;
+            let res = SeanetResBlock::load(ws, &format!("encoder.encoder.layers.{res_idx}"), c_in, device)?;
             let down = CausalConv1d::load(
-                r,
+                ws,
                 &format!("encoder.encoder.layers.{down_idx}.conv"),
                 c_in,
                 c_out,
@@ -413,7 +398,7 @@ impl CodecEncoder {
             stages.push((res, down));
         }
         let final_conv = CausalConv1d::load(
-            r,
+            ws,
             "encoder.encoder.layers.14.conv",
             1024,
             CODEC_HIDDEN_DIM,
@@ -428,13 +413,13 @@ impl CodecEncoder {
         let mut transformer = Vec::with_capacity(ENC_NUM_LAYERS);
         for i in 0..ENC_NUM_LAYERS {
             transformer.push(EncoderTransformerLayer::load(
-                r,
+                ws,
                 &format!("encoder.encoder_transformer.layers.{i}"),
                 device,
             )?);
         }
         let downsample = CausalConv1d::load(
-            r,
+            ws,
             "encoder.downsample.conv",
             CODEC_HIDDEN_DIM,
             CODEC_HIDDEN_DIM,
@@ -448,7 +433,7 @@ impl CodecEncoder {
         )?;
 
         let sem_in_proj = CausalConv1d::load(
-            r,
+            ws,
             "encoder.quantizer.semantic_residual_vector_quantizer.input_proj",
             CODEC_HIDDEN_DIM,
             CODEC_CODEBOOK_DIM,
@@ -461,7 +446,7 @@ impl CodecEncoder {
             device,
         )?;
         let sem_codebooks = vec![NormalizedCodebook::load(
-            r,
+            ws,
             "encoder.quantizer.semantic_residual_vector_quantizer.layers.0.codebook.embed",
             "encoder.quantizer.semantic_residual_vector_quantizer.layers.0.codebook.embed_sum",
             "encoder.quantizer.semantic_residual_vector_quantizer.layers.0.codebook.cluster_usage",
@@ -469,7 +454,7 @@ impl CodecEncoder {
         )?];
 
         let aco_in_proj = CausalConv1d::load(
-            r,
+            ws,
             "encoder.quantizer.acoustic_residual_vector_quantizer.input_proj",
             CODEC_HIDDEN_DIM,
             CODEC_CODEBOOK_DIM,
@@ -485,7 +470,7 @@ impl CodecEncoder {
         for i in 0..(CODEC_NUM_QUANTIZERS - 1) {
             let p = format!("encoder.quantizer.acoustic_residual_vector_quantizer.layers.{i}.codebook");
             aco_codebooks.push(NormalizedCodebook::load(
-                r,
+                ws,
                 &format!("{p}.embed"),
                 &format!("{p}.embed_sum"),
                 &format!("{p}.cluster_usage"),
@@ -498,13 +483,36 @@ impl CodecEncoder {
             stages,
             final_conv,
             transformer,
-            rope: RotaryEmbedding::standard(ENC_HEAD_DIM, ENC_ROPE_THETA),
+            rope: RotaryEmbedding::standard_cached(
+                ENC_HEAD_DIM,
+                ENC_ROPE_THETA,
+                DEFAULT_ROPE_CACHE_LEN,
+                device,
+            ),
             downsample,
             sem_in_proj,
             sem_codebooks,
             aco_in_proj,
             aco_codebooks,
         })
+    }
+
+    fn max_buffer_bytes(&self) -> usize {
+        let mut m = self
+            .init_conv
+            .max_buffer_bytes()
+            .max(self.final_conv.max_buffer_bytes())
+            .max(self.downsample.max_buffer_bytes())
+            .max(self.sem_in_proj.max_buffer_bytes())
+            .max(self.aco_in_proj.max_buffer_bytes())
+            .max(CODEC_CODEBOOK_SIZE * CODEC_CODEBOOK_DIM * 4);
+        for (res, down) in &self.stages {
+            m = m.max(res.max_buffer_bytes()).max(down.max_buffer_bytes());
+        }
+        for l in &self.transformer {
+            m = m.max(l.max_buffer_bytes());
+        }
+        m
     }
 
     fn encode(&self, wav_24k: &[f32], device: &Device) -> Result<EncodeOutput> {
@@ -521,12 +529,18 @@ impl CodecEncoder {
         }
         h = self.final_conv.forward(elu(h, 1.0));
 
-        // [1, 512, T'] -> [1, T', 512]
+        // [1, 512, T'] -> [1, T', 512]; pre-slice RoPE and causal mask once across all 8 layers.
         let mut seq = h.swap_dims(1, 2);
+        let t_enc = seq.dims()[1];
+        let (cos, sin) = self.rope.cos_sin(0, t_enc, device);
+        let mask = if t_enc > 1 {
+            Some(causal_attn_mask(t_enc, t_enc, None, device))
+        } else {
+            None
+        };
         for layer in &self.transformer {
-            seq = layer.forward(seq, &self.rope, device);
+            seq = layer.forward(seq, &cos, &sin, mask.as_ref());
         }
-        // [1, T', 512] -> [1, 512, T'] -> downsample -> [1, 512, T]
         let mut lat = self.downsample.forward(seq.swap_dims(1, 2));
         let raw_frames = lat.dims()[2];
         let num_frames = expected_frames.min(raw_frames);
@@ -539,17 +553,13 @@ impl CodecEncoder {
             .try_to_vec::<f32>()
             .map_err(|e| VoiceError::Safetensors(format!("latent readout: {e:?}")))?;
 
-        // Semantic RVQ (1 codebook)
-        let mut sem_res = self
+        let sem_res = self
             .sem_in_proj
             .forward(lat.clone())
             .swap_dims(1, 2)
             .reshape([num_frames, CODEC_CODEBOOK_DIM]);
-        let (sem_idx, sem_q) = self.sem_codebooks[0].quantize_residual(&sem_res, device);
-        sem_res = sem_res - sem_q;
-        let _ = sem_res;
+        let (sem_idx, _) = self.sem_codebooks[0].quantize_residual(&sem_res, device);
 
-        // Acoustic RVQ (15 codebooks) independently from `lat`
         let mut aco_res = self
             .aco_in_proj
             .forward(lat)
@@ -583,55 +593,40 @@ impl CodecEncoder {
 #[derive(Debug, Clone)]
 struct DecoderTransformerLayer {
     input_layernorm: RmsNorm,
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv_proj: Linear,
     o_proj: Linear,
     self_attn_scale: LayerScale,
     post_attention_layernorm: RmsNorm,
-    gate_proj: Linear,
-    up_proj: Linear,
+    gate_up_proj: Linear,
     down_proj: Linear,
     mlp_scale: LayerScale,
 }
 
 impl DecoderTransformerLayer {
-    fn load(r: &StReader<'_>, prefix: &str, device: &Device) -> Result<Self> {
+    fn load(ws: &mut dyn WeightSource, prefix: &str, device: &Device) -> Result<Self> {
         let qkv_dim = DEC_NUM_HEADS * DEC_HEAD_DIM; // 1024
+        let q_prefix = format!("{prefix}.self_attn.q_proj");
+        let k_prefix = format!("{prefix}.self_attn.k_proj");
+        let v_prefix = format!("{prefix}.self_attn.v_proj");
+        let gate_prefix = format!("{prefix}.mlp.gate_proj");
+        let up_prefix = format!("{prefix}.mlp.up_proj");
         Ok(Self {
             input_layernorm: load_rms_norm(
-                r,
+                ws,
                 &format!("{prefix}.input_layernorm"),
                 CODEC_HIDDEN_DIM,
                 DEC_NORM_EPS,
                 device,
             )?,
-            q_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.q_proj"),
+            qkv_proj: load_fused_linear(
+                ws,
+                &[(&q_prefix, qkv_dim), (&k_prefix, qkv_dim), (&v_prefix, qkv_dim)],
                 CODEC_HIDDEN_DIM,
-                qkv_dim,
-                false,
-                device,
-            )?,
-            k_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.k_proj"),
-                CODEC_HIDDEN_DIM,
-                qkv_dim,
-                false,
-                device,
-            )?,
-            v_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.v_proj"),
-                CODEC_HIDDEN_DIM,
-                qkv_dim,
                 false,
                 device,
             )?,
             o_proj: load_linear(
-                r,
+                ws,
                 &format!("{prefix}.self_attn.o_proj"),
                 qkv_dim,
                 CODEC_HIDDEN_DIM,
@@ -639,36 +634,27 @@ impl DecoderTransformerLayer {
                 device,
             )?,
             self_attn_scale: LayerScale::load(
-                r,
+                ws,
                 &format!("{prefix}.self_attn_layer_scale.scale"),
                 CODEC_HIDDEN_DIM,
                 device,
             )?,
             post_attention_layernorm: load_rms_norm(
-                r,
+                ws,
                 &format!("{prefix}.post_attention_layernorm"),
                 CODEC_HIDDEN_DIM,
                 DEC_NORM_EPS,
                 device,
             )?,
-            gate_proj: load_linear(
-                r,
-                &format!("{prefix}.mlp.gate_proj"),
+            gate_up_proj: load_fused_linear(
+                ws,
+                &[(&gate_prefix, DEC_MLP_DIM), (&up_prefix, DEC_MLP_DIM)],
                 CODEC_HIDDEN_DIM,
-                DEC_MLP_DIM,
-                false,
-                device,
-            )?,
-            up_proj: load_linear(
-                r,
-                &format!("{prefix}.mlp.up_proj"),
-                CODEC_HIDDEN_DIM,
-                DEC_MLP_DIM,
                 false,
                 device,
             )?,
             down_proj: load_linear(
-                r,
+                ws,
                 &format!("{prefix}.mlp.down_proj"),
                 DEC_MLP_DIM,
                 CODEC_HIDDEN_DIM,
@@ -676,7 +662,7 @@ impl DecoderTransformerLayer {
                 device,
             )?,
             mlp_scale: LayerScale::load(
-                r,
+                ws,
                 &format!("{prefix}.mlp_layer_scale.scale"),
                 CODEC_HIDDEN_DIM,
                 device,
@@ -684,31 +670,44 @@ impl DecoderTransformerLayer {
         })
     }
 
-    fn forward(&self, x: Tensor<3>, rope: &RotaryEmbedding, device: &Device) -> Tensor<3> {
+    fn max_buffer_bytes(&self) -> usize {
+        linear_weight_bytes(&self.qkv_proj)
+            .max(linear_weight_bytes(&self.o_proj))
+            .max(linear_weight_bytes(&self.gate_up_proj))
+            .max(linear_weight_bytes(&self.down_proj))
+    }
+
+    fn forward(
+        &self,
+        x: Tensor<3>,
+        cos: &Tensor<4>,
+        sin: &Tensor<4>,
+        mask: Option<&Tensor<4, Bool>>,
+    ) -> Tensor<3> {
         let [b, t, _] = x.dims();
+        let qkv_dim = DEC_NUM_HEADS * DEC_HEAD_DIM;
         let h = self.input_layernorm.forward(x.clone());
-        let q = self
-            .q_proj
-            .forward(h.clone())
+        let qkv = self.qkv_proj.forward(h);
+        let q = qkv
+            .clone()
+            .narrow(2, 0, qkv_dim)
             .reshape([b, t, DEC_NUM_HEADS, DEC_HEAD_DIM])
             .swap_dims(1, 2);
-        let k = self
-            .k_proj
-            .forward(h.clone())
+        let k = qkv
+            .clone()
+            .narrow(2, qkv_dim, qkv_dim)
             .reshape([b, t, DEC_NUM_HEADS, DEC_HEAD_DIM])
             .swap_dims(1, 2);
-        let v = self
-            .v_proj
-            .forward(h)
+        let v = qkv
+            .narrow(2, qkv_dim * 2, qkv_dim)
             .reshape([b, t, DEC_NUM_HEADS, DEC_HEAD_DIM])
             .swap_dims(1, 2);
 
-        let (q, k) = rope.apply(q, k, 0, device);
+        let (q, k) = RotaryEmbedding::apply_with_cos_sin(q, k, cos, sin);
         let scale = (DEC_HEAD_DIM as f32).powf(-0.5);
         let mut scores = q.matmul(k.swap_dims(2, 3)) * scale;
-        if t > 1 {
-            let mask = causal_attn_mask(t, t, Some(DEC_SLIDING_WINDOW), device);
-            scores = scores.mask_fill(mask, f32::NEG_INFINITY);
+        if let Some(m) = mask {
+            scores = scores.mask_fill(m.clone(), f32::NEG_INFINITY);
         }
         let probs = softmax(scores, 3);
         let attn = probs
@@ -718,9 +717,10 @@ impl DecoderTransformerLayer {
         let x = x + self.self_attn_scale.forward(self.o_proj.forward(attn));
 
         let m = self.post_attention_layernorm.forward(x.clone());
-        let m = self
-            .down_proj
-            .forward(silu(self.gate_proj.forward(m.clone())) * self.up_proj.forward(m));
+        let gu = self.gate_up_proj.forward(m);
+        let gate = gu.clone().narrow(2, 0, DEC_MLP_DIM);
+        let up = gu.narrow(2, DEC_MLP_DIM, DEC_MLP_DIM);
+        let m = self.down_proj.forward(silu(gate) * up);
         x + self.mlp_scale.forward(m)
     }
 }
@@ -735,9 +735,9 @@ struct ConvNeXtBlock {
 }
 
 impl ConvNeXtBlock {
-    fn load(r: &StReader<'_>, prefix: &str, dim: usize, device: &Device) -> Result<Self> {
+    fn load(ws: &mut dyn WeightSource, prefix: &str, dim: usize, device: &Device) -> Result<Self> {
         let dwconv = CausalConv1d::load(
-            r,
+            ws,
             &format!("{prefix}.dwconv.conv"),
             dim,
             dim,
@@ -749,10 +749,10 @@ impl ConvNeXtBlock {
             PadMode::ConstantZero,
             device,
         )?;
-        let norm = load_layer_norm(r, &format!("{prefix}.norm"), dim, 1e-6, device)?;
-        let pwconv1 = load_linear(r, &format!("{prefix}.pwconv1"), dim, 4 * dim, true, device)?;
-        let pwconv2 = load_linear(r, &format!("{prefix}.pwconv2"), 4 * dim, dim, true, device)?;
-        let gamma = r
+        let norm = load_layer_norm(ws, &format!("{prefix}.norm"), dim, 1e-6, device)?;
+        let pwconv1 = load_linear(ws, &format!("{prefix}.pwconv1"), dim, 4 * dim, true, device)?;
+        let pwconv2 = load_linear(ws, &format!("{prefix}.pwconv2"), 4 * dim, dim, true, device)?;
+        let gamma = ws
             .tensor_1d(&format!("{prefix}.gamma"), dim, device)?
             .reshape([1, 1, dim]);
         Ok(Self {
@@ -762,6 +762,13 @@ impl ConvNeXtBlock {
             pwconv2,
             gamma,
         })
+    }
+
+    fn max_buffer_bytes(&self) -> usize {
+        self.dwconv
+            .max_buffer_bytes()
+            .max(linear_weight_bytes(&self.pwconv1))
+            .max(linear_weight_bytes(&self.pwconv2))
     }
 
     fn forward(&self, x: Tensor<3>) -> Tensor<3> {
@@ -783,16 +790,16 @@ struct DecoderResUnit {
 
 impl DecoderResUnit {
     fn load(
-        r: &StReader<'_>,
+        ws: &mut dyn WeightSource,
         prefix: &str,
         dim: usize,
         dilation: usize,
         device: &Device,
     ) -> Result<Self> {
         Ok(Self {
-            act1: SnakeBeta::load(r, &format!("{prefix}.act1"), dim, device)?,
+            act1: SnakeBeta::load(ws, &format!("{prefix}.act1"), dim, device)?,
             conv1: CausalConv1d::load(
-                r,
+                ws,
                 &format!("{prefix}.conv1.conv"),
                 dim,
                 dim,
@@ -804,9 +811,9 @@ impl DecoderResUnit {
                 PadMode::ConstantZero,
                 device,
             )?,
-            act2: SnakeBeta::load(r, &format!("{prefix}.act2"), dim, device)?,
+            act2: SnakeBeta::load(ws, &format!("{prefix}.act2"), dim, device)?,
             conv2: CausalConv1d::load(
-                r,
+                ws,
                 &format!("{prefix}.conv2.conv"),
                 dim,
                 dim,
@@ -819,6 +826,10 @@ impl DecoderResUnit {
                 device,
             )?,
         })
+    }
+
+    fn max_buffer_bytes(&self) -> usize {
+        self.conv1.max_buffer_bytes().max(self.conv2.max_buffer_bytes())
     }
 
     fn forward(&self, x: Tensor<3>) -> Tensor<3> {
@@ -837,16 +848,16 @@ struct DecoderUpsampleBlock {
 
 impl DecoderUpsampleBlock {
     fn load(
-        r: &StReader<'_>,
+        ws: &mut dyn WeightSource,
         prefix: &str,
         in_dim: usize,
         out_dim: usize,
         rate: usize,
         device: &Device,
     ) -> Result<Self> {
-        let act = SnakeBeta::load(r, &format!("{prefix}.block.0"), in_dim, device)?;
+        let act = SnakeBeta::load(ws, &format!("{prefix}.block.0"), in_dim, device)?;
         let trans_conv = CausalTransConv1d::load(
-            r,
+            ws,
             &format!("{prefix}.block.1.conv"),
             in_dim,
             out_dim,
@@ -859,7 +870,7 @@ impl DecoderUpsampleBlock {
         let mut res_units = Vec::with_capacity(dilations.len());
         for (i, &d) in dilations.iter().enumerate() {
             res_units.push(DecoderResUnit::load(
-                r,
+                ws,
                 &format!("{prefix}.block.{}", i + 2),
                 out_dim,
                 d,
@@ -871,6 +882,14 @@ impl DecoderUpsampleBlock {
             trans_conv,
             res_units,
         })
+    }
+
+    fn max_buffer_bytes(&self) -> usize {
+        let mut m = self.trans_conv.max_buffer_bytes();
+        for u in &self.res_units {
+            m = m.max(u.max_buffer_bytes());
+        }
+        m
     }
 
     fn forward(&self, x: Tensor<3>) -> Tensor<3> {
@@ -902,40 +921,15 @@ struct CodecDecoder {
 }
 
 impl CodecDecoder {
-    fn load_dec_codebook(
-        r: &StReader<'_>,
-        prefix: &str,
-    ) -> Result<Vec<f32>> {
+    fn load_dec_codebook(ws: &mut dyn WeightSource, prefix: &str) -> Result<Vec<f32>> {
         let prenorm_key = format!("{prefix}.embed");
-        if r.contains(&prenorm_key) {
-            let (vals, shape) = r.read_f32_vec(&prenorm_key)?;
-            if shape != [CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM] {
-                return Err(VoiceError::ShapeMismatch {
-                    name: prenorm_key,
-                    expected: vec![CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM],
-                    actual: shape,
-                });
-            }
-            return Ok(vals);
+        if ws.contains(&prenorm_key) {
+            return ws.host_f32_vec(&prenorm_key, &[CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM]);
         }
         let sum_key = format!("{prefix}.embedding_sum");
         let usage_key = format!("{prefix}.cluster_usage");
-        let (sum, sum_shape) = r.read_f32_vec(&sum_key)?;
-        if sum_shape != [CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM] {
-            return Err(VoiceError::ShapeMismatch {
-                name: sum_key,
-                expected: vec![CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM],
-                actual: sum_shape,
-            });
-        }
-        let (usage, usage_shape) = r.read_f32_vec(&usage_key)?;
-        if usage_shape != [CODEC_CODEBOOK_SIZE] {
-            return Err(VoiceError::ShapeMismatch {
-                name: usage_key,
-                expected: vec![CODEC_CODEBOOK_SIZE],
-                actual: usage_shape,
-            });
-        }
+        let sum = ws.host_f32_vec(&sum_key, &[CODEC_CODEBOOK_SIZE, CODEC_CODEBOOK_DIM])?;
+        let usage = ws.host_f32_vec(&usage_key, &[CODEC_CODEBOOK_SIZE])?;
         let mut out = vec![0f32; CODEC_CODEBOOK_SIZE * CODEC_CODEBOOK_DIM];
         for (row, &u) in usage.iter().enumerate().take(CODEC_CODEBOOK_SIZE) {
             let denom = u.max(CODEC_EMA_EPS);
@@ -947,13 +941,13 @@ impl CodecDecoder {
         Ok(out)
     }
 
-    fn load(r: &StReader<'_>, device: &Device) -> Result<Self> {
+    fn load(ws: &mut dyn WeightSource, device: &Device) -> Result<Self> {
         let first_codebook = Self::load_dec_codebook(
-            r,
+            ws,
             "decoder.quantizer.rvq_first.vq.layers.0._codebook",
         )?;
         let first_out_proj = CausalConv1d::load(
-            r,
+            ws,
             "decoder.quantizer.rvq_first.output_proj",
             CODEC_CODEBOOK_DIM,
             CODEC_HIDDEN_DIM,
@@ -968,12 +962,12 @@ impl CodecDecoder {
         let mut rest_codebooks = Vec::with_capacity(CODEC_NUM_QUANTIZERS - 1);
         for i in 0..(CODEC_NUM_QUANTIZERS - 1) {
             rest_codebooks.push(Self::load_dec_codebook(
-                r,
+                ws,
                 &format!("decoder.quantizer.rvq_rest.vq.layers.{i}._codebook"),
             )?);
         }
         let rest_out_proj = CausalConv1d::load(
-            r,
+            ws,
             "decoder.quantizer.rvq_rest.output_proj",
             CODEC_CODEBOOK_DIM,
             CODEC_HIDDEN_DIM,
@@ -986,7 +980,7 @@ impl CodecDecoder {
             device,
         )?;
         let pre_conv = CausalConv1d::load(
-            r,
+            ws,
             "decoder.pre_conv.conv",
             CODEC_HIDDEN_DIM,
             DEC_LATENT_DIM,
@@ -999,7 +993,7 @@ impl CodecDecoder {
             device,
         )?;
         let pre_input_proj = load_linear(
-            r,
+            ws,
             "decoder.pre_transformer.input_proj",
             DEC_LATENT_DIM,
             CODEC_HIDDEN_DIM,
@@ -1009,20 +1003,20 @@ impl CodecDecoder {
         let mut pre_transformer = Vec::with_capacity(DEC_NUM_LAYERS);
         for i in 0..DEC_NUM_LAYERS {
             pre_transformer.push(DecoderTransformerLayer::load(
-                r,
+                ws,
                 &format!("decoder.pre_transformer.layers.{i}"),
                 device,
             )?);
         }
         let pre_norm = load_rms_norm(
-            r,
+            ws,
             "decoder.pre_transformer.norm",
             CODEC_HIDDEN_DIM,
             DEC_NORM_EPS,
             device,
         )?;
         let pre_output_proj = load_linear(
-            r,
+            ws,
             "decoder.pre_transformer.output_proj",
             CODEC_HIDDEN_DIM,
             DEC_LATENT_DIM,
@@ -1033,7 +1027,7 @@ impl CodecDecoder {
         let mut upsample = Vec::with_capacity(2);
         for stage in 0..2 {
             let tconv = CausalTransConv1d::load(
-                r,
+                ws,
                 &format!("decoder.upsample.{stage}.0.conv"),
                 DEC_LATENT_DIM,
                 DEC_LATENT_DIM,
@@ -1043,7 +1037,7 @@ impl CodecDecoder {
                 device,
             )?;
             let cnext = ConvNeXtBlock::load(
-                r,
+                ws,
                 &format!("decoder.upsample.{stage}.1"),
                 DEC_LATENT_DIM,
                 device,
@@ -1052,7 +1046,7 @@ impl CodecDecoder {
         }
 
         let dec_init = CausalConv1d::load(
-            r,
+            ws,
             "decoder.decoder.0.conv",
             DEC_LATENT_DIM,
             1536,
@@ -1073,7 +1067,7 @@ impl CodecDecoder {
         let mut dec_blocks = Vec::with_capacity(block_specs.len());
         for (idx, in_d, out_d, rate) in block_specs {
             dec_blocks.push(DecoderUpsampleBlock::load(
-                r,
+                ws,
                 &format!("decoder.decoder.{idx}"),
                 in_d,
                 out_d,
@@ -1081,9 +1075,9 @@ impl CodecDecoder {
                 device,
             )?);
         }
-        let dec_final_act = SnakeBeta::load(r, "decoder.decoder.5", 96, device)?;
+        let dec_final_act = SnakeBeta::load(ws, "decoder.decoder.5", 96, device)?;
         let dec_final_conv = CausalConv1d::load(
-            r,
+            ws,
             "decoder.decoder.6.conv",
             96,
             1,
@@ -1106,13 +1100,40 @@ impl CodecDecoder {
             pre_transformer,
             pre_norm,
             pre_output_proj,
-            rope: RotaryEmbedding::standard(DEC_HEAD_DIM, DEC_ROPE_THETA),
+            rope: RotaryEmbedding::standard_cached(
+                DEC_HEAD_DIM,
+                DEC_ROPE_THETA,
+                DEFAULT_ROPE_CACHE_LEN,
+                device,
+            ),
             upsample,
             dec_init,
             dec_blocks,
             dec_final_act,
             dec_final_conv,
         })
+    }
+
+    fn max_buffer_bytes(&self) -> usize {
+        let mut m = self
+            .first_out_proj
+            .max_buffer_bytes()
+            .max(self.rest_out_proj.max_buffer_bytes())
+            .max(self.pre_conv.max_buffer_bytes())
+            .max(linear_weight_bytes(&self.pre_input_proj))
+            .max(linear_weight_bytes(&self.pre_output_proj))
+            .max(self.dec_init.max_buffer_bytes())
+            .max(self.dec_final_conv.max_buffer_bytes());
+        for l in &self.pre_transformer {
+            m = m.max(l.max_buffer_bytes());
+        }
+        for (tc, cn) in &self.upsample {
+            m = m.max(tc.max_buffer_bytes()).max(cn.max_buffer_bytes());
+        }
+        for b in &self.dec_blocks {
+            m = m.max(b.max_buffer_bytes());
+        }
+        m
     }
 
     fn dequantize(&self, codes: &[[i64; CODEC_NUM_QUANTIZERS]], device: &Device) -> Tensor<3> {
@@ -1135,8 +1156,10 @@ impl CodecDecoder {
             }
         }
 
-        let first_t = Tensor::from_data(TensorData::new(first_buf, [1, CODEC_CODEBOOK_DIM, t]), device);
-        let rest_t = Tensor::from_data(TensorData::new(rest_buf, [1, CODEC_CODEBOOK_DIM, t]), device);
+        let first_t =
+            Tensor::from_data(TensorData::new(first_buf, [1, CODEC_CODEBOOK_DIM, t]), device);
+        let rest_t =
+            Tensor::from_data(TensorData::new(rest_buf, [1, CODEC_CODEBOOK_DIM, t]), device);
         self.first_out_proj.forward(first_t) + self.rest_out_proj.forward(rest_t)
     }
 
@@ -1157,12 +1180,26 @@ impl CodecDecoder {
         };
 
         let mut h = self.pre_conv.forward(quant);
-        // [1, 1024, T] -> [1, T, 1024] -> pre_transformer -> [1, 1024, T]
         let mut seq = self.pre_input_proj.forward(h.swap_dims(1, 2));
+        let t_dec = seq.dims()[1];
+        let (cos, sin) = self.rope.cos_sin(0, t_dec, device);
+        let mask = if t_dec > 1 {
+            Some(causal_attn_mask(
+                t_dec,
+                t_dec,
+                Some(DEC_SLIDING_WINDOW),
+                device,
+            ))
+        } else {
+            None
+        };
         for layer in &self.pre_transformer {
-            seq = layer.forward(seq, &self.rope, device);
+            seq = layer.forward(seq, &cos, &sin, mask.as_ref());
         }
-        h = self.pre_output_proj.forward(self.pre_norm.forward(seq)).swap_dims(1, 2);
+        h = self
+            .pre_output_proj
+            .forward(self.pre_norm.forward(seq))
+            .swap_dims(1, 2);
 
         for (tconv, cnext) in &self.upsample {
             h = cnext.forward(tconv.forward(h));
@@ -1181,35 +1218,95 @@ impl CodecDecoder {
     }
 }
 
+/// Incremental one-shard-at-a-time loader for chunked shared 12Hz codec packages.
+pub struct CodecPackageLoader {
+    acc: PackageTensorAccumulator,
+    device: Device,
+}
+
+impl CodecPackageLoader {
+    pub fn new(manifest: PackageManifest, device: &Device) -> Result<Self> {
+        let acc = PackageTensorAccumulator::new(manifest, device.clone())?;
+        Ok(Self {
+            acc,
+            device: device.clone(),
+        })
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.acc.shard_count()
+    }
+
+    pub fn push_shard(
+        &mut self,
+        shard_index: usize,
+        shard_bytes: &[u8],
+    ) -> Result<ShardLoadProgress> {
+        self.acc.push_shard(shard_index, shard_bytes)
+    }
+
+    pub fn finish(mut self) -> Result<Codec12Hz> {
+        self.acc.ensure_complete()?;
+        Codec12Hz::from_weight_source(&mut self.acc, self.device)
+    }
+}
+
 /// Decoupled, model-agnostic Qwen3 12Hz audio tokenizer (`encoder` + causal `decoder`).
 #[derive(Debug, Clone)]
 pub struct Codec12Hz {
     encoder: CodecEncoder,
     decoder: CodecDecoder,
+    package_dtype: String,
+    max_tensor_buffer_bytes: usize,
     device: Device,
 }
 
 impl Codec12Hz {
-    /// Load directly from a directory containing `model.safetensors` (raw EMA or pre-normalized `prep` bundle).
-    pub fn load(codec_dir: &Path, device: &Device) -> Result<Self> {
-        let ckpt_path = if codec_dir.is_file() {
-            codec_dir.to_path_buf()
-        } else {
-            codec_dir.join("model.safetensors")
-        };
-        let bytes = read_file_bytes(&ckpt_path)?;
-        let reader = StReader::from_bytes(&bytes)?;
-        let encoder = CodecEncoder::load(&reader, device)?;
-        let decoder = CodecDecoder::load(&reader, device)?;
+    fn from_weight_source(ws: &mut dyn WeightSource, device: Device) -> Result<Self> {
+        let encoder = CodecEncoder::load(ws, &device)?;
+        let decoder = CodecDecoder::load(ws, &device)?;
+        let max_tensor_buffer_bytes = encoder.max_buffer_bytes().max(decoder.max_buffer_bytes());
+        let package_dtype = ws.dtype_label().to_string();
         Ok(Self {
             encoder,
             decoder,
-            device: device.clone(),
+            package_dtype,
+            max_tensor_buffer_bytes,
+            device,
         })
+    }
+
+    /// Load from either a chunked `manifest.json` package (`shared-codec-12hz` or
+    /// `voice-clone-bundle`) or raw/pre-normalized `model.safetensors`.
+    pub fn load(codec_dir: &Path, device: &Device) -> Result<Self> {
+        if codec_dir.is_file() {
+            let bytes = read_file_bytes(codec_dir)?;
+            let mut ws = StWeightSource::from_bytes(&bytes)?;
+            return Self::from_weight_source(&mut ws, device.clone());
+        }
+        let resolved_dir = resolve_package_dir(codec_dir, "codec")?;
+        let manifest_path = resolved_dir.join("manifest.json");
+        if manifest_path.exists() {
+            let manifest = load_package_manifest(&manifest_path)?;
+            let mut loader = CodecPackageLoader::new(manifest, device)?;
+            stream_package_shards_from_dir(&resolved_dir, &mut loader.acc)?;
+            return loader.finish();
+        }
+        let bytes = read_file_bytes(&resolved_dir.join("model.safetensors"))?;
+        let mut ws = StWeightSource::from_bytes(&bytes)?;
+        Self::from_weight_source(&mut ws, device.clone())
     }
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    pub fn package_dtype(&self) -> &str {
+        &self.package_dtype
+    }
+
+    pub fn max_tensor_buffer_bytes(&self) -> usize {
+        self.max_tensor_buffer_bytes
     }
 
     /// Encode mono 24 kHz audio into 12.5 Hz 16-codebook tokens.
@@ -1234,7 +1331,9 @@ impl Codec12Hz {
         capture_quant: bool,
     ) -> Result<DecodeOutput> {
         if codes.is_empty() {
-            return Err(VoiceError::Audio("cannot decode empty code sequence".to_string()));
+            return Err(VoiceError::Audio(
+                "cannot decode empty code sequence".to_string(),
+            ));
         }
         let num_frames = codes.len();
         let target_samples = num_frames * CODEC_HOP_LENGTH;

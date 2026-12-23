@@ -10,6 +10,12 @@ description = "Agent-friendly CLI for voice-clone inspection, prep, synthesis, a
 name = "voice-cli"
 path = "src/main.rs"
 
+[features]
+default = ["cpu", "wgpu"]
+cpu = ["voice-core/cpu"]
+ndarray = ["voice-core/ndarray"]
+wgpu = ["voice-core/wgpu"]
+
 [dependencies]
 clap = { workspace = true }
 half = { workspace = true }
@@ -18,4 +24,4 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-voice-core = { path = "../voice-core", features = ["cpu", "wgpu"] }
+voice-core = { path = "../voice-core", default-features = false }

@@ -96,8 +96,12 @@ pub fn sample_logits(
         .enumerate()
         .map(|(i, &v)| (i, v as f64 / temp))
         .collect();
-    indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
-    indexed.truncate(k);
+    let cmp = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if k < indexed.len() {
+        indexed.select_nth_unstable_by(k - 1, cmp);
+        indexed.truncate(k);
+    }
+    indexed.sort_by(cmp);
 
     let max_logit = indexed[0].1;
     let mut weights = Vec::with_capacity(k);

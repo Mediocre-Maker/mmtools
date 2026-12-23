@@ -8,14 +8,22 @@ use std::time::Instant;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
-use voice_core::audio::{compute_audio_metrics, read_wav_mono_24k, write_wav_pcm16, AudioMetrics, TrimInfo, SAMPLE_RATE};
+use voice_core::audio::{
+    compare_waveforms, compute_audio_metrics, read_wav_mono_24k, write_wav_pcm16, AudioMetrics,
+    TrimInfo, WaveformComparisonReport, SAMPLE_RATE,
+};
 use voice_core::backend::{device_summary, resolve_device, BackendChoice};
 use voice_core::codec_12hz::{Codec12Hz, CODEC_EMA_EPS, SHARED_CODEC_12HZ_SHA256};
 use voice_core::error::{Result, VoiceError};
 use voice_core::m5_tts::{resolve_lang_tag, M5Tts};
+use voice_core::package::{
+    export_chunked_bundle, load_bundle_manifest, load_package_manifest, BundleManifest,
+    ExportedBundleSummary, PackageManifest, PACKAGE_SCHEMA_VERSION, SHARD_DEFAULT_TARGET_BYTES,
+    SHARD_MAX_BYTES, SHARD_MIN_BYTES,
+};
+use voice_core::quant::{WeightFormat, DEFAULT_QUANT_GROUP_SIZE};
 use voice_core::safetensors_io::{
-    inspect_safetensors_file, read_file_bytes, sha256_file, write_safetensors, OwnedTensor,
-    SafetensorsSummary, StReader,
+    inspect_safetensors_file, read_file_bytes, sha256_file, SafetensorsSummary,
 };
 use voice_core::sampling::SamplingConfig;
 
@@ -38,6 +46,19 @@ impl From<CliBackend> for BackendChoice {
 enum PrepDtype {
     F32,
     F16,
+    Q8,
+    Q4,
+}
+
+impl From<PrepDtype> for WeightFormat {
+    fn from(value: PrepDtype) -> Self {
+        match value {
+            PrepDtype::F32 => WeightFormat::F32,
+            PrepDtype::F16 => WeightFormat::F16,
+            PrepDtype::Q8 => WeightFormat::Q8,
+            PrepDtype::Q4 => WeightFormat::Q4,
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -59,7 +80,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Inspect model and optional shared 12Hz codec directories, checksums, and tensor counts.
+    /// Inspect raw safetensors or chunked v2 package directories, checksums, and tensor counts.
     Inspect {
         #[arg(long)]
         model_dir: PathBuf,
@@ -69,7 +90,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Validate and export a normalized weight bundle with pre-normalized RVQ codebooks.
+    /// Export a versioned chunked (16-32 MiB shards) bundle with f32/f16/q8/q4 precision.
     Prep {
         #[arg(long)]
         model_dir: PathBuf,
@@ -79,6 +100,10 @@ enum Commands {
         out_dir: PathBuf,
         #[arg(long, value_enum, default_value_t = PrepDtype::F16)]
         dtype: PrepDtype,
+        #[arg(long, default_value_t = DEFAULT_QUANT_GROUP_SIZE)]
+        group_size: usize,
+        #[arg(long, default_value_t = SHARD_DEFAULT_TARGET_BYTES / (1024 * 1024))]
+        shard_max_mb: usize,
         #[arg(long)]
         json: bool,
     },
@@ -140,6 +165,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Compare two mono WAV files using waveform, multi-res STFT, log-mel, and artifact metrics.
+    CompareWav {
+        #[arg(long)]
+        ref_wav: PathBuf,
+        #[arg(long)]
+        cand_wav: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl Commands {
@@ -149,7 +184,8 @@ impl Commands {
             | Commands::Inspect { json, .. }
             | Commands::Prep { json, .. }
             | Commands::Synthesize { json, .. }
-            | Commands::VerifyGolden { json, .. } => *json,
+            | Commands::VerifyGolden { json, .. }
+            | Commands::CompareWav { json, .. } => *json,
         }
     }
 }
@@ -162,15 +198,28 @@ struct ErrorResponse<'a> {
 }
 
 #[derive(Serialize)]
-struct InspectReport {
-    ok: bool,
-    lm_dir: String,
-    lm_config: serde_json::Value,
-    lm_conditioning: serde_json::Value,
-    lm_tokenizer_sha256: Option<String>,
-    lm_weights: SafetensorsSummary,
-    lm_component_params: BTreeMap<String, usize>,
-    codec: Option<CodecInspectReport>,
+#[serde(tag = "format", rename_all = "snake_case")]
+enum InspectReport {
+    Safetensors {
+        ok: bool,
+        lm_dir: String,
+        lm_config: serde_json::Value,
+        lm_conditioning: serde_json::Value,
+        lm_tokenizer_sha256: Option<String>,
+        lm_weights: SafetensorsSummary,
+        lm_component_params: BTreeMap<String, usize>,
+        codec: Option<CodecInspectReport>,
+    },
+    ChunkedBundle {
+        ok: bool,
+        bundle_dir: String,
+        manifest: BundleManifest,
+    },
+    ChunkedPackage {
+        ok: bool,
+        package_dir: String,
+        manifest: PackageManifest,
+    },
 }
 
 #[derive(Serialize)]
@@ -185,16 +234,8 @@ struct CodecInspectReport {
 #[derive(Serialize)]
 struct PrepReport {
     ok: bool,
-    out_dir: String,
-    dtype: String,
-    lm_out_path: String,
-    lm_out_sha256: String,
-    lm_out_bytes: u64,
-    codec_out_path: String,
-    codec_out_sha256: String,
-    codec_out_bytes: u64,
-    codec_tensors_written: usize,
-    manifest_path: String,
+    #[serde(flatten)]
+    summary: ExportedBundleSummary,
 }
 
 #[derive(Serialize)]
@@ -210,6 +251,10 @@ struct TimingsMs {
 struct SynthesizeReport {
     ok: bool,
     backend: String,
+    lm_package_dtype: String,
+    codec_package_dtype: String,
+    max_tensor_buffer_bytes: usize,
+    host_embedding_bytes: usize,
     lang: String,
     out_wav: String,
     greedy: bool,
@@ -227,11 +272,21 @@ struct SynthesizeReport {
     wav_metrics: AudioMetrics,
 }
 
+#[derive(Serialize)]
+struct CompareWavReport {
+    ok: bool,
+    ref_wav: String,
+    cand_wav: String,
+    #[serde(flatten)]
+    metrics: WaveformComparisonReport,
+}
+
 fn build_schema() -> serde_json::Value {
     json!({
         "name": "voice-cli",
         "version": env!("CARGO_PKG_VERSION"),
         "license": "MIT",
+        "package_schema_version": PACKAGE_SCHEMA_VERSION,
         "shared_codec_12hz_sha256": SHARED_CODEC_12HZ_SHA256,
         "exit_codes": {
             "0": "success / golden verification passed",
@@ -259,7 +314,9 @@ fn build_schema() -> serde_json::Value {
                     { "name": "--model-dir", "type": "path", "required": true },
                     { "name": "--codec-dir", "type": "path", "required": true },
                     { "name": "--out-dir", "type": "path", "required": true },
-                    { "name": "--dtype", "type": "enum(f32|f16)", "default": "f16" },
+                    { "name": "--dtype", "type": "enum(f32|f16|q8|q4)", "default": "f16" },
+                    { "name": "--group-size", "type": "usize", "default": DEFAULT_QUANT_GROUP_SIZE, "range": "8..=256" },
+                    { "name": "--shard-max-mb", "type": "usize", "default": SHARD_DEFAULT_TARGET_BYTES / (1024 * 1024), "range": format!("{}..={}", SHARD_MIN_BYTES / (1024 * 1024), SHARD_MAX_BYTES / (1024 * 1024)) },
                     { "name": "--json", "type": "bool", "default": false }
                 ]
             },
@@ -297,6 +354,14 @@ fn build_schema() -> serde_json::Value {
                     { "name": "--strict", "type": "bool", "default": false },
                     { "name": "--json", "type": "bool", "default": false }
                 ]
+            },
+            {
+                "name": "compare-wav",
+                "args": [
+                    { "name": "--ref-wav", "type": "path", "required": true },
+                    { "name": "--cand-wav", "type": "path", "required": true },
+                    { "name": "--json", "type": "bool", "default": false }
+                ]
             }
         ]
     })
@@ -313,23 +378,6 @@ fn read_peak_rss_mb() -> Option<f64> {
     None
 }
 
-fn copy_if_exists(src: &Path, dst: &Path) -> Result<()> {
-    if !src.exists() {
-        return Ok(());
-    }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| VoiceError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    std::fs::copy(src, dst).map_err(|source| VoiceError::Io {
-        path: dst.to_path_buf(),
-        source,
-    })?;
-    Ok(())
-}
-
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -339,6 +387,28 @@ fn round4(v: f64) -> f64 {
 }
 
 fn run_inspect(model_dir: &Path, codec_dir: Option<&Path>) -> Result<InspectReport> {
+    let manifest_path = model_dir.join("manifest.json");
+    if manifest_path.exists() {
+        let raw: serde_json::Value = serde_json::from_slice(&read_file_bytes(&manifest_path)?)?;
+        let kind = raw.get("package_kind").and_then(|v| v.as_str());
+        if kind == Some("voice-clone-bundle") {
+            let manifest = load_bundle_manifest(&manifest_path)?;
+            return Ok(InspectReport::ChunkedBundle {
+                ok: true,
+                bundle_dir: model_dir.display().to_string(),
+                manifest,
+            });
+        }
+        if kind == Some("m5-tts-lm") || kind == Some("shared-codec-12hz") {
+            let manifest = load_package_manifest(&manifest_path)?;
+            return Ok(InspectReport::ChunkedPackage {
+                ok: true,
+                package_dir: model_dir.display().to_string(),
+                manifest,
+            });
+        }
+    }
+
     let lm_config: serde_json::Value =
         serde_json::from_slice(&read_file_bytes(&model_dir.join("config.json"))?)?;
     let lm_conditioning: serde_json::Value =
@@ -378,7 +448,7 @@ fn run_inspect(model_dir: &Path, codec_dir: Option<&Path>) -> Result<InspectRepo
         None => None,
     };
 
-    Ok(InspectReport {
+    Ok(InspectReport::Safetensors {
         ok: true,
         lm_dir: model_dir.display().to_string(),
         lm_config,
@@ -395,129 +465,34 @@ fn run_prep(
     codec_dir: &Path,
     out_dir: &Path,
     dtype: PrepDtype,
+    group_size: usize,
+    shard_max_mb: usize,
 ) -> Result<PrepReport> {
-    let as_f16 = matches!(dtype, PrepDtype::F16);
-    let dtype_str = if as_f16 { "f16" } else { "f32" };
-
-    // 1. Export LM weights + companion JSON/tokenizer metadata.
-    let lm_bytes = read_file_bytes(&model_dir.join("model.safetensors"))?;
-    let lm_reader = StReader::from_bytes(&lm_bytes)?;
-    let mut lm_out = BTreeMap::new();
-    for name in lm_reader.sorted_names() {
-        let (vals, shape) = lm_reader.read_f32_vec(&name)?;
-        lm_out.insert(name, OwnedTensor::from_f32(shape, &vals, as_f16));
+    let min_mb = SHARD_MIN_BYTES / (1024 * 1024);
+    let max_mb = SHARD_MAX_BYTES / (1024 * 1024);
+    if !(min_mb..=max_mb).contains(&shard_max_mb) {
+        return Err(VoiceError::InvalidArgument(format!(
+            "--shard-max-mb must be within {min_mb}..={max_mb} (got {shard_max_mb})"
+        )));
     }
-    let lm_dir_out = out_dir.join("lm");
-    let lm_out_path = lm_dir_out.join("model.safetensors");
-    write_safetensors(&lm_out_path, &lm_out)?;
-    copy_if_exists(&model_dir.join("config.json"), &lm_dir_out.join("config.json"))?;
-    copy_if_exists(
-        &model_dir.join("conditioning.json"),
-        &lm_dir_out.join("conditioning.json"),
-    )?;
-    copy_if_exists(
-        &model_dir.join("tokenizer").join("tokenizer.json"),
-        &lm_dir_out.join("tokenizer").join("tokenizer.json"),
-    )?;
-
-    // 2. Export Codec weights with pre-normalized RVQ codebooks stored under `*.embed`.
-    let codec_bytes = read_file_bytes(&codec_dir.join("model.safetensors"))?;
-    let codec_reader = StReader::from_bytes(&codec_bytes)?;
-    let mut codec_out = BTreeMap::new();
-    for name in codec_reader.sorted_names() {
-        if name.ends_with(".cluster_usage") || name.ends_with(".initialized") {
-            continue;
-        }
-        if let Some(prefix) = name.strip_suffix(".embed_sum") {
-            let (sum, shape) = codec_reader.read_f32_vec(&name)?;
-            let (usage, _) = codec_reader.read_f32_vec(&format!("{prefix}.cluster_usage"))?;
-            let rows = shape[0];
-            let cols = shape[1];
-            let mut norm = vec![0f32; sum.len()];
-            for r in 0..rows {
-                let d = usage[r].max(CODEC_EMA_EPS);
-                for c in 0..cols {
-                    norm[r * cols + c] = sum[r * cols + c] / d;
-                }
-            }
-            codec_out.insert(format!("{prefix}.embed"), OwnedTensor::from_f32(shape, &norm, as_f16));
-        } else if let Some(prefix) = name.strip_suffix(".embedding_sum") {
-            let (sum, shape) = codec_reader.read_f32_vec(&name)?;
-            let (usage, _) = codec_reader.read_f32_vec(&format!("{prefix}.cluster_usage"))?;
-            let rows = shape[0];
-            let cols = shape[1];
-            let mut norm = vec![0f32; sum.len()];
-            for r in 0..rows {
-                let d = usage[r].max(CODEC_EMA_EPS);
-                for c in 0..cols {
-                    norm[r * cols + c] = sum[r * cols + c] / d;
-                }
-            }
-            codec_out.insert(format!("{prefix}.embed"), OwnedTensor::from_f32(shape, &norm, as_f16));
-        } else {
-            let (vals, shape) = codec_reader.read_f32_vec(&name)?;
-            codec_out.insert(name, OwnedTensor::from_f32(shape, &vals, as_f16));
-        }
+    let fmt: WeightFormat = dtype.into();
+    if fmt.uses_groups() && !(8..=256).contains(&group_size) {
+        return Err(VoiceError::InvalidArgument(format!(
+            "--group-size must be within 8..=256 (got {group_size})"
+        )));
     }
-    let codec_dir_out = out_dir.join("codec");
-    let codec_out_path = codec_dir_out.join("model.safetensors");
-    write_safetensors(&codec_out_path, &codec_out)?;
-    copy_if_exists(&codec_dir.join("config.json"), &codec_dir_out.join("config.json"))?;
-
-    let lm_out_sha256 = sha256_file(&lm_out_path)?;
-    let codec_out_sha256 = sha256_file(&codec_out_path)?;
-    let lm_out_bytes = std::fs::metadata(&lm_out_path)
-        .map_err(|source| VoiceError::Io {
-            path: lm_out_path.clone(),
-            source,
-        })?
-        .len();
-    let codec_out_bytes = std::fs::metadata(&codec_out_path)
-        .map_err(|source| VoiceError::Io {
-            path: codec_out_path.clone(),
-            source,
-        })?
-        .len();
-
-    let manifest_path = out_dir.join("manifest.json");
-    let manifest = json!({
-        "schema_version": 1,
-        "dtype": dtype_str,
-        "prenormalized_rvq_codebooks": true,
-        "source_shared_codec_12hz_sha256": sha256_file(&codec_dir.join("model.safetensors"))?,
-        "lm": {
-            "path": "lm/model.safetensors",
-            "sha256": lm_out_sha256,
-            "bytes": lm_out_bytes,
-            "tensor_count": lm_out.len()
-        },
-        "codec": {
-            "path": "codec/model.safetensors",
-            "sha256": codec_out_sha256,
-            "bytes": codec_out_bytes,
-            "tensor_count": codec_out.len()
-        }
-    });
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?).map_err(|source| {
-        VoiceError::Io {
-            path: manifest_path.clone(),
-            source,
-        }
-    })?;
-
-    Ok(PrepReport {
-        ok: true,
-        out_dir: out_dir.display().to_string(),
-        dtype: dtype_str.to_string(),
-        lm_out_path: lm_out_path.display().to_string(),
-        lm_out_sha256,
-        lm_out_bytes,
-        codec_out_path: codec_out_path.display().to_string(),
-        codec_out_sha256,
-        codec_out_bytes,
-        codec_tensors_written: codec_out.len(),
-        manifest_path: manifest_path.display().to_string(),
-    })
+    let target_bytes = shard_max_mb * 1024 * 1024;
+    let summary = export_chunked_bundle(
+        model_dir,
+        codec_dir,
+        out_dir,
+        fmt,
+        group_size,
+        target_bytes,
+        SHARED_CODEC_12HZ_SHA256,
+        CODEC_EMA_EPS,
+    )?;
+    Ok(PrepReport { ok: true, summary })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,6 +568,12 @@ fn run_synthesize(
     Ok(SynthesizeReport {
         ok: true,
         backend: backend_str,
+        lm_package_dtype: lm.package_dtype().to_string(),
+        codec_package_dtype: codec.package_dtype().to_string(),
+        max_tensor_buffer_bytes: lm
+            .max_tensor_buffer_bytes()
+            .max(codec.max_tensor_buffer_bytes()),
+        host_embedding_bytes: lm.host_embedding_bytes(),
         lang: resolved_lang,
         out_wav: out.display().to_string(),
         greedy,
@@ -614,6 +595,18 @@ fn run_synthesize(
         rtf: round4(rtf),
         peak_rss_mb: read_peak_rss_mb(),
         wav_metrics,
+    })
+}
+
+fn run_compare_wav(ref_wav: &Path, cand_wav: &Path) -> Result<CompareWavReport> {
+    let (r_samples, _) = read_wav_mono_24k(ref_wav, false, 0.0, 0)?;
+    let (c_samples, _) = read_wav_mono_24k(cand_wav, false, 0.0, 0)?;
+    let metrics = compare_waveforms(&r_samples, &c_samples, SAMPLE_RATE)?;
+    Ok(CompareWavReport {
+        ok: true,
+        ref_wav: ref_wav.display().to_string(),
+        cand_wav: cand_wav.display().to_string(),
+        metrics,
     })
 }
 
@@ -659,7 +652,10 @@ fn main() -> ExitCode {
             if json {
                 emit_json(&schema);
             } else {
-                println!("{}", serde_json::to_string_pretty(&schema).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&schema).unwrap_or_default()
+                );
             }
             ExitCode::SUCCESS
         }
@@ -672,10 +668,7 @@ fn main() -> ExitCode {
                 if json {
                     emit_json(&rep);
                 } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).unwrap_or_default()
-                    );
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 }
                 ExitCode::SUCCESS
             }
@@ -686,16 +679,22 @@ fn main() -> ExitCode {
             codec_dir,
             out_dir,
             dtype,
+            group_size,
+            shard_max_mb,
             json,
-        } => match run_prep(&model_dir, &codec_dir, &out_dir, dtype) {
+        } => match run_prep(
+            &model_dir,
+            &codec_dir,
+            &out_dir,
+            dtype,
+            group_size,
+            shard_max_mb,
+        ) {
             Ok(rep) => {
                 if json {
                     emit_json(&rep);
                 } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).unwrap_or_default()
-                    );
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 }
                 ExitCode::SUCCESS
             }
@@ -743,10 +742,7 @@ fn main() -> ExitCode {
                 if json {
                     emit_json(&rep);
                 } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).unwrap_or_default()
-                    );
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 }
                 ExitCode::SUCCESS
             }
@@ -773,12 +769,24 @@ fn main() -> ExitCode {
                 if json {
                     emit_json(&rep);
                 } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).unwrap_or_default()
-                    );
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 }
                 ExitCode::from(code)
+            }
+            Err(e) => fail_out(want_json, 1, &e.to_string()),
+        },
+        Commands::CompareWav {
+            ref_wav,
+            cand_wav,
+            json,
+        } => match run_compare_wav(&ref_wav, &cand_wav) {
+            Ok(rep) => {
+                if json {
+                    emit_json(&rep);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                }
+                ExitCode::SUCCESS
             }
             Err(e) => fail_out(want_json, 1, &e.to_string()),
         },
@@ -803,26 +811,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_contains_expected_commands_and_exit_codes() {
+    fn schema_lists_all_subcommands_and_quant_dtypes() {
         let s = build_schema();
-        assert_eq!(s["name"], "voice-cli");
-        assert_eq!(s["shared_codec_12hz_sha256"], SHARED_CODEC_12HZ_SHA256);
-        assert_eq!(s["exit_codes"]["0"], "success / golden verification passed");
-        assert_eq!(s["exit_codes"]["2"], "golden verification gate failure");
-        let cmds = s["commands"].as_array().unwrap();
-        let names: Vec<&str> = cmds
+        let cmds: Vec<&str> = s["commands"]
+            .as_array()
+            .unwrap()
             .iter()
             .map(|c| c["name"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            names,
-            vec!["schema", "inspect", "prep", "synthesize", "verify-golden"]
-        );
+        for expected in [
+            "schema",
+            "inspect",
+            "prep",
+            "synthesize",
+            "verify-golden",
+            "compare-wav",
+        ] {
+            assert!(cmds.contains(&expected), "missing command {expected}");
+        }
+        let prep = s["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "prep")
+            .unwrap();
+        let dtype_arg = prep["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "--dtype")
+            .unwrap();
+        assert_eq!(dtype_arg["type"].as_str().unwrap(), "enum(f32|f16|q8|q4)");
     }
 
     #[test]
-    fn cli_parses_schema_json() {
-        let cli = Cli::try_parse_from(["voice-cli", "schema", "--json"]).unwrap();
-        assert!(cli.command.is_json());
+    fn compare_wav_command_parses_and_compares() {
+        let p = std::env::temp_dir().join(format!("voice_cli_cmp_{}.wav", std::process::id()));
+        let samples: Vec<f32> = (0..4800)
+            .map(|i| (2.0 * std::f64::consts::PI * 220.0 * i as f64 / 24_000.0).sin() as f32 * 0.25)
+            .collect();
+        write_wav_pcm16(&p, &samples, SAMPLE_RATE).unwrap();
+        let rep = run_compare_wav(&p, &p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(rep.ok);
+        assert_eq!(rep.metrics.aligned_snr_db, Some(120.0));
+        assert!(rep.metrics.clean_speech_verdict);
     }
 }

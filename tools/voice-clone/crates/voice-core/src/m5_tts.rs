@@ -6,18 +6,23 @@
 
 use std::path::Path;
 
-use burn::nn::{Embedding, Linear, RmsNorm};
+use burn::nn::{Linear, RmsNorm};
 use burn::tensor::activation::{silu, softmax};
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{Bool, Device, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
 use crate::error::{Result, VoiceError};
 use crate::nn_layers::{
-    causal_attn_mask, int_tensor_1d, load_embedding, load_linear, load_rms_norm, repeat_kv,
-    KvCache, RotaryEmbedding,
+    causal_attn_mask, linear_weight_bytes, load_fused_linear, load_linear, load_rms_norm,
+    KvCache, RotaryEmbedding, DEFAULT_ROPE_CACHE_LEN,
 };
-use crate::safetensors_io::{read_file_bytes, StReader};
+use crate::package::{
+    load_package_manifest, resolve_package_dir, stream_package_shards_from_dir, PackageManifest,
+    PackageTensorAccumulator, ShardLoadProgress, StWeightSource, WeightSource,
+};
+use crate::quant::ShardedQuantEmbedding;
+use crate::safetensors_io::read_file_bytes;
 use crate::sampling::{sample_logits, SamplingConfig, Xoshiro256StarStar};
 
 pub const M5_AUDIO_NUM_CODEBOOKS: usize = 16;
@@ -114,57 +119,48 @@ pub struct GenerationOutput {
 #[derive(Debug, Clone)]
 struct TransformerBlock {
     input_layernorm: RmsNorm,
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv_proj: Linear,
     o_proj: Linear,
     post_attention_layernorm: RmsNorm,
-    gate_proj: Linear,
-    up_proj: Linear,
+    gate_up_proj: Linear,
     down_proj: Linear,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    intermediate_size: usize,
 }
 
 impl TransformerBlock {
-    fn load(r: &StReader<'_>, prefix: &str, spec: FlavorSpec, device: &Device) -> Result<Self> {
+    fn load(
+        ws: &mut dyn WeightSource,
+        prefix: &str,
+        spec: FlavorSpec,
+        device: &Device,
+    ) -> Result<Self> {
         let q_dim = spec.num_heads * spec.head_dim;
         let kv_dim = spec.num_kv_heads * spec.head_dim;
+        let q_prefix = format!("{prefix}.self_attn.q_proj");
+        let k_prefix = format!("{prefix}.self_attn.k_proj");
+        let v_prefix = format!("{prefix}.self_attn.v_proj");
+        let gate_prefix = format!("{prefix}.mlp.gate_proj");
+        let up_prefix = format!("{prefix}.mlp.up_proj");
         Ok(Self {
             input_layernorm: load_rms_norm(
-                r,
+                ws,
                 &format!("{prefix}.input_layernorm"),
                 spec.hidden_size,
                 spec.norm_eps,
                 device,
             )?,
-            q_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.q_proj"),
+            qkv_proj: load_fused_linear(
+                ws,
+                &[(&q_prefix, q_dim), (&k_prefix, kv_dim), (&v_prefix, kv_dim)],
                 spec.hidden_size,
-                q_dim,
-                false,
-                device,
-            )?,
-            k_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.k_proj"),
-                spec.hidden_size,
-                kv_dim,
-                false,
-                device,
-            )?,
-            v_proj: load_linear(
-                r,
-                &format!("{prefix}.self_attn.v_proj"),
-                spec.hidden_size,
-                kv_dim,
                 false,
                 device,
             )?,
             o_proj: load_linear(
-                r,
+                ws,
                 &format!("{prefix}.self_attn.o_proj"),
                 q_dim,
                 spec.hidden_size,
@@ -172,30 +168,24 @@ impl TransformerBlock {
                 device,
             )?,
             post_attention_layernorm: load_rms_norm(
-                r,
+                ws,
                 &format!("{prefix}.post_attention_layernorm"),
                 spec.hidden_size,
                 spec.norm_eps,
                 device,
             )?,
-            gate_proj: load_linear(
-                r,
-                &format!("{prefix}.mlp.gate_proj"),
+            gate_up_proj: load_fused_linear(
+                ws,
+                &[
+                    (&gate_prefix, spec.intermediate_size),
+                    (&up_prefix, spec.intermediate_size),
+                ],
                 spec.hidden_size,
-                spec.intermediate_size,
-                false,
-                device,
-            )?,
-            up_proj: load_linear(
-                r,
-                &format!("{prefix}.mlp.up_proj"),
-                spec.hidden_size,
-                spec.intermediate_size,
                 false,
                 device,
             )?,
             down_proj: load_linear(
-                r,
+                ws,
                 &format!("{prefix}.mlp.down_proj"),
                 spec.intermediate_size,
                 spec.hidden_size,
@@ -205,60 +195,102 @@ impl TransformerBlock {
             num_heads: spec.num_heads,
             num_kv_heads: spec.num_kv_heads,
             head_dim: spec.head_dim,
+            intermediate_size: spec.intermediate_size,
         })
+    }
+
+    fn max_buffer_bytes(&self) -> usize {
+        linear_weight_bytes(&self.qkv_proj)
+            .max(linear_weight_bytes(&self.o_proj))
+            .max(linear_weight_bytes(&self.gate_up_proj))
+            .max(linear_weight_bytes(&self.down_proj))
     }
 
     fn forward(
         &self,
         x: Tensor<3>,
         layer_idx: usize,
-        rope: &RotaryEmbedding,
+        cos: &Tensor<4>,
+        sin: &Tensor<4>,
+        mask: Option<&Tensor<4, Bool>>,
         cache: &mut KvCache,
-        start_pos: usize,
-        device: &Device,
     ) -> Tensor<3> {
         let [b, q_len, _] = x.dims();
-        let h = self.input_layernorm.forward(x.clone());
-        let q = self
-            .q_proj
-            .forward(h.clone())
-            .reshape([b, q_len, self.num_heads, self.head_dim])
-            .swap_dims(1, 2);
-        let k = self
-            .k_proj
-            .forward(h.clone())
-            .reshape([b, q_len, self.num_kv_heads, self.head_dim])
-            .swap_dims(1, 2);
-        let v = self
-            .v_proj
-            .forward(h)
-            .reshape([b, q_len, self.num_kv_heads, self.head_dim])
-            .swap_dims(1, 2);
+        let q_dim = self.num_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let groups = self.num_heads / self.num_kv_heads;
 
-        let (q, k) = rope.apply(q, k, start_pos, device);
+        let h = self.input_layernorm.forward(x.clone());
+        let qkv = self.qkv_proj.forward(h);
+        let (q, k, v) = if q_len == 1 {
+            // Avoid redundant swap_dims copies on single-token decode steps.
+            let q = qkv
+                .clone()
+                .narrow(2, 0, q_dim)
+                .reshape([b, self.num_heads, 1, self.head_dim]);
+            let k = qkv
+                .clone()
+                .narrow(2, q_dim, kv_dim)
+                .reshape([b, self.num_kv_heads, 1, self.head_dim]);
+            let v = qkv
+                .narrow(2, q_dim + kv_dim, kv_dim)
+                .reshape([b, self.num_kv_heads, 1, self.head_dim]);
+            (q, k, v)
+        } else {
+            let q = qkv
+                .clone()
+                .narrow(2, 0, q_dim)
+                .reshape([b, q_len, self.num_heads, self.head_dim])
+                .swap_dims(1, 2);
+            let k = qkv
+                .clone()
+                .narrow(2, q_dim, kv_dim)
+                .reshape([b, q_len, self.num_kv_heads, self.head_dim])
+                .swap_dims(1, 2);
+            let v = qkv
+                .narrow(2, q_dim + kv_dim, kv_dim)
+                .reshape([b, q_len, self.num_kv_heads, self.head_dim])
+                .swap_dims(1, 2);
+            (q, k, v)
+        };
+
+        let (q, k) = RotaryEmbedding::apply_with_cos_sin(q, k, cos, sin);
         let (k_full, v_full) = cache.append(layer_idx, k, v);
         let kv_len = k_full.dims()[2];
-        let groups = self.num_heads / self.num_kv_heads;
-        let k_rep = repeat_kv(k_full, groups);
-        let v_rep = repeat_kv(v_full, groups);
-
         let scale = (self.head_dim as f32).powf(-0.5);
-        let mut scores = q.matmul(k_rep.swap_dims(2, 3)) * scale;
-        if q_len > 1 {
-            let mask = causal_attn_mask(q_len, kv_len, None, device);
-            scores = scores.mask_fill(mask, f32::NEG_INFINITY);
-        }
-        let probs = softmax(scores, 3);
-        let attn = probs
-            .matmul(v_rep)
-            .swap_dims(1, 2)
-            .reshape([b, q_len, self.num_heads * self.head_dim]);
+
+        // Zero-copy grouped GQA (no repeat_kv 4x KV materialization).
+        let attn = if q_len == 1 {
+            let q_g = q.reshape([b, self.num_kv_heads, groups, self.head_dim]);
+            let scores = q_g.matmul(k_full.swap_dims(2, 3)) * scale; // [b, kv, groups, kv_len]
+            let probs = softmax(scores, 3);
+            probs.matmul(v_full).reshape([b, 1, q_dim])
+        } else {
+            let q_g = q.reshape([b, self.num_kv_heads, groups * q_len, self.head_dim]);
+            let mut scores = (q_g.matmul(k_full.swap_dims(2, 3)) * scale).reshape([
+                b,
+                self.num_heads,
+                q_len,
+                kv_len,
+            ]);
+            if let Some(m) = mask {
+                scores = scores.mask_fill(m.clone(), f32::NEG_INFINITY);
+            }
+            let probs = softmax(scores, 3).reshape([b, self.num_kv_heads, groups * q_len, kv_len]);
+            probs
+                .matmul(v_full)
+                .reshape([b, self.num_heads, q_len, self.head_dim])
+                .swap_dims(1, 2)
+                .reshape([b, q_len, q_dim])
+        };
+
         let x = x + self.o_proj.forward(attn);
 
         let m = self.post_attention_layernorm.forward(x.clone());
-        let m = self
-            .down_proj
-            .forward(silu(self.gate_proj.forward(m.clone())) * self.up_proj.forward(m));
+        let gu = self.gate_up_proj.forward(m);
+        let gate = gu.clone().narrow(2, 0, self.intermediate_size);
+        let up = gu.narrow(2, self.intermediate_size, self.intermediate_size);
+        let m = self.down_proj.forward(silu(gate) * up);
         x + m
     }
 }
@@ -268,41 +300,150 @@ struct TransformerStack {
     layers: Vec<TransformerBlock>,
     norm: RmsNorm,
     rope: RotaryEmbedding,
+    spec: FlavorSpec,
 }
 
 impl TransformerStack {
-    fn load(r: &StReader<'_>, prefix: &str, spec: FlavorSpec, device: &Device) -> Result<Self> {
+    fn load(
+        ws: &mut dyn WeightSource,
+        prefix: &str,
+        spec: FlavorSpec,
+        device: &Device,
+    ) -> Result<Self> {
         let mut layers = Vec::with_capacity(spec.num_layers);
         for i in 0..spec.num_layers {
             layers.push(TransformerBlock::load(
-                r,
+                ws,
                 &format!("{prefix}.layers.{i}"),
                 spec,
                 device,
             )?);
         }
         let norm = load_rms_norm(
-            r,
+            ws,
             &format!("{prefix}.norm"),
             spec.hidden_size,
             spec.final_norm_eps,
             device,
         )?;
-        let rope = RotaryEmbedding::llama3_scaled(spec.head_dim, 500_000.0, 32.0, 1.0, 4.0, 2048.0);
-        Ok(Self { layers, norm, rope })
+        let rope = RotaryEmbedding::llama3_scaled_cached(
+            spec.head_dim,
+            500_000.0,
+            32.0,
+            1.0,
+            4.0,
+            2048.0,
+            DEFAULT_ROPE_CACHE_LEN,
+            device,
+        );
+        Ok(Self {
+            layers,
+            norm,
+            rope,
+            spec,
+        })
     }
 
-    fn new_cache(&self) -> KvCache {
-        KvCache::new(self.layers.len())
+    fn max_buffer_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| l.max_buffer_bytes())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn new_cache_with_capacity(
+        &self,
+        batch_size: usize,
+        capacity: usize,
+        device: &Device,
+    ) -> KvCache {
+        KvCache::with_capacity(
+            self.layers.len(),
+            batch_size,
+            self.spec.num_kv_heads,
+            capacity,
+            self.spec.head_dim,
+            device,
+        )
     }
 
     fn forward(&self, x: Tensor<3>, cache: &mut KvCache, device: &Device) -> Tensor<3> {
         let start_pos = cache.seq_len();
+        let q_len = x.dims()[1];
+        let (cos, sin) = self.rope.cos_sin(start_pos, q_len, device);
+        let mask = if q_len > 1 {
+            Some(causal_attn_mask(q_len, start_pos + q_len, None, device))
+        } else {
+            None
+        };
         let mut h = x;
         for (i, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(h, i, &self.rope, cache, start_pos, device);
+            h = layer.forward(h, i, &cos, &sin, mask.as_ref(), cache);
         }
         self.norm.forward(h)
+    }
+}
+
+/// Incremental one-shard-at-a-time loader for chunked `M5-TTS-50M` LM packages.
+pub struct M5PackageLoader {
+    config: M5Config,
+    conditioning: ConditioningConfig,
+    tokenizer: Tokenizer,
+    acc: PackageTensorAccumulator,
+    device: Device,
+}
+
+impl M5PackageLoader {
+    pub fn new(
+        manifest: PackageManifest,
+        config: M5Config,
+        conditioning: ConditioningConfig,
+        tokenizer_bytes: &[u8],
+        device: &Device,
+    ) -> Result<Self> {
+        #[cfg(target_arch = "wasm32")]
+        tokenizers::utils::parallelism::set_parallelism(false);
+
+        if config.audio_num_codebooks != M5_AUDIO_NUM_CODEBOOKS {
+            return Err(VoiceError::InvalidConfig(format!(
+                "expected {M5_AUDIO_NUM_CODEBOOKS} codebooks, got {}",
+                config.audio_num_codebooks
+            )));
+        }
+        let tokenizer = Tokenizer::from_bytes(tokenizer_bytes)
+            .map_err(|e| VoiceError::Tokenizer(format!("tokenizer bytes: {e}")))?;
+        let acc = PackageTensorAccumulator::new(manifest, device.clone())?;
+        Ok(Self {
+            config,
+            conditioning,
+            tokenizer,
+            acc,
+            device: device.clone(),
+        })
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.acc.shard_count()
+    }
+
+    pub fn push_shard(
+        &mut self,
+        shard_index: usize,
+        shard_bytes: &[u8],
+    ) -> Result<ShardLoadProgress> {
+        self.acc.push_shard(shard_index, shard_bytes)
+    }
+
+    pub fn finish(mut self) -> Result<M5Tts> {
+        self.acc.ensure_complete()?;
+        M5Tts::from_weight_source(
+            self.config,
+            self.conditioning,
+            self.tokenizer,
+            &mut self.acc,
+            self.device,
+        )
     }
 }
 
@@ -313,29 +454,25 @@ pub struct M5Tts {
     tokenizer: Tokenizer,
     backbone: TransformerStack,
     decoder: TransformerStack,
-    text_embeddings: Embedding,
-    audio_embeddings: Embedding,
+    text_embeddings: ShardedQuantEmbedding,
+    audio_embeddings: ShardedQuantEmbedding,
     projection: Linear,
     codebook0_head: Linear,
     /// Shape `[15][512, 2051]` slices (no transpose vs safetensors `[15, 512, 2051]`).
     audio_heads: Vec<Tensor<2>>,
+    package_dtype: String,
+    max_tensor_buffer_bytes: usize,
     device: Device,
 }
 
 impl M5Tts {
-    /// Load from a directory containing `config.json`, `conditioning.json`, `tokenizer/tokenizer.json`, and `model.safetensors`.
-    pub fn load(model_dir: &Path, device: &Device) -> Result<Self> {
-        let cfg_path = model_dir.join("config.json");
-        let cond_path = model_dir.join("conditioning.json");
-        let tok_path = model_dir.join("tokenizer").join("tokenizer.json");
-        let ckpt_path = model_dir.join("model.safetensors");
-
-        let config: M5Config = serde_json::from_slice(&read_file_bytes(&cfg_path)?)?;
-        let conditioning: ConditioningConfig =
-            serde_json::from_slice(&read_file_bytes(&cond_path)?)?;
-        let tokenizer = Tokenizer::from_file(&tok_path)
-            .map_err(|e| VoiceError::Tokenizer(format!("{}: {e}", tok_path.display())))?;
-
+    fn from_weight_source(
+        config: M5Config,
+        conditioning: ConditioningConfig,
+        tokenizer: Tokenizer,
+        ws: &mut dyn WeightSource,
+        device: Device,
+    ) -> Result<Self> {
         let bb_spec = flavor_spec(&config.backbone_flavor)?;
         let dec_spec = flavor_spec(&config.decoder_flavor)?;
         if config.audio_num_codebooks != M5_AUDIO_NUM_CODEBOOKS {
@@ -345,63 +482,71 @@ impl M5Tts {
             )));
         }
 
-        let bytes = read_file_bytes(&ckpt_path)?;
-        let r = StReader::from_bytes(&bytes)?;
-        let backbone = TransformerStack::load(&r, "backbone", bb_spec, device)?;
-        let decoder = TransformerStack::load(&r, "decoder", dec_spec, device)?;
-        let text_embeddings = load_embedding(
-            &r,
+        let backbone = TransformerStack::load(ws, "backbone", bb_spec, &device)?;
+        let decoder = TransformerStack::load(ws, "decoder", dec_spec, &device)?;
+        let text_embeddings = ws.quant_embedding(
             "text_embeddings.weight",
-            conditioning.vocab_size,
-            bb_spec.hidden_size,
-            device,
+            [conditioning.vocab_size, bb_spec.hidden_size],
         )?;
-        let audio_embeddings = load_embedding(
-            &r,
+        let audio_embeddings = ws.quant_embedding(
             "audio_embeddings.weight",
-            config.audio_vocab_size * config.audio_num_codebooks,
-            bb_spec.hidden_size,
-            device,
+            [
+                config.audio_vocab_size * config.audio_num_codebooks,
+                bb_spec.hidden_size,
+            ],
         )?;
         let projection = load_linear(
-            &r,
+            ws,
             "projection",
             bb_spec.hidden_size,
             dec_spec.hidden_size,
             false,
-            device,
+            &device,
         )?;
         let codebook0_head = load_linear(
-            &r,
+            ws,
             "codebook0_head",
             bb_spec.hidden_size,
             config.audio_vocab_size,
             false,
-            device,
+            &device,
         )?;
 
-        let (ah_vals, ah_shape) = r.read_f32_vec("audio_head")?;
-        let expected_ah = [
-            config.audio_num_codebooks - 1,
-            dec_spec.hidden_size,
-            config.audio_vocab_size,
-        ];
-        if ah_shape != expected_ah {
-            return Err(VoiceError::ShapeMismatch {
-                name: "audio_head".to_string(),
-                expected: expected_ah.to_vec(),
-                actual: ah_shape,
-            });
+        let num_rest = config.audio_num_codebooks - 1;
+        let mut audio_heads = Vec::with_capacity(num_rest);
+        if ws.contains("audio_head.0") {
+            for cb in 0..num_rest {
+                audio_heads.push(ws.tensor_2d(
+                    &format!("audio_head.{cb}"),
+                    [dec_spec.hidden_size, config.audio_vocab_size],
+                    &device,
+                )?);
+            }
+        } else {
+            let ah_vals = ws.host_f32_vec(
+                "audio_head",
+                &[num_rest, dec_spec.hidden_size, config.audio_vocab_size],
+            )?;
+            let slice_len = dec_spec.hidden_size * config.audio_vocab_size;
+            for cb in 0..num_rest {
+                let slice = ah_vals[cb * slice_len..(cb + 1) * slice_len].to_vec();
+                audio_heads.push(Tensor::from_data(
+                    TensorData::new(slice, [dec_spec.hidden_size, config.audio_vocab_size]),
+                    &device,
+                ));
+            }
         }
-        let slice_len = dec_spec.hidden_size * config.audio_vocab_size;
-        let mut audio_heads = Vec::with_capacity(config.audio_num_codebooks - 1);
-        for cb in 0..(config.audio_num_codebooks - 1) {
-            let slice = ah_vals[cb * slice_len..(cb + 1) * slice_len].to_vec();
-            audio_heads.push(Tensor::from_data(
-                TensorData::new(slice, [dec_spec.hidden_size, config.audio_vocab_size]),
-                device,
-            ));
-        }
+
+        let head_bytes = dec_spec.hidden_size * config.audio_vocab_size * 4;
+        let max_tensor_buffer_bytes = backbone
+            .max_buffer_bytes()
+            .max(decoder.max_buffer_bytes())
+            .max(linear_weight_bytes(&projection))
+            .max(linear_weight_bytes(&codebook0_head))
+            .max(head_bytes)
+            .max(text_embeddings.max_part_bytes())
+            .max(audio_embeddings.max_part_bytes());
+        let package_dtype = ws.dtype_label().to_string();
 
         Ok(Self {
             config,
@@ -414,12 +559,57 @@ impl M5Tts {
             projection,
             codebook0_head,
             audio_heads,
-            device: device.clone(),
+            package_dtype,
+            max_tensor_buffer_bytes,
+            device,
         })
+    }
+
+    /// Load from a directory containing either a chunked `manifest.json` package
+    /// (`m5-tts-lm` or `voice-clone-bundle`) or raw `model.safetensors`.
+    pub fn load(model_dir: &Path, device: &Device) -> Result<Self> {
+        #[cfg(target_arch = "wasm32")]
+        tokenizers::utils::parallelism::set_parallelism(false);
+
+        let resolved_dir = resolve_package_dir(model_dir, "lm")?;
+        let cfg_path = resolved_dir.join("config.json");
+        let cond_path = resolved_dir.join("conditioning.json");
+        let tok_path = resolved_dir.join("tokenizer").join("tokenizer.json");
+        let manifest_path = resolved_dir.join("manifest.json");
+
+        let config: M5Config = serde_json::from_slice(&read_file_bytes(&cfg_path)?)?;
+        let conditioning: ConditioningConfig =
+            serde_json::from_slice(&read_file_bytes(&cond_path)?)?;
+
+        if manifest_path.exists() {
+            let manifest = load_package_manifest(&manifest_path)?;
+            let tok_bytes = read_file_bytes(&tok_path)?;
+            let mut loader = M5PackageLoader::new(manifest, config, conditioning, &tok_bytes, device)?;
+            stream_package_shards_from_dir(&resolved_dir, &mut loader.acc)?;
+            return loader.finish();
+        }
+
+        let tokenizer = Tokenizer::from_file(&tok_path)
+            .map_err(|e| VoiceError::Tokenizer(format!("{}: {e}", tok_path.display())))?;
+        let ckpt_bytes = read_file_bytes(&resolved_dir.join("model.safetensors"))?;
+        let mut ws = StWeightSource::from_bytes(&ckpt_bytes)?;
+        Self::from_weight_source(config, conditioning, tokenizer, &mut ws, device.clone())
     }
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    pub fn package_dtype(&self) -> &str {
+        &self.package_dtype
+    }
+
+    pub fn max_tensor_buffer_bytes(&self) -> usize {
+        self.max_tensor_buffer_bytes
+    }
+
+    pub fn host_embedding_bytes(&self) -> usize {
+        self.text_embeddings.resident_bytes() + self.audio_embeddings.resident_bytes()
     }
 
     /// Format and tokenize a prompt using the exact `m5-caption-accent-speaker-lang-v3` template.
@@ -430,49 +620,15 @@ impl M5Tts {
         lang: &str,
         accent: &str,
     ) -> Result<Vec<i64>> {
+        #[cfg(target_arch = "wasm32")]
+        tokenizers::utils::parallelism::set_parallelism(false);
+
         let prompt = build_conditioned_prompt(ref_text, target_text, lang, accent, "", "None");
         let encoding = self
             .tokenizer
             .encode(prompt, true)
             .map_err(|e| VoiceError::Tokenizer(e.to_string()))?;
         Ok(encoding.get_ids().iter().map(|&id| id as i64).collect())
-    }
-
-    fn embed_audio_frame(&self, frame_offset: &[i64; M5_AUDIO_NUM_CODEBOOKS]) -> Tensor<2> {
-        let av = self.config.audio_vocab_size as i64;
-        let mut shifted = [0i64; M5_AUDIO_NUM_CODEBOOKS];
-        for (cb, &tok) in frame_offset.iter().enumerate() {
-            shifted[cb] = tok + (cb as i64) * av;
-        }
-        let idx = int_tensor_1d(&shifted, &self.device);
-        self.audio_embeddings
-            .forward(idx.unsqueeze_dim::<2>(0))
-            .sum_dim(1)
-            .reshape([1, 512])
-    }
-
-    fn embed_audio_sequence(&self, ref_codes: &[[i64; M5_AUDIO_NUM_CODEBOOKS]]) -> Tensor<2> {
-        let t = ref_codes.len();
-        let av = self.config.audio_vocab_size as i64;
-        let mut shifted = Vec::with_capacity(t * M5_AUDIO_NUM_CODEBOOKS);
-        for frame in ref_codes {
-            for (cb, &codec_id) in frame.iter().enumerate() {
-                shifted.push((codec_id + 1) + (cb as i64) * av);
-            }
-        }
-        let idx = Tensor::from_data(
-            TensorData::new(shifted, [t, M5_AUDIO_NUM_CODEBOOKS]),
-            &self.device,
-        );
-        self.audio_embeddings.forward(idx).sum_dim(1).reshape([t, 512])
-    }
-
-    fn embed_codebook_token(&self, codebook_idx: usize, token: i64) -> Tensor<2> {
-        let shifted = token + (codebook_idx as i64) * (self.config.audio_vocab_size as i64);
-        let idx = int_tensor_1d(&[shifted], &self.device);
-        self.audio_embeddings
-            .forward(idx.unsqueeze_dim::<2>(0))
-            .reshape([1, 512])
     }
 
     /// Run autoregressive generation producing offset codes and codec IDs.
@@ -490,13 +646,14 @@ impl M5Tts {
             return Err(VoiceError::InvalidArgument("ref_codes is empty".to_string()));
         }
         let mut rng = Xoshiro256StarStar::from_seed(cfg.seed);
+        let av = self.config.audio_vocab_size as i64;
 
-        let text_idx = int_tensor_1d(prompt_ids, &self.device).unsqueeze_dim::<2>(0);
         let text_emb = self
             .text_embeddings
-            .forward(text_idx)
-            .reshape([prompt_ids.len(), 512]); // [L_text, 512]
-        let audio_emb = self.embed_audio_sequence(ref_codes); // [T_ref, 512]
+            .lookup_tensor_2d(prompt_ids, &self.device)?; // [L_text, 512]
+        let audio_emb = self
+            .audio_embeddings
+            .embed_audio_sequence(ref_codes, av, &self.device)?; // [T_ref, 512]
         let prefill_len = prompt_ids.len() + ref_codes.len();
         let prefill = Tensor::cat(vec![text_emb, audio_emb], 0).reshape([1, prefill_len, 512]);
 
@@ -508,7 +665,14 @@ impl M5Tts {
             tr.prefill_shape = [1, prefill_len, 512];
         }
 
-        let mut bb_cache = self.backbone.new_cache();
+        // Preallocate both KV caches once across the full generation run.
+        let mut bb_cache =
+            self.backbone
+                .new_cache_with_capacity(1, prefill_len + cfg.max_frames + 1, &self.device);
+        let mut dec_cache =
+            self.decoder
+                .new_cache_with_capacity(1, M5_AUDIO_NUM_CODEBOOKS + 2, &self.device);
+
         let bb_out = self.backbone.forward(prefill, &mut bb_cache, &self.device);
         let mut last_h = bb_out.narrow(1, prefill_len - 1, 1).reshape([1, 512]);
 
@@ -531,10 +695,14 @@ impl M5Tts {
             }
             let c0 = sample_logits(&c0_masked, cfg, &mut rng) as i64;
 
-            let c0_emb = self.embed_codebook_token(0, c0);
+            let c0_emb = self
+                .audio_embeddings
+                .embed_codebook_token(0, c0, av, &self.device)?;
             let dec_stack = Tensor::cat(vec![last_h.clone(), c0_emb], 0).reshape([1, 2, 512]);
             let dec_in = self.projection.forward(dec_stack);
-            let mut dec_cache = self.decoder.new_cache();
+
+            // Reset & reuse preallocated depth decoder KV cache every frame.
+            dec_cache.reset();
             let mut dec_h = self
                 .decoder
                 .forward(dec_in, &mut dec_cache, &self.device)
@@ -567,7 +735,6 @@ impl M5Tts {
                     step0_depth_h.extend_from_slice(&h_vec);
                     step0_depth_logits.extend_from_slice(&raw_logits);
                 }
-                // Mask EOS token (0) unconditionally for codebooks 1..15 during selection.
                 let mut masked_ci = raw_logits;
                 masked_ci[M5_EOS_TOKEN as usize] = f32::NEG_INFINITY;
                 let ci = sample_logits(&masked_ci, cfg, &mut rng) as i64;
@@ -578,7 +745,10 @@ impl M5Tts {
                 if cb < self.config.audio_num_codebooks - 1 {
                     let ci_emb = self
                         .projection
-                        .forward(self.embed_codebook_token(cb, ci))
+                        .forward(
+                            self.audio_embeddings
+                                .embed_codebook_token(cb, ci, av, &self.device)?,
+                        )
                         .reshape([1, 1, 512]);
                     dec_h = self
                         .decoder
@@ -632,7 +802,10 @@ impl M5Tts {
             }
 
             frames_offset.push(frame);
-            let next_emb = self.embed_audio_frame(&frame).reshape([1, 1, 512]);
+            let next_emb = self
+                .audio_embeddings
+                .embed_audio_frame(&frame, av, &self.device)?
+                .reshape([1, 1, 512]);
             last_h = self
                 .backbone
                 .forward(next_emb, &mut bb_cache, &self.device)

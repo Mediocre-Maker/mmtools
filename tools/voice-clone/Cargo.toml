@@ -24,3 +24,6 @@ serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+
+[patch.crates-io]
+gemm-f16 = { path = "patches/gemm-f16" }

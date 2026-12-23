@@ -29,3 +29,4 @@ samples/
 fixtures/
 cache/
 .hf-cache/
+**/shards/
