@@ -50,8 +50,29 @@ pub fn read_wav_mono_24k(
     rms_thresh: f32,
     pad_ms: usize,
 ) -> Result<(Vec<f32>, TrimInfo)> {
-    let mut reader = WavReader::open(path)
+    let reader = WavReader::open(path)
         .map_err(|e| VoiceError::Audio(format!("failed to open {}: {e}", path.display())))?;
+    read_wav_mono_24k_from_reader(reader, trim_silence, rms_thresh, pad_ms)
+}
+
+/// Decode in-memory WAV bytes as mono `f32` at 24 kHz, optionally trimming leading/trailing silence.
+pub fn read_wav_mono_24k_from_bytes(
+    wav_bytes: &[u8],
+    trim_silence: bool,
+    rms_thresh: f32,
+    pad_ms: usize,
+) -> Result<(Vec<f32>, TrimInfo)> {
+    let reader = WavReader::new(std::io::Cursor::new(wav_bytes))
+        .map_err(|e| VoiceError::Audio(format!("failed to decode WAV bytes: {e}")))?;
+    read_wav_mono_24k_from_reader(reader, trim_silence, rms_thresh, pad_ms)
+}
+
+fn read_wav_mono_24k_from_reader<R: std::io::Read>(
+    mut reader: WavReader<R>,
+    trim_silence: bool,
+    rms_thresh: f32,
+    pad_ms: usize,
+) -> Result<(Vec<f32>, TrimInfo)> {
     let spec = reader.spec();
     if spec.channels == 0 {
         return Err(VoiceError::Audio("WAV has 0 channels".to_string()));
@@ -221,6 +242,36 @@ pub fn write_wav_pcm16(path: &Path, samples: &[f32], sample_rate: u32) -> Result
     };
     let mut writer = WavWriter::create(path, spec)
         .map_err(|e| VoiceError::Audio(format!("failed to create {}: {e}", path.display())))?;
+    write_pcm16_samples(&mut writer, samples)?;
+    writer
+        .finalize()
+        .map_err(|e| VoiceError::Audio(e.to_string()))
+}
+
+/// Encode mono `f32` audio samples as in-memory 16-bit PCM WAV bytes.
+pub fn encode_wav_pcm16_bytes(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    };
+    let mut cursor = std::io::Cursor::new(Vec::with_capacity(samples.len() * 2 + 44));
+    {
+        let mut writer = WavWriter::new(&mut cursor, spec)
+            .map_err(|e| VoiceError::Audio(format!("failed to encode WAV bytes: {e}")))?;
+        write_pcm16_samples(&mut writer, samples)?;
+        writer
+            .finalize()
+            .map_err(|e| VoiceError::Audio(e.to_string()))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+fn write_pcm16_samples<W: std::io::Write + std::io::Seek>(
+    writer: &mut WavWriter<W>,
+    samples: &[f32],
+) -> Result<()> {
     for &s in samples {
         let clamped = if s.is_finite() {
             s.clamp(-1.0, 1.0)
@@ -232,9 +283,7 @@ pub fn write_wav_pcm16(path: &Path, samples: &[f32], sample_rate: u32) -> Result
             .write_sample(pcm)
             .map_err(|e| VoiceError::Audio(e.to_string()))?;
     }
-    writer
-        .finalize()
-        .map_err(|e| VoiceError::Audio(e.to_string()))
+    Ok(())
 }
 
 /// Compute objective quality and sanity metrics for a waveform.
@@ -926,6 +975,23 @@ mod tests {
         write_wav_pcm16(&path, &samples, SAMPLE_RATE).unwrap();
         let (loaded, info) = read_wav_mono_24k(&path, false, 0.01, 80).unwrap();
         let _ = std::fs::remove_file(&path);
+        assert_eq!(info.source_sample_rate, SAMPLE_RATE);
+        assert_eq!(loaded.len(), samples.len());
+        let max_err = samples
+            .iter()
+            .zip(loaded.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-3);
+    }
+
+    #[test]
+    fn wav_bytes_roundtrip_pcm16() {
+        let samples: Vec<f32> = (0..2400)
+            .map(|i| (2.0 * PI * 300.0 * i as f64 / 24_000.0).sin() as f32 * 0.25)
+            .collect();
+        let bytes = encode_wav_pcm16_bytes(&samples, SAMPLE_RATE).unwrap();
+        let (loaded, info) = read_wav_mono_24k_from_bytes(&bytes, false, 0.01, 80).unwrap();
         assert_eq!(info.source_sample_rate, SAMPLE_RATE);
         assert_eq!(loaded.len(), samples.len());
         let max_err = samples

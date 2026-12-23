@@ -540,6 +540,9 @@ impl PackageTensorAccumulator {
                     let vals = decode_tensor(slice, entry.format, entry.numel, entry.group_size)?;
                     match entry.shape.as_slice() {
                         &[d0] => {
+                            if entry.name.ends_with(".alpha") || entry.name.ends_with(".beta") {
+                                self.host_floats.insert(entry.name.clone(), vals.clone());
+                            }
                             let t = Tensor::from_data(TensorData::new(vals, [d0]), &self.device);
                             self.tensors_1d.insert(entry.name, t);
                         }

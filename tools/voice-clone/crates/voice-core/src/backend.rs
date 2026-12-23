@@ -63,6 +63,40 @@ pub fn resolve_device(choice: BackendChoice) -> Result<Device> {
     }
 }
 
+/// Metadata returned after asynchronous WebGPU initialization.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WgpuAdapterMetadata {
+    pub name: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub device_type: String,
+    pub backend: String,
+    pub max_storage_buffer_binding_size: u64,
+    pub max_buffer_size: u64,
+}
+
+/// Asynchronously initialize the Burn `wgpu` backend (safe for browser WebGPU where sync init panics).
+#[cfg(feature = "wgpu")]
+pub async fn init_wgpu_device_async() -> Result<(Device, WgpuAdapterMetadata)> {
+    let (device, setup) = Device::wgpu_options()
+        .device_kind(burn::tensor::DeviceKind::DefaultDevice)
+        .init_with_setup_async()
+        .await
+        .map_err(|e| VoiceError::BackendUnavailable(format!("WebGPU init failed: {e}")))?;
+    let info = setup.adapter.get_info();
+    let limits = setup.device.limits();
+    let meta = WgpuAdapterMetadata {
+        name: info.name,
+        vendor: info.vendor,
+        device: info.device,
+        device_type: format!("{:?}", info.device_type),
+        backend: format!("{:?}", setup.backend),
+        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+        max_buffer_size: limits.max_buffer_size,
+    };
+    Ok((device, meta))
+}
+
 /// Human-readable device description for diagnostics and JSON reports.
 pub fn device_summary(choice: BackendChoice, device: &Device) -> String {
     format!("{choice} ({device:?})")

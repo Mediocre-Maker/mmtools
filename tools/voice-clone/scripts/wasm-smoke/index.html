@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>voice-wasm smoke harness</title>
+    <style>
+      body {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        margin: 16px;
+        background: #11161c;
+        color: #e6edf3;
+      }
+      button {
+        padding: 6px 12px;
+        margin-right: 8px;
+        cursor: pointer;
+      }
+      pre {
+        background: #0b0f14;
+        border: 1px solid #30363d;
+        padding: 12px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      audio {
+        display: block;
+        margin-top: 12px;
+        width: 100%;
+        max-width: 480px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>voice-wasm smoke harness</h1>
+    <div>
+      <button id="runBtn">Run</button>
+      <span id="status">idle</span>
+    </div>
+    <audio id="player" controls></audio>
+    <pre id="output">{}</pre>
+    <script type="module">
+      const PLAN_KEY = "voice_wasm_smoke_plan_v1";
+      const statusEl = document.getElementById("status");
+      const outputEl = document.getElementById("output");
+      const playerEl = document.getElementById("player");
+
+      function setStatus(text) {
+        statusEl.textContent = text;
+      }
+
+      async function postReport(report) {
+        const resp = await fetch("/api/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(report),
+        });
+        return resp.json();
+      }
+
+      async function postWav(name, wavBytes) {
+        const resp = await fetch(`/api/wav?name=${encodeURIComponent(name)}`, {
+          method: "POST",
+          headers: { "Content-Type": "audio/wav" },
+          body: wavBytes,
+        });
+        return resp.json();
+      }
+
+      async function advancePlanIfQueued() {
+        const raw = sessionStorage.getItem(PLAN_KEY);
+        if (!raw) {
+          return false;
+        }
+        const queue = JSON.parse(raw);
+        if (!Array.isArray(queue) || queue.length === 0) {
+          sessionStorage.removeItem(PLAN_KEY);
+          return false;
+        }
+        const nextQuery = queue.shift();
+        if (queue.length > 0) {
+          sessionStorage.setItem(PLAN_KEY, JSON.stringify(queue));
+        } else {
+          sessionStorage.removeItem(PLAN_KEY);
+        }
+        await fetch("/api/reset-stats", { method: "POST" });
+        window.location.assign(`/?${nextQuery}`);
+        return true;
+      }
+
+      async function runOnce(params) {
+        const runId = params.get("runId") || `run_${Date.now()}`;
+        const backend = params.get("backend") || "auto";
+        const storage = params.get("storage") || "auto";
+        const clearCache = params.get("clearCache") === "1";
+        const lang = params.get("lang") || "en";
+        const seed = Number(params.get("seed") || "42");
+        const greedy = params.get("greedy") === "1";
+        const saveWav = params.get("saveWav") || "";
+
+        if (params.get("resetStats") === "1") {
+          await fetch("/api/reset-stats", { method: "POST" });
+        }
+
+        setStatus(`starting ${runId}`);
+        outputEl.textContent = JSON.stringify({ runId, backend, storage, lang }, null, 2);
+
+        const worker = new Worker("/worker.js", { type: "module" });
+        const result = await new Promise((resolve) => {
+          worker.onmessage = (event) => {
+            const msg = event.data || {};
+            if (msg.type === "status") {
+              setStatus(msg.message);
+            } else if (msg.type === "progress") {
+              const p = msg.progress || {};
+              if (p.stage === "init") {
+                setStatus(`init (${p.backend})`);
+              } else {
+                const tag = p.fromCache ? "cache" : "net";
+                const mib = ((p.wasmMemoryBytes || 0) / (1024 * 1024)).toFixed(1);
+                setStatus(`${p.stage} ${p.shardsLoaded}/${p.totalShards} (${tag}, wasm ${mib} MiB)`);
+              }
+            } else if (msg.type === "done") {
+              worker.terminate();
+              resolve({ ok: true, telemetry: msg.telemetry, wavBytes: msg.wavBytes });
+            } else if (msg.type === "error") {
+              worker.terminate();
+              resolve({ ok: false, error: msg.error });
+            }
+          };
+          worker.onerror = (err) => {
+            worker.terminate();
+            resolve({ ok: false, error: String(err.message || err) });
+          };
+          worker.postMessage({
+            type: "run",
+            backend,
+            storage,
+            clearCache,
+            lang,
+            seed,
+            greedy,
+          });
+        });
+
+        let report;
+        if (result.ok) {
+          if (saveWav) {
+            await postWav(saveWav, result.wavBytes);
+          }
+          const blob = new Blob([result.wavBytes], { type: "audio/wav" });
+          playerEl.src = URL.createObjectURL(blob);
+          report = {
+            runId,
+            ok: true,
+            lang,
+            seed,
+            greedy,
+            clearCache,
+            saveWav: saveWav || null,
+            userAgent: navigator.userAgent,
+            ...result.telemetry,
+          };
+          setStatus(`done (${report.backend}, rtf=${report.rtf}, cacheHit=${report.cacheHit})`);
+        } else {
+          report = {
+            runId,
+            ok: false,
+            lang,
+            backend,
+            storageBackend: storage,
+            clearCache,
+            userAgent: navigator.userAgent,
+            error: result.error,
+          };
+          setStatus(`error: ${result.error}`);
+        }
+
+        const posted = await postReport(report);
+        report.serverStats = posted.serverStats;
+        outputEl.textContent = JSON.stringify(report, null, 2);
+        window.__LAST_REPORT__ = report;
+        document.title = result.ok ? `DONE ${runId}` : `ERROR ${runId}`;
+        await advancePlanIfQueued();
+      }
+
+      const params = new URLSearchParams(window.location.search);
+      const suiteParam = params.get("suite");
+      if (suiteParam) {
+        const steps = JSON.parse(suiteParam);
+        if (Array.isArray(steps) && steps.length > 0) {
+          const first = steps.shift();
+          sessionStorage.setItem(PLAN_KEY, JSON.stringify(steps));
+          fetch("/api/reset-stats", { method: "POST" }).then(() => {
+            window.location.assign(`/?${first}`);
+          });
+        }
+      } else {
+        document.getElementById("runBtn").onclick = () => runOnce(params);
+        if (params.get("autorun") === "1") {
+          runOnce(params);
+        }
+      }
+    </script>
+  </body>
+</html>

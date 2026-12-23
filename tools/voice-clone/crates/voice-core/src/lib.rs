@@ -15,8 +15,13 @@ pub mod quant;
 pub mod safetensors_io;
 pub mod sampling;
 
-pub use audio::{compare_waveforms, WaveformComparisonReport, HOP_LENGTH, SAMPLE_RATE};
-pub use backend::{resolve_device, BackendChoice};
+pub use audio::{
+    compare_waveforms, compute_audio_metrics, encode_wav_pcm16_bytes, read_wav_mono_24k_from_bytes,
+    AudioMetrics, TrimInfo, WaveformComparisonReport, HOP_LENGTH, SAMPLE_RATE,
+};
+pub use backend::{resolve_device, BackendChoice, WgpuAdapterMetadata};
+#[cfg(feature = "wgpu")]
+pub use backend::init_wgpu_device_async;
 pub use codec_12hz::{Codec12Hz, CodecPackageLoader, SHARED_CODEC_12HZ_SHA256};
 pub use error::{Result, VoiceError};
 pub use m5_tts::{resolve_lang_tag, M5PackageLoader, M5Tts};

@@ -24,6 +24,8 @@ __pycache__/
 
 # Rust build artifacts and local outputs/caches
 target/
+pkg/
+*.wasm
 outputs/
 samples/
 fixtures/

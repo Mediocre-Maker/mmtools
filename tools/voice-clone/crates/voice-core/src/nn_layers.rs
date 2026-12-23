@@ -437,8 +437,11 @@ impl SnakeBeta {
     }
 
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let s = (x.clone() * self.alpha_exp.clone()).sin();
-        x + s.clone() * s * self.inv_beta.clone()
+        let s2 = {
+            let s = (x.clone() * self.alpha_exp.clone()).sin();
+            s.clone() * s
+        };
+        x + s2 * self.inv_beta.clone()
     }
 }
 

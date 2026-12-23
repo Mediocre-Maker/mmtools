@@ -4,10 +4,36 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "WASM stub crate for voice-clone (full browser UI deferred to Phase M2)"
+description = "Browser WebAssembly bindings for voice-clone (WebGPU primary with burn-flex CPU fallback)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["cpu", "wgpu"]
+cpu = ["voice-core/cpu"]
+wgpu = ["voice-core/wgpu"]
+
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 voice-core = { path = "../voice-core", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+    "-O3",
+    "--enable-bulk-memory",
+    "--enable-bulk-memory-opt",
+    "--enable-nontrapping-float-to-int",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-reference-types",
+    "--enable-multivalue",
+    "--enable-simd",
+]

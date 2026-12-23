@@ -8,9 +8,9 @@ Clean-room MIT Rust + Burn `0.22.1` workspace for zero-shot TTS voice cloning (`
   - Default CPU backend: `burn-flex` (`0.22.1`, SIMD + native Rayon; `wasm32` uses SIMD without threads). Opt-in `ndarray` feature retained for benchmarking.
   - GPU backend: `burn-wgpu` (`DefaultDevice`, Vulkan/Metal/DX12/WebGPU).
 - `crates/voice-cli/`: Agent-friendly CLI (`schema --json`, `inspect`, `prep`, `synthesize`, `verify-golden`, `compare-wav`). Exit codes: `0` success/pass, `1` error, `2` golden gate failure.
-- `crates/voice-wasm/`: WASM crate stub (browser `wasm-bindgen` / Web Worker integration follows in the next checkpoint).
+- `crates/voice-wasm/`: Browser `wasm-bindgen` bindings (`burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, async `into_data_async()` inference, incremental `push_*_shard` loading, `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader keyed by shared 12Hz codec SHA-256).
 - `patches/gemm-f16/`: Clean-room MIT `gemm-f16 0.19.0` shim delegating to `gemm-f32`, avoiding missing `#[target_feature(enable = "fp16")]` annotations in upstream `gemm-common 0.19.0` on aarch64 under Rust 1.99+ without requiring global `+fp16`.
-- `scripts/`: Clean-room MIT Python (`uv`) baseline and Golden Test fixture exporter.
+- `scripts/`: Clean-room MIT Python (`uv`) baseline, Golden Test fixture exporter, and zero-dependency `scripts/wasm-smoke/` browser E2E verification harness.
 
 ## Quantized Chunked Packaging (`schema_version = 2`)
 
@@ -66,13 +66,28 @@ cargo run --release -p voice-cli -- verify-golden \
   --backend cpu --strict --json
 ```
 
+## Browser WASM Build & Smoke Harness
+
+```bash
+cd tools/voice-clone/crates/voice-wasm
+wasm-pack build --target web --release
+
+# Serve the built pkg/, JS streaming loader, exported Q4 bundle, and reference clips locally
+python3 ../../scripts/wasm-smoke/server.py \
+  --model-dir /path/to/out-q4 \
+  --refs-dir /path/to/refs \
+  --out-dir /path/to/browser-out \
+  --port 8765
+```
+
+Open `http://127.0.0.1:8765/?backend=auto&storage=auto&lang=en&seed=42&autorun=1` (supports `backend=auto|webgpu|cpu`, `storage=auto|cache-api|indexeddb`, `clearCache=1`, `lang=en|ko`, `saveWav=out.wav`, and `suite=[...]` JSON arrays for same-origin cold-to-warm reload checks). `crates/voice-wasm/js/loader.js` streams one shard at a time into `push_codec_shard` / `push_lm_shard` and keys shared 12Hz codec chunks under `shared_codec_12hz.cache_namespace` (`836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`) for cross-model reuse with zero re-download.
+
 ## Build & Target Verification
 
 ```bash
 RUSTFLAGS="-D warnings" cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" cargo check -p voice-core --target wasm32-unknown-unknown
-RUSTFLAGS="-D warnings" cargo check -p voice-wasm --target wasm32-unknown-unknown
+cd crates/voice-wasm && wasm-pack build --target web --release
 ```
 
-Model weights, binary shards, `.wasm` outputs, and synthesized audio files are excluded by `.gitignore`. Only clone voices you own or have explicit permission to use.
+Model weights, binary shards, `pkg/`, `.wasm` outputs, and synthesized audio files are excluded by `.gitignore`. Only clone voices you own or have explicit permission to use.

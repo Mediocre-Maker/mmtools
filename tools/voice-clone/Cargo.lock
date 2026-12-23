@@ -6612,7 +6612,13 @@ dependencies = [
 name = "voice-wasm"
 version = "0.1.0"
 dependencies = [
+ "js-sys",
+ "serde",
+ "serde_json",
+ "sha2",
  "voice-core",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

@@ -827,6 +827,156 @@ impl M5Tts {
             silence_guard_triggered,
         })
     }
+
+    /// Run autoregressive generation asynchronously (safe for browser WebGPU where sync readback panics).
+    pub async fn generate_codes_async(
+        &self,
+        prompt_ids: &[i64],
+        ref_codes: &[[i64; M5_AUDIO_NUM_CODEBOOKS]],
+        cfg: &SamplingConfig,
+    ) -> Result<GenerationOutput> {
+        if prompt_ids.is_empty() {
+            return Err(VoiceError::InvalidArgument("prompt_ids is empty".to_string()));
+        }
+        if ref_codes.is_empty() {
+            return Err(VoiceError::InvalidArgument("ref_codes is empty".to_string()));
+        }
+        let mut rng = Xoshiro256StarStar::from_seed(cfg.seed);
+        let av = self.config.audio_vocab_size as i64;
+
+        let text_emb = self
+            .text_embeddings
+            .lookup_tensor_2d(prompt_ids, &self.device)?;
+        let audio_emb = self
+            .audio_embeddings
+            .embed_audio_sequence(ref_codes, av, &self.device)?;
+        let prefill_len = prompt_ids.len() + ref_codes.len();
+        let prefill = Tensor::cat(vec![text_emb, audio_emb], 0).reshape([1, prefill_len, 512]);
+
+        let mut bb_cache =
+            self.backbone
+                .new_cache_with_capacity(1, prefill_len + cfg.max_frames + 1, &self.device);
+        let mut dec_cache =
+            self.decoder
+                .new_cache_with_capacity(1, M5_AUDIO_NUM_CODEBOOKS + 2, &self.device);
+
+        let bb_out = self.backbone.forward(prefill, &mut bb_cache, &self.device);
+        let mut last_h = bb_out.narrow(1, prefill_len - 1, 1).reshape([1, 512]);
+
+        let mut frames_offset: Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]> = Vec::new();
+        let mut eos_hit = false;
+        let mut silence_guard_triggered = false;
+        let mut prev_c0: Option<i64> = None;
+        let mut repeat_c0_run = 0usize;
+
+        for step in 0..cfg.max_frames {
+            let mut c0_masked = self
+                .codebook0_head
+                .forward(last_h.clone())
+                .into_data_async()
+                .await
+                .map_err(|e| VoiceError::Safetensors(format!("c0 readout: {e:?}")))?
+                .try_to_vec::<f32>()
+                .map_err(|e| VoiceError::Safetensors(format!("c0 readout vec: {e:?}")))?;
+            if step < cfg.min_frames {
+                c0_masked[M5_EOS_TOKEN as usize] = -1e5;
+            }
+            let c0 = sample_logits(&c0_masked, cfg, &mut rng) as i64;
+
+            let c0_emb = self
+                .audio_embeddings
+                .embed_codebook_token(0, c0, av, &self.device)?;
+            let dec_stack = Tensor::cat(vec![last_h.clone(), c0_emb], 0).reshape([1, 2, 512]);
+            let dec_in = self.projection.forward(dec_stack);
+
+            dec_cache.reset();
+            let mut dec_h = self
+                .decoder
+                .forward(dec_in, &mut dec_cache, &self.device)
+                .narrow(1, 1, 1)
+                .reshape([1, 512]);
+
+            let mut frame = [0i64; M5_AUDIO_NUM_CODEBOOKS];
+            frame[0] = c0;
+
+            for (cb, slot) in frame
+                .iter_mut()
+                .enumerate()
+                .take(self.config.audio_num_codebooks)
+                .skip(1)
+            {
+                let mut masked_ci = dec_h
+                    .clone()
+                    .matmul(self.audio_heads[cb - 1].clone())
+                    .into_data_async()
+                    .await
+                    .map_err(|e| VoiceError::Safetensors(format!("depth readout: {e:?}")))?
+                    .try_to_vec::<f32>()
+                    .map_err(|e| VoiceError::Safetensors(format!("depth readout vec: {e:?}")))?;
+                masked_ci[M5_EOS_TOKEN as usize] = f32::NEG_INFINITY;
+                let ci = sample_logits(&masked_ci, cfg, &mut rng) as i64;
+                *slot = ci;
+                if cb < self.config.audio_num_codebooks - 1 {
+                    let ci_emb = self
+                        .projection
+                        .forward(
+                            self.audio_embeddings
+                                .embed_codebook_token(cb, ci, av, &self.device)?,
+                        )
+                        .reshape([1, 1, 512]);
+                    dec_h = self
+                        .decoder
+                        .forward(ci_emb, &mut dec_cache, &self.device)
+                        .reshape([1, 512]);
+                }
+            }
+
+            if c0 == M5_EOS_TOKEN {
+                eos_hit = true;
+                break;
+            }
+
+            if !cfg.greedy {
+                if let Some(limit) = cfg.max_silence_frames {
+                    if prev_c0 == Some(c0) {
+                        repeat_c0_run += 1;
+                    } else {
+                        prev_c0 = Some(c0);
+                        repeat_c0_run = 1;
+                    }
+                    if repeat_c0_run >= limit && frames_offset.len() >= cfg.min_frames {
+                        silence_guard_triggered = true;
+                        break;
+                    }
+                }
+            }
+
+            frames_offset.push(frame);
+            let next_emb = self
+                .audio_embeddings
+                .embed_audio_frame(&frame, av, &self.device)?
+                .reshape([1, 1, 512]);
+            last_h = self
+                .backbone
+                .forward(next_emb, &mut bb_cache, &self.device)
+                .reshape([1, 512]);
+        }
+
+        if frames_offset.is_empty() {
+            frames_offset.push([1i64; M5_AUDIO_NUM_CODEBOOKS]);
+        }
+        let codec_codes: Vec<[i64; M5_AUDIO_NUM_CODEBOOKS]> = frames_offset
+            .iter()
+            .map(|frame| frame.map(|tok| (tok - 1).clamp(0, 2047)))
+            .collect();
+
+        Ok(GenerationOutput {
+            codes_offset: frames_offset,
+            codec_codes,
+            eos_hit,
+            silence_guard_triggered,
+        })
+    }
 }
 
 /// Resolve language argument (`ko|en|auto` or full upstream tag) into the M5-TTS conditioning tag.

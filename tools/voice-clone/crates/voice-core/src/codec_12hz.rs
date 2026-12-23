@@ -131,21 +131,20 @@ impl NormalizedCodebook {
         })
     }
 
-    fn quantize_residual(&self, residual: &Tensor<2>, device: &Device) -> (Vec<i64>, Tensor<2>) {
-        let t = residual.dims()[0];
-        let r_norm_sq = residual.clone().square().sum_dim(1); // [T, 1]
-        let dots = residual.clone().matmul(self.embed_t.clone()); // [T, 2048]
-        let dists = r_norm_sq + self.norm_sq.clone() - dots * 2.0;
-        let idx_t = dists.argmin(1); // [T, 1]
-        let raw_idx = idx_t.to_data();
-        let indices: Vec<i64> = if let Ok(v) = raw_idx.clone().try_to_vec::<i64>() {
-            v
+    fn tensor_data_to_indices(raw_idx: TensorData) -> Result<Vec<i64>> {
+        if let Ok(v) = raw_idx.clone().try_to_vec::<i64>() {
+            Ok(v)
         } else if let Ok(v) = raw_idx.try_to_vec::<i32>() {
-            v.into_iter().map(|x| x as i64).collect()
+            Ok(v.into_iter().map(|x| x as i64).collect())
         } else {
-            panic!("unexpected argmin integer dtype");
-        };
+            Err(VoiceError::Safetensors(
+                "unexpected argmin integer dtype".to_string(),
+            ))
+        }
+    }
 
+    fn gather_quantized(&self, indices: &[i64], device: &Device) -> Tensor<2> {
+        let t = indices.len();
         let mut quantized = vec![0f32; t * CODEC_CODEBOOK_DIM];
         for (ti, &code) in indices.iter().enumerate() {
             let c = (code as usize).min(CODEC_CODEBOOK_SIZE - 1);
@@ -153,11 +152,36 @@ impl NormalizedCodebook {
             let dst = &mut quantized[ti * CODEC_CODEBOOK_DIM..(ti + 1) * CODEC_CODEBOOK_DIM];
             dst.copy_from_slice(src);
         }
-        let q_tensor = Tensor::from_data(
-            TensorData::new(quantized, [t, CODEC_CODEBOOK_DIM]),
-            device,
-        );
+        Tensor::from_data(TensorData::new(quantized, [t, CODEC_CODEBOOK_DIM]), device)
+    }
+
+    fn quantize_residual(&self, residual: &Tensor<2>, device: &Device) -> (Vec<i64>, Tensor<2>) {
+        let r_norm_sq = residual.clone().square().sum_dim(1); // [T, 1]
+        let dots = residual.clone().matmul(self.embed_t.clone()); // [T, 2048]
+        let dists = r_norm_sq + self.norm_sq.clone() - dots * 2.0;
+        let idx_t = dists.argmin(1); // [T, 1]
+        let indices = Self::tensor_data_to_indices(idx_t.to_data())
+            .expect("argmin integer dtype must be i64 or i32");
+        let q_tensor = self.gather_quantized(&indices, device);
         (indices, q_tensor)
+    }
+
+    async fn quantize_residual_async(
+        &self,
+        residual: &Tensor<2>,
+        device: &Device,
+    ) -> Result<(Vec<i64>, Tensor<2>)> {
+        let r_norm_sq = residual.clone().square().sum_dim(1); // [T, 1]
+        let dots = residual.clone().matmul(self.embed_t.clone()); // [T, 2048]
+        let dists = r_norm_sq + self.norm_sq.clone() - dots * 2.0;
+        let idx_t = dists.argmin(1); // [T, 1]
+        let raw_idx = idx_t
+            .into_data_async()
+            .await
+            .map_err(|e| VoiceError::Safetensors(format!("argmin readout: {e:?}")))?;
+        let indices = Self::tensor_data_to_indices(raw_idx)?;
+        let q_tensor = self.gather_quantized(&indices, device);
+        Ok((indices, q_tensor))
     }
 }
 
@@ -515,7 +539,7 @@ impl CodecEncoder {
         m
     }
 
-    fn encode(&self, wav_24k: &[f32], device: &Device) -> Result<EncodeOutput> {
+    fn forward_latent(&self, wav_24k: &[f32], device: &Device) -> Result<(Tensor<3>, usize)> {
         if wav_24k.is_empty() {
             return Err(VoiceError::Audio("cannot encode empty waveform".to_string()));
         }
@@ -541,17 +565,32 @@ impl CodecEncoder {
         for layer in &self.transformer {
             seq = layer.forward(seq, &cos, &sin, mask.as_ref());
         }
+        drop(cos);
+        drop(sin);
+        drop(mask);
         let mut lat = self.downsample.forward(seq.swap_dims(1, 2));
         let raw_frames = lat.dims()[2];
         let num_frames = expected_frames.min(raw_frames);
         if raw_frames > num_frames {
             lat = lat.narrow(2, 0, num_frames);
         }
+        Ok((lat, num_frames))
+    }
 
-        let pre_quantizer_latent = lat
-            .to_data()
-            .try_to_vec::<f32>()
-            .map_err(|e| VoiceError::Safetensors(format!("latent readout: {e:?}")))?;
+    fn encode(
+        &self,
+        wav_24k: &[f32],
+        device: &Device,
+        capture_latent: bool,
+    ) -> Result<EncodeOutput> {
+        let (lat, num_frames) = self.forward_latent(wav_24k, device)?;
+        let pre_quantizer_latent = if capture_latent {
+            lat.to_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| VoiceError::Safetensors(format!("latent readout: {e:?}")))?
+        } else {
+            Vec::new()
+        };
 
         let sem_res = self
             .sem_in_proj
@@ -587,6 +626,46 @@ impl CodecEncoder {
             pre_quantizer_latent,
             num_frames,
         })
+    }
+
+    async fn encode_async(
+        &self,
+        wav_24k: &[f32],
+        device: &Device,
+    ) -> Result<Vec<[i64; CODEC_NUM_QUANTIZERS]>> {
+        let (lat, num_frames) = self.forward_latent(wav_24k, device)?;
+
+        let sem_res = self
+            .sem_in_proj
+            .forward(lat.clone())
+            .swap_dims(1, 2)
+            .reshape([num_frames, CODEC_CODEBOOK_DIM]);
+        let (sem_idx, _) = self.sem_codebooks[0]
+            .quantize_residual_async(&sem_res, device)
+            .await?;
+
+        let mut aco_res = self
+            .aco_in_proj
+            .forward(lat)
+            .swap_dims(1, 2)
+            .reshape([num_frames, CODEC_CODEBOOK_DIM]);
+        let mut aco_indices: Vec<Vec<i64>> = Vec::with_capacity(self.aco_codebooks.len());
+        for cb in &self.aco_codebooks {
+            let (idx, q) = cb.quantize_residual_async(&aco_res, device).await?;
+            aco_res = aco_res - q;
+            aco_indices.push(idx);
+        }
+
+        let mut codes = Vec::with_capacity(num_frames);
+        for t in 0..num_frames {
+            let mut row = [0i64; CODEC_NUM_QUANTIZERS];
+            row[0] = sem_idx[t];
+            for (q_idx, list) in aco_indices.iter().enumerate() {
+                row[q_idx + 1] = list[t];
+            }
+            codes.push(row);
+        }
+        Ok(codes)
     }
 }
 
@@ -1163,22 +1242,7 @@ impl CodecDecoder {
         self.first_out_proj.forward(first_t) + self.rest_out_proj.forward(rest_t)
     }
 
-    fn decode_segment(
-        &self,
-        codes: &[[i64; CODEC_NUM_QUANTIZERS]],
-        device: &Device,
-        capture_quant: bool,
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let quant = self.dequantize(codes, device);
-        let quant_vec = if capture_quant {
-            quant
-                .to_data()
-                .try_to_vec::<f32>()
-                .map_err(|e| VoiceError::Safetensors(format!("quant readout: {e:?}")))?
-        } else {
-            Vec::new()
-        };
-
+    fn forward_decode_tensor(&self, quant: Tensor<3>, device: &Device) -> Tensor<3> {
         let mut h = self.pre_conv.forward(quant);
         let mut seq = self.pre_input_proj.forward(h.swap_dims(1, 2));
         let t_dec = seq.dims()[1];
@@ -1196,6 +1260,9 @@ impl CodecDecoder {
         for layer in &self.pre_transformer {
             seq = layer.forward(seq, &cos, &sin, mask.as_ref());
         }
+        drop(cos);
+        drop(sin);
+        drop(mask);
         h = self
             .pre_output_proj
             .forward(self.pre_norm.forward(seq))
@@ -1208,13 +1275,46 @@ impl CodecDecoder {
         for blk in &self.dec_blocks {
             h = blk.forward(h);
         }
-        h = self.dec_final_conv.forward(self.dec_final_act.forward(h));
+        self.dec_final_conv.forward(self.dec_final_act.forward(h))
+    }
+
+    fn decode_segment(
+        &self,
+        codes: &[[i64; CODEC_NUM_QUANTIZERS]],
+        device: &Device,
+        capture_quant: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let quant = self.dequantize(codes, device);
+        let quant_vec = if capture_quant {
+            quant
+                .to_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| VoiceError::Safetensors(format!("quant readout: {e:?}")))?
+        } else {
+            Vec::new()
+        };
+        let h = self.forward_decode_tensor(quant, device);
         let wav = h
             .clamp(-1.0, 1.0)
             .to_data()
             .try_to_vec::<f32>()
             .map_err(|e| VoiceError::Safetensors(format!("wav readout: {e:?}")))?;
         Ok((wav, quant_vec))
+    }
+
+    async fn decode_segment_async(
+        &self,
+        codes: &[[i64; CODEC_NUM_QUANTIZERS]],
+        device: &Device,
+    ) -> Result<Vec<f32>> {
+        let quant = self.dequantize(codes, device);
+        let h = self.forward_decode_tensor(quant, device);
+        h.clamp(-1.0, 1.0)
+            .into_data_async()
+            .await
+            .map_err(|e| VoiceError::Safetensors(format!("wav readout: {e:?}")))?
+            .try_to_vec::<f32>()
+            .map_err(|e| VoiceError::Safetensors(format!("wav readout vec: {e:?}")))
     }
 }
 
@@ -1311,17 +1411,58 @@ impl Codec12Hz {
 
     /// Encode mono 24 kHz audio into 12.5 Hz 16-codebook tokens.
     pub fn encode(&self, wav_24k: &[f32]) -> Result<Vec<[i64; CODEC_NUM_QUANTIZERS]>> {
-        Ok(self.encode_with_latent(wav_24k)?.codes)
+        Ok(self.encoder.encode(wav_24k, &self.device, false)?.codes)
+    }
+
+    /// Encode mono 24 kHz audio asynchronously (safe for browser WebGPU where sync readback panics).
+    pub async fn encode_async(&self, wav_24k: &[f32]) -> Result<Vec<[i64; CODEC_NUM_QUANTIZERS]>> {
+        self.encoder.encode_async(wav_24k, &self.device).await
     }
 
     /// Encode mono 24 kHz audio and return both tokens and pre-quantizer latent `[1, 512, T]`.
     pub fn encode_with_latent(&self, wav_24k: &[f32]) -> Result<EncodeOutput> {
-        self.encoder.encode(wav_24k, &self.device)
+        self.encoder.encode(wav_24k, &self.device, true)
     }
 
     /// Decode 16-codebook tokens (`[T][16]`) to mono 24 kHz audio using chunked causal context.
     pub fn decode(&self, codes: &[[i64; CODEC_NUM_QUANTIZERS]]) -> Result<Vec<f32>> {
         Ok(self.decode_with_latent(codes, false)?.waveform)
+    }
+
+    /// Decode 16-codebook tokens asynchronously (safe for browser WebGPU where sync readback panics).
+    pub async fn decode_async(&self, codes: &[[i64; CODEC_NUM_QUANTIZERS]]) -> Result<Vec<f32>> {
+        if codes.is_empty() {
+            return Err(VoiceError::Audio(
+                "cannot decode empty code sequence".to_string(),
+            ));
+        }
+        let num_frames = codes.len();
+        let target_samples = num_frames * CODEC_HOP_LENGTH;
+        let chunk_size = 300usize;
+        let left_context = 25usize;
+        let mut waveform = Vec::with_capacity(target_samples);
+        let mut start = 0usize;
+        while start < num_frames {
+            let end = (start + chunk_size).min(num_frames);
+            let ctx = if start > left_context {
+                left_context
+            } else {
+                start
+            };
+            let chunk_wav = self
+                .decoder
+                .decode_segment_async(&codes[start - ctx..end], &self.device)
+                .await?;
+            let skip = ctx * CODEC_HOP_LENGTH;
+            if skip < chunk_wav.len() {
+                waveform.extend_from_slice(&chunk_wav[skip..]);
+            }
+            start = end;
+        }
+        if waveform.len() > target_samples {
+            waveform.truncate(target_samples);
+        }
+        Ok(waveform)
     }
 
     /// Decode 16-codebook tokens using chunked causal decoding (`chunk_size = 300`, `left_context = 25`).
