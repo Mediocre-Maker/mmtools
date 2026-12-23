@@ -1,0 +1,32 @@
+[project]
+name = "voice-clone-m5-baseline"
+version = "0.1.0"
+description = "Clean-room MIT Python (uv) baseline, benchmark, and golden fixture exporter for M5-TTS-50M-VoiceClone"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "torch>=2.6.0",
+    "transformers==4.57.3",
+    "qwen-tts==0.1.1",
+    "safetensors>=0.4.5",
+    "tokenizers>=0.20.0",
+    "huggingface-hub>=0.26.0",
+    "soundfile>=0.12.1",
+    "scipy>=1.13.0",
+    "numpy>=1.26.0",
+    "pyarrow>=17.0.0",
+]
+
+[tool.uv]
+# Prune unused qwen-tts UI/CLI/audio-stack transitive dependencies (gradio,
+# librosa/soxr [LGPL-2.1+], sox, onnxruntime, accelerate, einops) so the
+# resolved environment stays minimal and strictly permissive.
+override-dependencies = [
+    "gradio ; sys_platform == 'none'",
+    "librosa ; sys_platform == 'none'",
+    "sox ; sys_platform == 'none'",
+    "onnxruntime ; sys_platform == 'none'",
+    "accelerate ; sys_platform == 'none'",
+    "einops ; sys_platform == 'none'",
+]

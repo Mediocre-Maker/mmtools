@@ -1,0 +1,31 @@
+# Model weights and serialized checkpoints
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.mpk
+
+# Audio files and large tensor fixtures
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.npy
+*.npz
+
+# Python / uv caches and virtual environments
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.uv-cache/
+
+# Rust build artifacts and local outputs/caches
+target/
+outputs/
+samples/
+fixtures/
+cache/
+.hf-cache/
