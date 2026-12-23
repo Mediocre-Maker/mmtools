@@ -1,15 +1,21 @@
 import type {
   LoadStats,
+  ManifestSummary,
+  ModelEndpoint,
   SynthOptions,
   SynthProgressEvent,
   SynthTelemetry,
 } from "./types.ts";
 
 export const SHARED_CODEC_12HZ_SHA256: string;
+export const DEFAULT_PRIMARY_MODEL_URL: string;
+export const DEFAULT_MIRROR_MODEL_URL: string;
+export const DEFAULT_FETCH_TIMEOUT_MS: number;
 
 export interface LoadedBundleHandle {
   engine: unknown;
   runtimeInfo: Record<string, unknown>;
+  manifestSummary: ManifestSummary;
   loadStats: LoadStats;
 }
 
@@ -19,14 +25,40 @@ export interface RawLoadProgress {
   shardIndex?: number;
   shardsLoaded?: number;
   totalShards?: number;
+  overallShardsLoaded?: number;
+  overallTotalShards?: number;
+  downloadedBytes?: number;
+  cachedBytes?: number;
+  totalBytes?: number;
   fromCache?: boolean;
+  source?: string;
+  failoverCount?: number;
   wasmMemoryBytes?: number;
 }
 
+export function sha256HexBytes(bytes: Uint8Array | ArrayBuffer): Promise<string>;
+export function shouldFailoverStatus(status: number): boolean;
+export function normalizeModelEndpoints(opts: {
+  modelBaseUrls?: Array<string | Partial<ModelEndpoint>>;
+  modelBaseUrl?: string | Array<string | Partial<ModelEndpoint>>;
+  modelMirrorUrl?: string;
+}): ModelEndpoint[];
+export function fetchJsonWithFailover<T = unknown>(
+  endpoints: string | ModelEndpoint[],
+  relPath: string,
+  opts?: {
+    fetchTimeoutMs?: number;
+    kind?: "manifest" | "config" | "shard";
+    validateJson?: (json: unknown) => string | null;
+  }
+): Promise<{ text: string; json: T; endpoint: ModelEndpoint }>;
 export function clearVoiceCloneCache(mode?: string): Promise<void>;
 export function loadVoiceCloneBundle(opts: {
   wasmModule: unknown;
-  modelBaseUrl: string;
+  modelBaseUrl?: string | string[];
+  modelMirrorUrl?: string;
+  modelBaseUrls?: Array<string | Partial<ModelEndpoint>>;
+  fetchTimeoutMs?: number;
   backend?: string;
   storage?: string;
   clearCache?: boolean;

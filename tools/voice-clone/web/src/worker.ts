@@ -1,6 +1,5 @@
 import init, * as voiceWasm from "../../crates/voice-wasm/pkg/voice_wasm.js";
 import {
-  SHARED_CODEC_12HZ_SHA256,
   clearVoiceCloneCache,
   isSynthesisCancelled,
   loadVoiceCloneBundle,
@@ -8,22 +7,7 @@ import {
   synthesizeWithTelemetry,
   type LoadedBundleHandle,
 } from "voice-clone-loader";
-import type {
-  ManifestSummary,
-  SynthProgressEvent,
-  WorkerRequest,
-  WorkerResponse,
-} from "./types.ts";
-
-interface ManifestShard {
-  index: number;
-  bytes: number;
-}
-
-interface PackageManifestJson {
-  dtype?: string;
-  shards?: ManifestShard[];
-}
+import type { SynthProgressEvent, WorkerRequest, WorkerResponse } from "./types.ts";
 
 let wasmInitialized = false;
 let activeLoaded: LoadedBundleHandle | null = null;
@@ -42,14 +26,6 @@ async function ensureWasm(wasmUrl: string): Promise<void> {
   }
   await init({ module_or_path: wasmUrl });
   wasmInitialized = true;
-}
-
-async function fetchManifestMeta(url: string): Promise<PackageManifestJson> {
-  const resp = await fetch(url, { cache: "no-store" });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status} fetching ${url}`);
-  }
-  return (await resp.json()) as PackageManifestJson;
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
@@ -87,68 +63,31 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         }
         activeLoaded = null;
       }
-      const base = msg.bundleUrl.endsWith("/") ? msg.bundleUrl : `${msg.bundleUrl}/`;
-
-      const [codecManifest, lmManifest] = await Promise.all([
-        fetchManifestMeta(`${base}codec/manifest.json`),
-        fetchManifestMeta(`${base}lm/manifest.json`),
-      ]);
-      const codecShards = codecManifest.shards ?? [];
-      const lmShards = lmManifest.shards ?? [];
-      const codecSizes = new Map(codecShards.map((s) => [s.index, s.bytes]));
-      const lmSizes = new Map(lmShards.map((s) => [s.index, s.bytes]));
-      const totalBytes =
-        codecShards.reduce((sum, s) => sum + s.bytes, 0) +
-        lmShards.reduce((sum, s) => sum + s.bytes, 0);
-      const overallTotalShards = codecShards.length + lmShards.length;
-
-      let overallShardsLoaded = 0;
-      let downloadedBytes = 0;
-      let cachedBytes = 0;
 
       const loaded = await loadVoiceCloneBundle({
         wasmModule: voiceWasm,
-        modelBaseUrl: base,
+        modelBaseUrls: msg.modelBaseUrls,
+        fetchTimeoutMs: msg.fetchTimeoutMs,
         backend: msg.backend,
         storage: msg.storage,
         clearCache: msg.clearCache,
         onProgress: (p) => {
-          if (p.stage === "init") {
-            post({
-              type: "load_progress",
-              progress: {
-                stage: "init",
-                backend: p.backend,
-                overallShardsLoaded,
-                overallTotalShards,
-                downloadedBytes,
-                cachedBytes,
-                totalBytes,
-              },
-            });
-            return;
-          }
-          overallShardsLoaded += 1;
-          const sizeMap = p.stage === "codec" ? codecSizes : lmSizes;
-          const shardBytes = typeof p.shardIndex === "number" ? (sizeMap.get(p.shardIndex) ?? 0) : 0;
-          if (p.fromCache) {
-            cachedBytes += shardBytes;
-          } else {
-            downloadedBytes += shardBytes;
-          }
           post({
             type: "load_progress",
             progress: {
               stage: p.stage,
+              backend: p.backend,
               shardIndex: p.shardIndex,
               shardsLoaded: p.shardsLoaded,
               totalShards: p.totalShards,
-              overallShardsLoaded,
-              overallTotalShards,
-              downloadedBytes,
-              cachedBytes,
-              totalBytes,
+              overallShardsLoaded: p.overallShardsLoaded ?? 0,
+              overallTotalShards: p.overallTotalShards ?? 0,
+              downloadedBytes: p.downloadedBytes ?? 0,
+              cachedBytes: p.cachedBytes ?? 0,
+              totalBytes: p.totalBytes ?? 0,
               fromCache: p.fromCache,
+              source: p.source,
+              failoverCount: p.failoverCount,
               wasmMemoryBytes: p.wasmMemoryBytes,
             },
           });
@@ -156,18 +95,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       });
 
       activeLoaded = loaded;
-      const manifestSummary: ManifestSummary = {
-        dtype: lmManifest.dtype || "q4",
-        totalBytes,
-        totalShards: overallTotalShards,
-        codecShards: codecShards.length,
-        lmShards: lmShards.length,
-        sharedCodecSha256: SHARED_CODEC_12HZ_SHA256,
-      };
       post({
         type: "bundle_loaded",
         loadStats: loaded.loadStats,
-        manifestSummary,
+        manifestSummary: loaded.manifestSummary,
       });
     } catch (err) {
       post({

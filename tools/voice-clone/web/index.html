@@ -33,15 +33,43 @@
         </div>
       </header>
 
+      <section class="card quick-try-card" aria-labelledby="quick-try-title">
+        <div class="quick-try-head">
+          <div class="quick-try-copy">
+            <h2 id="quick-try-title">Instant Demo (No Microphone Needed)</h2>
+            <p id="quick-try-desc" class="muted">
+              Clone a built-in CC-BY-4.0 English or Korean clip and synthesize immediately.
+            </p>
+          </div>
+          <div class="quick-try-controls">
+            <div class="sample-selector" role="group" aria-label="Built-in sample voice">
+              <button id="quick-sample-en-btn" class="lang-btn active" type="button" data-sample-lang="en">
+                EN Sample Voice (3.9s)
+              </button>
+              <button id="quick-sample-ko-btn" class="lang-btn" type="button" data-sample-lang="ko">
+                KO Sample Voice (4.7s)
+              </button>
+            </div>
+            <button id="try-sample-btn" class="btn btn-cta btn-lg" type="button">
+              Try with Sample Voice (No Mic Needed)
+            </button>
+          </div>
+        </div>
+        <p id="load-privacy-note" class="privacy-note">
+          ~261 MiB one-time download · cached in your browser · 100% local, your voice is never uploaded
+        </p>
+      </section>
+
       <section class="card model-panel" aria-labelledby="model-section-title">
         <div class="section-head">
           <div>
             <h2 id="model-section-title">Model &amp; Runtime</h2>
             <p id="model-section-desc" class="muted">
-              Stream SHA-256 content-addressed shards once and reuse the shared 12Hz codec across models.
+              Stream SHA-256 verified shards once with automatic R2 -&gt; Hugging Face failover and shared 12Hz codec reuse.
             </p>
           </div>
           <div id="cache-badges" class="badge-row">
+            <span id="shard-source-badge" class="pill pill-neutral">Source: Not loaded</span>
             <span id="cache-hit-badge" class="pill pill-neutral">Cache: Not loaded</span>
             <span id="shared-codec-badge" class="pill pill-neutral">12Hz Codec: Pending</span>
           </div>
@@ -94,20 +122,10 @@
         </div>
 
         <div class="loader-controls">
-          <div class="field field-grow">
-            <label id="model-base-label" for="model-base-input">Manifest Base URL</label>
-            <input
-              id="model-base-input"
-              class="text-input"
-              type="text"
-              spellcheck="false"
-              placeholder="./model"
-            />
-          </div>
           <div class="field">
             <label id="backend-select-label" for="backend-select">Backend</label>
             <select id="backend-select" class="select-input">
-              <option value="auto">Auto (WebGPU -> CPU)</option>
+              <option value="auto">Auto (WebGPU -&gt; CPU)</option>
               <option value="webgpu">WebGPU</option>
               <option value="cpu">CPU (WASM)</option>
             </select>
@@ -115,7 +133,7 @@
           <div class="field">
             <label id="storage-select-label" for="storage-select">Cache Store</label>
             <select id="storage-select" class="select-input">
-              <option value="auto">Auto (Cache API -> IDB)</option>
+              <option value="auto">Auto (Cache API -&gt; IDB)</option>
               <option value="cache-api">Cache API</option>
               <option value="indexeddb">IndexedDB</option>
             </select>
@@ -128,7 +146,41 @@
               Clear Cache
             </button>
           </div>
+          <p id="loader-privacy-copy" class="privacy-inline muted">
+            ~261 MiB one-time download · cached in your browser · 100% local, your voice is never uploaded
+          </p>
         </div>
+
+        <details class="collapsible settings-details" id="endpoint-settings-details">
+          <summary id="endpoint-settings-summary">Endpoint &amp; Failover Settings (R2 + Hugging Face)</summary>
+          <div class="endpoint-grid">
+            <div class="field">
+              <label id="model-base-label" for="model-base-input">Primary Base URL (Cloudflare R2)</label>
+              <input
+                id="model-base-input"
+                class="text-input mono"
+                type="text"
+                spellcheck="false"
+                placeholder="https://models.mediocremaker.org/voice-clone"
+              />
+            </div>
+            <div class="field">
+              <label id="model-mirror-label" for="model-mirror-input">Mirror Fallback URL (Hugging Face Hub)</label>
+              <input
+                id="model-mirror-input"
+                class="text-input mono"
+                type="text"
+                spellcheck="false"
+                placeholder="Leave empty to disable mirror failover"
+              />
+            </div>
+            <div class="endpoint-actions">
+              <button id="reset-endpoints-btn" class="btn btn-secondary" type="button">
+                Reset to Defaults
+              </button>
+            </div>
+          </div>
+        </details>
 
         <div class="progress-panel">
           <div class="progress-meta">
@@ -205,7 +257,7 @@
               <span id="ref-duration-label" class="mono muted">No audio loaded</span>
             </div>
             <div class="canvas-wrap">
-              <canvas id="ref-waveform-canvas" height="92"></canvas>
+              <canvas id="ref-waveform-canvas" height="88"></canvas>
             </div>
             <div class="trim-controls">
               <label class="checkbox-label">
@@ -344,7 +396,7 @@
                 <span id="out-duration-label" class="mono muted">—</span>
               </div>
               <div class="canvas-wrap">
-                <canvas id="out-waveform-canvas" height="76"></canvas>
+                <canvas id="out-waveform-canvas" height="72"></canvas>
               </div>
               <audio id="out-audio" class="audio-player" controls preload="metadata"></audio>
             </div>
@@ -353,6 +405,18 @@
               <div class="metric-tile">
                 <dt id="t-label-backend">Backend</dt>
                 <dd id="t-backend" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-source">Shard Source</dt>
+                <dd id="t-source" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-breakdown">Source Breakdown</dt>
+                <dd id="t-breakdown" class="mono">—</dd>
+              </div>
+              <div class="metric-tile">
+                <dt id="t-label-failovers">Failovers</dt>
+                <dd id="t-failovers" class="mono">—</dd>
               </div>
               <div class="metric-tile">
                 <dt id="t-label-load">Load</dt>

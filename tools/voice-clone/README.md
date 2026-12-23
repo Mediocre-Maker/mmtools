@@ -106,11 +106,19 @@ cargo run --release -p voice-cli -- prep \
 cd web
 npm ci
 VITE_MODEL_BASE_URL=http://127.0.0.1:8080/model npm run dev
-# Or produce a self-contained static bundle in web/dist/
-VITE_MODEL_BASE_URL=./model npm run build
+# Or produce a production static bundle in web/dist/ (R2 primary + HF mirror failover)
+VITE_MODEL_BASE_URL=https://models.mediocremaker.org/voice-clone \
+VITE_MODEL_MIRROR_URL=https://huggingface.co/Mediocre-Maker/voice-clone-weights/resolve/main \
+npm run build
 ```
 
-Useful URL query overrides: `?modelBase=<url>`, `?variant=q4|q8|f16`, `?backend=auto|webgpu|cpu`, `?storage=auto|cache-api|indexeddb`, `?lang=en|ko`, `?sampleRefUrl=<url>&sampleTranscript=<text>`, and `?targetText=<text>`.
+Useful URL query overrides: `?modelBase=<url>`, `?modelMirror=<url>` (pass empty `?modelMirror=` to disable mirror failover), `?fetchTimeoutMs=<ms>`, `?variant=q4|q8|f16`, `?backend=auto|webgpu|cpu`, `?storage=auto|cache-api|indexeddb`, `?lang=en|ko`, `?sampleRefUrl=<url>&sampleTranscript=<text>`, and `?targetText=<text>`.
+
+### Instant Sample Voice & Failover Publishing
+
+- **One-click sample UX**: Bundles trimmed CC-BY-4.0 English (`3.92 s`) and Korean (`4.68 s`) reference clips under `web/public/samples/` powering **"Try with Sample Voice (No Mic Needed)"** without microphone permissions. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for full attribution, transcripts, and SHA-256 digests.
+- **R2 + Hugging Face failover**: `crates/voice-wasm/js/loader.js` automatically fails over from Primary (Cloudflare R2) to Mirror (Hugging Face Hub) on network errors, `AbortController` timeouts (`15 s` default), HTTP `403`/`408`/`429`/`5xx`, invalid manifests, or SHA-256 mismatches, while caching strictly by content hash. Both URLs can be overridden or reset to defaults inside the UI's Endpoint & Failover Settings drawer.
+- **Secret-free publishing & ops guide**: Use `scripts/publish_r2.py`, `scripts/publish_hf.py` (both support credential-free `--dry-run`), and `scripts/r2-cors.json` as documented in [DEPLOYMENT.md](./DEPLOYMENT.md).
 
 ## Build & Target Verification
 

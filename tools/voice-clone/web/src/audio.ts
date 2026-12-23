@@ -330,9 +330,13 @@ function prepareCanvas(canvas: HTMLCanvasElement): {
   width: number;
   height: number;
 } | null {
+  if (!canvas.dataset.logicalHeight) {
+    canvas.dataset.logicalHeight = canvas.getAttribute("height") || "88";
+  }
   const rect = canvas.getBoundingClientRect();
   const cssW = Math.max(240, Math.round(rect.width || canvas.parentElement?.clientWidth || 600));
-  const cssH = Math.max(72, Math.round(Number(canvas.getAttribute("height")) || rect.height || 120));
+  const cssH = Math.max(72, Math.round(Number(canvas.dataset.logicalHeight) || 88));
+  canvas.style.height = `${cssH}px`;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
     canvas.width = Math.round(cssW * dpr);

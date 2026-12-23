@@ -2,6 +2,24 @@ export type UiLang = "en" | "ko";
 export type BackendOption = "auto" | "webgpu" | "cpu";
 export type StorageOption = "auto" | "cache-api" | "indexeddb";
 export type ModelVariantId = "q4" | "q8" | "f16";
+export type ShardSourceLabel =
+  | "Primary (R2)"
+  | "Mirror (HF)"
+  | "Browser Cache"
+  | "Primary (R2) + Mirror (HF)";
+
+export interface ModelEndpoint {
+  id: string;
+  label: string;
+  url: string;
+}
+
+export interface FailoverEvent {
+  kind: "manifest" | "config" | "shard";
+  relPath: string;
+  from: string;
+  reason: string;
+}
 
 export interface LoadStats {
   backend: string;
@@ -27,6 +45,18 @@ export interface LoadStats {
   codecMaxTensorBufferBytes: number;
   lmMaxTensorBufferBytes: number;
   lmHostEmbeddingBytes: number;
+  shardSource: ShardSourceLabel;
+  manifestSource: "Primary (R2)" | "Mirror (HF)";
+  primaryShardHits: number;
+  mirrorShardHits: number;
+  failoverCount: number;
+  manifestFailovers: number;
+  shardFailovers: number;
+  sha256VerifiedShards: number;
+  sha256Failures: number;
+  failoverEvents: FailoverEvent[];
+  configuredEndpoints: ModelEndpoint[];
+  fetchTimeoutMs: number;
 }
 
 export interface SynthOptions {
@@ -97,6 +127,8 @@ export interface LoadProgressEvent {
   cachedBytes: number;
   totalBytes: number;
   fromCache?: boolean;
+  source?: string;
+  failoverCount?: number;
   wasmMemoryBytes?: number;
 }
 
@@ -113,7 +145,8 @@ export type WorkerRequest =
   | {
       type: "load_bundle";
       wasmUrl: string;
-      bundleUrl: string;
+      modelBaseUrls: string[];
+      fetchTimeoutMs?: number;
       backend: BackendOption;
       storage: StorageOption;
       clearCache: boolean;

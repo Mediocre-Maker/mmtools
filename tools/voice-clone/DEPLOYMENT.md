@@ -1,0 +1,119 @@
+# Deployment Guide (`voice-clone`)
+
+This guide covers hosting the quantized `M5-TTS-50M-VoiceClone` model bundle on **Cloudflare R2** (primary) with **Hugging Face Hub** (automatic failover mirror) and building the static web bundle (`web/dist/`).
+
+## Architecture Overview
+
+- **Static Web Bundle (`web/dist/`)**: Self-contained Vite + TypeScript + WebAssembly app (`base: './'`, ~27–28 MiB raw). Runs cleanly both standalone and inside an embedded iframe.
+- **Primary Model Host (Cloudflare R2)**: Bucket `mm-models` served at `https://models.mediocremaker.org/voice-clone` (zero egress fees, immutable 1-year caching on content-addressed shards).
+- **Mirror Fallback Host (Hugging Face Hub)**: Public repository `Mediocre-Maker/voice-clone-weights` served at `https://huggingface.co/Mediocre-Maker/voice-clone-weights/resolve/main`.
+- **Automatic Client Failover (`crates/voice-wasm/js/loader.js`)**: Fails over automatically from Primary to Mirror on network/CORS errors, request timeout (`15 s` default), HTTP `403`/`408`/`429`/`5xx`, invalid manifest JSON, or SHA-256 mismatch on any manifest or shard. All shards are verified against their SHA-256 hash and cached strictly by content hash (never by origin URL) so failover never duplicates the shared 12Hz codec.
+
+## 1. Export Reproducible `q4` Weights
+
+```bash
+cd tools/voice-clone
+cargo run --release -p voice-cli -- prep \
+  --model-dir /path/to/M5-TTS-50M-VoiceClone \
+  --codec-dir /path/to/M5-TTS-Audio-Tokenizer \
+  --out-dir /path/to/out-q4 \
+  --dtype q4 \
+  --group-size 32 \
+  --json
+```
+
+Expected output: `manifest.json`, `codec/` (`6` shards + `manifest.json` + `config.json`), and `lm/` (`5` shards + `manifest.json` + `config.json` + `conditioning.json` + `tokenizer/tokenizer.json`), ~`261 MiB` total shards.
+
+## 2. Configure Cloudflare R2 (`mm-models`)
+
+1. Create bucket `mm-models` in Cloudflare R2.
+2. Under **Settings → Public access → Custom Domains**, connect `models.mediocremaker.org` (proxied through Cloudflare DNS so WAF and rate limiting apply).
+3. Apply CORS from [`scripts/r2-cors.json`](./scripts/r2-cors.json):
+   - **Dashboard**: **Settings → CORS Policy → JSON**, paste the contents of `scripts/r2-cors.json`.
+   - **Script**: pass `--cors-file tools/voice-clone/scripts/r2-cors.json` to `scripts/publish_r2.py` during live upload.
+   - **Wrangler CLI**: Wrangler expects a `{"rules": [{"allowed": {"origins": [...], "methods": [...], "headers": [...]}, "exposeHeaders": [...], "maxAgeSeconds": 86400}]}` wrapper around the same policy values.
+   - **Additional embed origins**: `scripts/r2-cors.json` allows `https://mediocremaker.org`, `https://*.mediocremaker.org`, `http://localhost:*`, and `http://127.0.0.1:*`. If embedding the demo from a domain outside `*.mediocremaker.org`, add that exact `<PUBLIC_PLAY_ORIGIN>` to `AllowedOrigins` before applying.
+
+## 3. Recommended Cloudflare WAF & Rate-Limiting Rules
+
+1. **Hotlink / Origin Protection** (Custom WAF rule on `models.mediocremaker.org`):
+   - Match requests to `/voice-clone/*` where `http.request.headers["origin"]` is present and does not match `https://mediocremaker.org`, `https://*.mediocremaker.org`, or your approved `<PUBLIC_PLAY_ORIGIN>` (and optionally allow empty `origin` only if direct curl/verification traffic is desired).
+   - Action: `Block` (`HTTP 403`). Legitimate browsers from approved origins pass; blocked origins cleanly receive `403`.
+2. **Rate Limiting** (Cloudflare WAF Rate Limiting rule on `models.mediocremaker.org`):
+   - Example threshold: `60 requests / 10 seconds` per IP on `/voice-clone/*` (generous for cold loads of 11 shards + 5 metadata files while bounding abusive scraping).
+   - Action: `Block` (`HTTP 429`). Any legitimate visitor hitting transient `429` or `5xx` automatically fails over to Hugging Face Hub.
+3. **Edge Cache Rule**:
+   - Respect origin `Cache-Control` headers so immutable shards (`public, max-age=31536000, immutable`) stay cached at the edge while manifests (`public, max-age=300`) refresh promptly.
+
+## 4. Upload to Cloudflare R2 (Primary)
+
+Always run `--dry-run` first (zero credentials, zero third-party packages required):
+
+```bash
+python3 tools/voice-clone/scripts/publish_r2.py \
+  --dry-run \
+  --weights-dir /path/to/out-q4 \
+  --cors-file tools/voice-clone/scripts/r2-cors.json
+```
+
+When ready to publish live (requires `boto3` and environment variables; never commit secrets):
+
+```bash
+export R2_ACCOUNT_ID="<cloudflare-account-id>"
+export R2_ACCESS_KEY_ID="<r2-access-key-id>"
+export R2_SECRET_ACCESS_KEY="<r2-secret-access-key>"
+export R2_BUCKET="mm-models"
+export R2_PREFIX="voice-clone"
+
+python3 tools/voice-clone/scripts/publish_r2.py \
+  --weights-dir /path/to/out-q4 \
+  --cors-file tools/voice-clone/scripts/r2-cors.json
+```
+
+Immutable shards (`codec/shards/*.bin`, `lm/shards/*.bin`) are uploaded first with `Cache-Control: public, max-age=31536000, immutable`, followed by companion configs and manifests with `Cache-Control: public, max-age=300`.
+
+## 5. Mirror to Hugging Face Hub (Fallback)
+
+Always run `--dry-run` first (zero credentials required; validates SHA-256 digests and previews the generated Apache-2.0 model card `README.md`):
+
+```bash
+python3 tools/voice-clone/scripts/publish_hf.py \
+  --dry-run \
+  --weights-dir /path/to/out-q4
+```
+
+When ready to publish live (requires `huggingface_hub` and `HF_TOKEN`):
+
+```bash
+export HF_TOKEN="<hf-write-token>"
+export HF_REPO_ID="Mediocre-Maker/voice-clone-weights"
+
+python3 tools/voice-clone/scripts/publish_hf.py \
+  --weights-dir /path/to/out-q4
+```
+
+## 6. Build the Production Static Web Bundle
+
+```bash
+cd tools/voice-clone/crates/voice-wasm
+wasm-pack build --target web --release
+
+cd ../../web
+npm ci
+VITE_MODEL_BASE_URL=https://models.mediocremaker.org/voice-clone \
+VITE_MODEL_MIRROR_URL=https://huggingface.co/Mediocre-Maker/voice-clone-weights/resolve/main \
+npm run build
+```
+
+Verify `tools/voice-clone/web/dist/`:
+- `index.html` sits at the root and references relative `./` URLs (`./assets/...`).
+- Bundled CC-BY-4.0 sample WAVs sit at `samples/en-sample-ref.wav` and `samples/ko-sample-ref.wav`.
+- Total size is ~`27–28 MiB` (well below `200 MiB`).
+- Every file extension belongs to the standard static-host allowlist (`html`, `js`, `css`, `wasm`, `wav`, etc.).
+
+## 7. Failover Verification Checklist
+
+1. **Normal Primary Load**: Open the deployed page with default settings, click **Try with Sample Voice (No Mic Needed)**, and confirm telemetry shows `Shard Source: Primary (R2)`, `Failovers: 0`, and valid synthesized speech.
+2. **Warm Reload Cache Check**: Reload the page and load again; confirm `Shard Source: Browser Cache`, `0 net`, and `12Hz Codec Reused: 6/6`.
+3. **Forced Mirror Failover Test**: Open with `?modelBase=https://invalid.example/voice-clone&fetchTimeoutMs=2000` (leaving mirror enabled) after clearing cache; confirm automatic failover to `Mirror (HF)`, SHA-256 verification passing, and clean synthesis.
+4. **Mirror-Disabled Test**: Pass explicit empty `?modelMirror=` to verify single-endpoint behavior when debugging primary CORS/WAF headers.

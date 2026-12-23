@@ -11,11 +11,14 @@ import {
   sliceTrimmedSamples,
   type DecodedReferenceAudio,
 } from "./audio.ts";
-import { REFERENCE_PRESETS, STRINGS, TARGET_SAMPLES } from "./i18n.ts";
+import { BUILTIN_SAMPLES, REFERENCE_PRESETS, STRINGS, TARGET_SAMPLES } from "./i18n.ts";
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
+  DEFAULT_MIRROR_MODEL_URL,
+  DEFAULT_PRIMARY_MODEL_URL,
   SHARED_CODEC_12HZ_SHA256,
   probeModelVariants,
-  resolveAbsoluteBaseUrl,
+  resolveVariantEndpointUrls,
   type ProbedVariant,
 } from "./models.ts";
 import type {
@@ -54,9 +57,15 @@ interface E2eSuiteStep {
 
 interface AppInspectionState {
   uiLang: UiLang;
+  quickSampleLang: UiLang;
+  isEmbedded: boolean;
   loadingModel: boolean;
   synthesizing: boolean;
+  runningSampleDemo: boolean;
   modelLoaded: boolean;
+  primaryBaseUrl: string;
+  mirrorBaseUrl: string;
+  fetchTimeoutMs: number;
   loadStats: LoadStats | null;
   manifestSummary: ManifestSummary | null;
   lastTelemetry: SynthTelemetry | null;
@@ -80,6 +89,8 @@ interface AppInspectionState {
   exportLastWavBase64: () => string | null;
   loadModel: (clearCache?: boolean) => Promise<LoadStats>;
   loadSampleRefUrl: (url: string, transcript?: string) => Promise<void>;
+  trySampleVoice: (sampleLang?: UiLang) => Promise<SynthTelemetry | null>;
+  resetEndpointsToDefaults: () => Promise<void>;
   synthesize: () => Promise<SynthTelemetry | null>;
   cancelSynthesis: () => void;
 }
@@ -127,15 +138,43 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function parseTimeoutParam(raw: string | null): number {
+  if (!raw) {
+    return DEFAULT_FETCH_TIMEOUT_MS;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    return DEFAULT_FETCH_TIMEOUT_MS;
+  }
+  return Math.max(10, Math.round(n));
+}
+
 const params = new URLSearchParams(window.location.search);
-const envDefaultModelBase = import.meta.env.VITE_MODEL_BASE_URL || "./model";
+const envDefaultModelBase = import.meta.env.VITE_MODEL_BASE_URL || DEFAULT_PRIMARY_MODEL_URL;
+const envDefaultModelMirror =
+  import.meta.env.VITE_MODEL_MIRROR_URL !== undefined
+    ? import.meta.env.VITE_MODEL_MIRROR_URL
+    : DEFAULT_MIRROR_MODEL_URL;
+const fetchTimeoutMs = parseTimeoutParam(params.get("fetchTimeoutMs"));
+const isEmbedded = (() => {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+})();
+document.documentElement.classList.toggle("is-embedded", isEmbedded);
+
+const initialUiLang: UiLang = params.get("lang") === "ko" ? "ko" : "en";
 
 const state = {
-  uiLang: (params.get("lang") === "ko" ? "ko" : "en") as UiLang,
+  uiLang: initialUiLang,
+  quickSampleLang: initialUiLang,
   variants: [] as ProbedVariant[],
   selectedVariant: (params.get("variant") || "q4") as ModelVariantId,
   loadingModel: false,
   synthesizing: false,
+  runningSampleDemo: false,
   modelLoaded: false,
   loadStats: null as LoadStats | null,
   manifestSummary: null as ManifestSummary | null,
@@ -161,8 +200,16 @@ const refs = {
   backendBadge: el<HTMLElement>("backend-badge"),
   langBtnEn: el<HTMLButtonElement>("lang-btn-en"),
   langBtnKo: el<HTMLButtonElement>("lang-btn-ko"),
+  quickTryTitle: el<HTMLElement>("quick-try-title"),
+  quickTryDesc: el<HTMLElement>("quick-try-desc"),
+  quickSampleEnBtn: el<HTMLButtonElement>("quick-sample-en-btn"),
+  quickSampleKoBtn: el<HTMLButtonElement>("quick-sample-ko-btn"),
+  trySampleBtn: el<HTMLButtonElement>("try-sample-btn"),
+  loadPrivacyNote: el<HTMLElement>("load-privacy-note"),
+  loaderPrivacyCopy: el<HTMLElement>("loader-privacy-copy"),
   modelSectionTitle: el<HTMLElement>("model-section-title"),
   modelSectionDesc: el<HTMLElement>("model-section-desc"),
+  shardSourceBadge: el<HTMLElement>("shard-source-badge"),
   cacheHitBadge: el<HTMLElement>("cache-hit-badge"),
   sharedCodecBadge: el<HTMLElement>("shared-codec-badge"),
   m5Meta: el<HTMLElement>("m5-meta"),
@@ -175,8 +222,12 @@ const refs = {
   sovitsMeta: el<HTMLElement>("sovits-meta"),
   sovitsStatusPill: el<HTMLElement>("sovits-status-pill"),
   sovitsNote: el<HTMLElement>("sovits-note"),
+  endpointSettingsSummary: el<HTMLElement>("endpoint-settings-summary"),
   modelBaseLabel: el<HTMLElement>("model-base-label"),
   modelBaseInput: el<HTMLInputElement>("model-base-input"),
+  modelMirrorLabel: el<HTMLElement>("model-mirror-label"),
+  modelMirrorInput: el<HTMLInputElement>("model-mirror-input"),
+  resetEndpointsBtn: el<HTMLButtonElement>("reset-endpoints-btn"),
   backendSelectLabel: el<HTMLElement>("backend-select-label"),
   backendSelect: el<HTMLSelectElement>("backend-select"),
   storageSelectLabel: el<HTMLElement>("storage-select-label"),
@@ -245,6 +296,9 @@ const refs = {
   outWaveformCanvas: el<HTMLCanvasElement>("out-waveform-canvas"),
   outAudio: el<HTMLAudioElement>("out-audio"),
   tLabelBackend: el<HTMLElement>("t-label-backend"),
+  tLabelSource: el<HTMLElement>("t-label-source"),
+  tLabelBreakdown: el<HTMLElement>("t-label-breakdown"),
+  tLabelFailovers: el<HTMLElement>("t-label-failovers"),
   tLabelLoad: el<HTMLElement>("t-label-load"),
   tLabelCache: el<HTMLElement>("t-label-cache"),
   tLabelEncode: el<HTMLElement>("t-label-encode"),
@@ -254,6 +308,9 @@ const refs = {
   tLabelMem: el<HTMLElement>("t-label-mem"),
   tLabelSyncs: el<HTMLElement>("t-label-syncs"),
   tBackend: el<HTMLElement>("t-backend"),
+  tSource: el<HTMLElement>("t-source"),
+  tBreakdown: el<HTMLElement>("t-breakdown"),
+  tFailovers: el<HTMLElement>("t-failovers"),
   tLoad: el<HTMLElement>("t-load"),
   tCache: el<HTMLElement>("t-cache"),
   tEncode: el<HTMLElement>("t-encode"),
@@ -288,18 +345,24 @@ function setError(message: string | null): void {
 }
 
 function updateButtons(): void {
-  refs.loadModelBtn.disabled = state.loadingModel || state.synthesizing;
-  refs.loadModelBtn.textContent = state.loadingModel
-    ? STRINGS[state.uiLang].loadingModelBtn
-    : STRINGS[state.uiLang].loadModelBtn;
-  refs.clearCacheBtn.disabled = state.loadingModel || state.synthesizing;
-  refs.synthesizeBtn.disabled =
-    !state.modelLoaded || !state.refDecoded || state.loadingModel || state.synthesizing;
-  refs.synthesizeBtn.textContent = state.synthesizing
-    ? STRINGS[state.uiLang].synthesizingBtn
-    : STRINGS[state.uiLang].synthesizeBtn;
+  const busy = state.loadingModel || state.synthesizing || state.runningSampleDemo;
+  const t = STRINGS[state.uiLang];
+  refs.loadModelBtn.disabled = busy;
+  refs.loadModelBtn.textContent = state.loadingModel ? t.loadingModelBtn : t.loadModelBtn;
+  refs.clearCacheBtn.disabled = busy;
+  refs.trySampleBtn.disabled = busy;
+  refs.trySampleBtn.textContent = state.runningSampleDemo ? t.trySampleRunningBtn : t.trySampleBtn;
+  refs.quickSampleEnBtn.disabled = busy;
+  refs.quickSampleKoBtn.disabled = busy;
+  refs.synthesizeBtn.disabled = !state.modelLoaded || !state.refDecoded || busy;
+  refs.synthesizeBtn.textContent = state.synthesizing ? t.synthesizingBtn : t.synthesizeBtn;
   refs.cancelBtn.disabled = !state.synthesizing;
   refs.downloadWavBtn.disabled = !state.lastWavBytes;
+}
+
+function renderQuickSampleToggle(): void {
+  refs.quickSampleEnBtn.classList.toggle("active", state.quickSampleLang === "en");
+  refs.quickSampleKoBtn.classList.toggle("active", state.quickSampleLang === "ko");
 }
 
 function populatePresets(): void {
@@ -314,8 +377,7 @@ function populatePresets(): void {
   if (previous && REFERENCE_PRESETS.some((p) => p.id === previous)) {
     refs.refPresetSelect.value = previous;
   } else {
-    const def = state.uiLang === "ko" ? "ko-coffee" : "en-luminous";
-    refs.refPresetSelect.value = def;
+    refs.refPresetSelect.value = state.uiLang === "ko" ? "ko-coffee" : "en-quilter";
   }
 }
 
@@ -326,9 +388,9 @@ function renderVariantOptions(): void {
     state.variants.length > 0
       ? state.variants
       : [
-          { id: "q4", available: true, bundleUrl: null },
-          { id: "q8", available: false, bundleUrl: null },
-          { id: "f16", available: false, bundleUrl: null },
+          { id: "q4", available: true, subpath: "" },
+          { id: "q8", available: false, subpath: "q8/" },
+          { id: "f16", available: false, subpath: "f16/" },
         ];
   for (const v of list) {
     const opt = document.createElement("option");
@@ -353,6 +415,8 @@ function renderVariantOptions(): void {
 function renderCacheBadges(): void {
   const t = STRINGS[state.uiLang];
   if (!state.loadStats) {
+    refs.shardSourceBadge.className = "pill pill-neutral";
+    refs.shardSourceBadge.textContent = t.sourcePending;
     refs.cacheHitBadge.className = "pill pill-neutral";
     refs.cacheHitBadge.textContent = t.cacheNotLoaded;
     refs.sharedCodecBadge.className = "pill pill-neutral";
@@ -360,6 +424,13 @@ function renderCacheBadges(): void {
     return;
   }
   const s = state.loadStats;
+  const sourceClass =
+    s.shardSource === "Browser Cache" || s.shardSource === "Primary (R2)"
+      ? "pill pill-ok"
+      : "pill pill-accent";
+  refs.shardSourceBadge.className = sourceClass;
+  refs.shardSourceBadge.textContent = `${t.sourceLabelPrefix}: ${s.shardSource}`;
+
   if (s.cacheHit) {
     refs.cacheHitBadge.className = "pill pill-ok";
     refs.cacheHitBadge.textContent = `${t.cacheHitLabel}: ${s.cacheHits}/${s.totalShards} (${s.storageBackend})`;
@@ -379,12 +450,36 @@ function renderBackendBadge(): void {
     refs.backendBadge.textContent = t.backendIdle;
     return;
   }
-  const backend = state.loadStats.backend.toLowerCase();
-  const isGpu = backend === "webgpu";
+  const isGpu = state.loadStats.backend.toLowerCase() === "webgpu";
   refs.backendBadge.className = isGpu ? "pill pill-ok" : "pill pill-accent";
-  refs.backendBadge.textContent = isGpu
-    ? `Backend: WebGPU`
-    : `Backend: CPU (WASM)`;
+  refs.backendBadge.textContent = isGpu ? "Backend: WebGPU" : "Backend: CPU (WASM)";
+}
+
+function renderLoadTelemetry(s: LoadStats): void {
+  const backendText =
+    s.requestedBackend === "auto" && s.backend === "cpu" ? "cpu (auto)" : s.backend;
+  refs.tBackend.textContent = backendText;
+  refs.tSource.textContent = s.shardSource;
+  refs.tBreakdown.textContent = `R2: ${s.primaryShardHits} · HF: ${s.mirrorShardHits} · Cache: ${s.cacheHits}`;
+  refs.tFailovers.textContent =
+    s.failoverCount > 0
+      ? `${s.failoverCount} (${s.manifestFailovers}m / ${s.shardFailovers}s)`
+      : "0";
+  refs.tLoad.textContent = fmtMs(s.loadMs);
+  refs.tCache.textContent = `${s.cacheHits}/${s.totalShards} · 12Hz ${s.sharedCodecHits}/${s.sharedCodecTotal}`;
+  refs.tMem.textContent = `${(s.peakWasmBytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function renderTelemetry(m: SynthTelemetry): void {
+  renderLoadTelemetry(m);
+  refs.tEncode.textContent = fmtMs(m.encodeMs);
+  refs.tLm.textContent = fmtMs(m.lmMs);
+  refs.tDecode.textContent = fmtMs(m.decodeMs);
+  refs.tRtf.textContent = `${m.rtf.toFixed(2)}×`;
+  refs.tSyncs.textContent =
+    typeof m.lmReadbacks === "number"
+      ? `${m.lmReadbacks} (${m.framesGenerated}f)`
+      : `${m.framesGenerated}f`;
 }
 
 function applyLanguage(lang: UiLang): void {
@@ -397,6 +492,12 @@ function applyLanguage(lang: UiLang): void {
 
   refs.appTitle.textContent = t.appTitle;
   refs.appSubtitle.textContent = t.appSubtitle;
+  refs.quickTryTitle.textContent = t.quickTryTitle;
+  refs.quickTryDesc.textContent = t.quickTryDesc;
+  refs.quickSampleEnBtn.textContent = t.quickSampleEn;
+  refs.quickSampleKoBtn.textContent = t.quickSampleKo;
+  refs.loadPrivacyNote.textContent = t.loadPrivacyNote;
+  refs.loaderPrivacyCopy.textContent = t.loadPrivacyNote;
   refs.modelSectionTitle.textContent = t.modelSectionTitle;
   refs.modelSectionDesc.textContent = t.modelSectionDesc;
   refs.m5Meta.textContent = t.m5Meta;
@@ -408,7 +509,11 @@ function applyLanguage(lang: UiLang): void {
   refs.sovitsMeta.textContent = t.sovitsMeta;
   refs.sovitsStatusPill.textContent = t.statusUpcoming;
   refs.sovitsNote.textContent = t.sovitsNote;
+  refs.endpointSettingsSummary.textContent = t.endpointSettingsSummary;
   refs.modelBaseLabel.textContent = t.modelBaseLabel;
+  refs.modelMirrorLabel.textContent = t.modelMirrorLabel;
+  refs.modelMirrorInput.placeholder = t.modelMirrorPlaceholder;
+  refs.resetEndpointsBtn.textContent = t.resetEndpointsBtn;
   refs.backendSelectLabel.textContent = t.backendSelectLabel;
   refs.storageSelectLabel.textContent = t.storageSelectLabel;
   refs.clearCacheBtn.textContent = t.clearCacheBtn;
@@ -443,6 +548,9 @@ function applyLanguage(lang: UiLang): void {
   refs.downloadWavBtn.textContent = t.downloadWavBtn;
   refs.outWaveLabel.textContent = t.outWaveLabel;
   refs.tLabelBackend.textContent = t.tBackend;
+  refs.tLabelSource.textContent = t.tSource;
+  refs.tLabelBreakdown.textContent = t.tBreakdown;
+  refs.tLabelFailovers.textContent = t.tFailovers;
   refs.tLabelLoad.textContent = t.tLoad;
   refs.tLabelCache.textContent = t.tCache;
   refs.tLabelEncode.textContent = t.tEncode;
@@ -454,6 +562,7 @@ function applyLanguage(lang: UiLang): void {
   refs.footerNote.textContent = t.footerNote;
   refs.codecIdFooter.textContent = `12Hz codec: ${SHARED_CODEC_12HZ_SHA256.slice(0, 8)}…`;
 
+  renderQuickSampleToggle();
   renderBackendBadge();
   renderCacheBadges();
   renderVariantOptions();
@@ -461,7 +570,7 @@ function applyLanguage(lang: UiLang): void {
   if (!state.loadStats && !state.loadingModel) {
     refs.loadStatusText.textContent = t.loadStatusIdle;
   } else if (state.loadStats) {
-    refs.loadStatusText.textContent = `${t.loadStatusDone} (${state.loadStats.backend}, ${fmtMs(
+    refs.loadStatusText.textContent = `${t.loadStatusDone} (${state.loadStats.backend}, ${state.loadStats.shardSource}, ${fmtMs(
       state.loadStats.loadMs
     )})`;
   }
@@ -517,25 +626,6 @@ function applyStageProgress(p: SynthProgressEvent): void {
   }
 }
 
-function renderTelemetry(m: SynthTelemetry): void {
-  const backendText =
-    m.requestedBackend === "auto" && m.backend === "cpu"
-      ? "cpu (auto)"
-      : m.backend;
-  refs.tBackend.textContent = backendText;
-  refs.tLoad.textContent = fmtMs(m.loadMs);
-  refs.tCache.textContent = `${m.cacheHits}/${m.totalShards} · 12Hz ${m.sharedCodecHits}/${m.sharedCodecTotal}`;
-  refs.tEncode.textContent = fmtMs(m.encodeMs);
-  refs.tLm.textContent = fmtMs(m.lmMs);
-  refs.tDecode.textContent = fmtMs(m.decodeMs);
-  refs.tRtf.textContent = `${m.rtf.toFixed(2)}×`;
-  refs.tMem.textContent = `${(m.peakWasmBytes / (1024 * 1024)).toFixed(1)} MiB`;
-  refs.tSyncs.textContent =
-    typeof m.lmReadbacks === "number"
-      ? `${m.lmReadbacks} (${m.framesGenerated}f)`
-      : `${m.framesGenerated}f`;
-}
-
 function updateReferencePreview(): void {
   const dec = state.refDecoded;
   if (!dec) {
@@ -580,10 +670,17 @@ function updateReferencePreview(): void {
   refs.refAudio.src = state.refBlobUrl;
 }
 
-async function applyDecodedReferenceBuffer(buffer: ArrayBuffer): Promise<void> {
+async function applyDecodedReferenceBuffer(
+  buffer: ArrayBuffer,
+  preserveFullClip = false
+): Promise<void> {
   const dec = await decodeAudioToMono24k(buffer);
   state.refDecoded = dec;
-  if (refs.autoTrimCheckbox.checked) {
+  if (preserveFullClip) {
+    refs.autoTrimCheckbox.checked = false;
+    state.refTrimStartSec = 0;
+    state.refTrimEndSec = dec.rawDurationSec;
+  } else if (refs.autoTrimCheckbox.checked) {
     state.refTrimStartSec = dec.autoTrimStartSec;
     state.refTrimEndSec = dec.autoTrimEndSec;
   } else {
@@ -594,7 +691,11 @@ async function applyDecodedReferenceBuffer(buffer: ArrayBuffer): Promise<void> {
   updateButtons();
 }
 
-async function loadSampleRefUrl(url: string, transcript?: string): Promise<void> {
+async function loadSampleRefUrl(
+  url: string,
+  transcript?: string,
+  preserveFullClip = false
+): Promise<void> {
   setError(null);
   const resolved = new URL(url, window.location.href).href;
   const resp = await fetch(resolved, { cache: "no-store" });
@@ -602,25 +703,31 @@ async function loadSampleRefUrl(url: string, transcript?: string): Promise<void>
     throw new Error(`HTTP ${resp.status} loading reference audio from ${url}`);
   }
   const buf = await resp.arrayBuffer();
-  await applyDecodedReferenceBuffer(buf);
+  await applyDecodedReferenceBuffer(buf, preserveFullClip);
   if (typeof transcript === "string" && transcript.length > 0) {
     refs.refTextInput.value = transcript;
   }
 }
 
 async function refreshVariants(): Promise<void> {
-  const rawBase = refs.modelBaseInput.value.trim() || envDefaultModelBase;
-  state.variants = await probeModelVariants(rawBase);
+  const rawPrimary = refs.modelBaseInput.value.trim() || envDefaultModelBase;
+  const rawMirror = refs.modelMirrorInput.value.trim();
+  state.variants = await probeModelVariants(rawPrimary, rawMirror, fetchTimeoutMs);
   renderVariantOptions();
 }
 
-function resolveSelectedBundleUrl(): string {
+function resolveSelectedEndpointUrls(): string[] {
   const chosen = state.variants.find((v) => v.id === state.selectedVariant && v.available);
-  if (chosen?.bundleUrl) {
-    return chosen.bundleUrl;
-  }
-  const base = resolveAbsoluteBaseUrl(refs.modelBaseInput.value.trim() || envDefaultModelBase);
-  return `${base}${state.selectedVariant}/`;
+  const subpath = chosen ? chosen.subpath : "";
+  const rawPrimary = refs.modelBaseInput.value.trim() || envDefaultModelBase;
+  const rawMirror = refs.modelMirrorInput.value.trim();
+  return resolveVariantEndpointUrls(rawPrimary, rawMirror, subpath);
+}
+
+async function resetEndpointsToDefaults(): Promise<void> {
+  refs.modelBaseInput.value = envDefaultModelBase;
+  refs.modelMirrorInput.value = envDefaultModelMirror;
+  await refreshVariants();
 }
 
 function loadModel(clearCache = false): Promise<LoadStats> {
@@ -636,7 +743,7 @@ function loadModel(clearCache = false): Promise<LoadStats> {
   refs.loadProgressTrack.setAttribute("aria-valuenow", "2");
 
   const resolvedWasmUrl = new URL(wasmUrl, window.location.href).href;
-  const bundleUrl = resolveSelectedBundleUrl();
+  const modelBaseUrls = resolveSelectedEndpointUrls();
   const backend = (refs.backendSelect.value || "auto") as BackendOption;
   const storage = (refs.storageSelect.value || "auto") as StorageOption;
 
@@ -645,7 +752,8 @@ function loadModel(clearCache = false): Promise<LoadStats> {
     const msg: WorkerRequest = {
       type: "load_bundle",
       wasmUrl: resolvedWasmUrl,
-      bundleUrl,
+      modelBaseUrls,
+      fetchTimeoutMs,
       backend,
       storage,
       clearCache,
@@ -730,6 +838,34 @@ function synthesize(): Promise<SynthTelemetry | null> {
   });
 }
 
+async function trySampleVoice(sampleLang?: UiLang): Promise<SynthTelemetry | null> {
+  if (state.loadingModel || state.synthesizing || state.runningSampleDemo) {
+    return null;
+  }
+  const lang = sampleLang ?? state.quickSampleLang;
+  state.quickSampleLang = lang;
+  renderQuickSampleToggle();
+  state.runningSampleDemo = true;
+  setError(null);
+  updateButtons();
+  try {
+    const sample = BUILTIN_SAMPLES[lang];
+    refs.refPresetSelect.value = sample.presetId;
+    refs.targetTextInput.value = sample.targetText;
+    await loadSampleRefUrl(sample.url, sample.refText, true);
+    if (!state.modelLoaded) {
+      await loadModel(false);
+    }
+    return await synthesize();
+  } catch (err) {
+    setError(err instanceof Error ? err.message : String(err));
+    throw err;
+  } finally {
+    state.runningSampleDemo = false;
+    updateButtons();
+  }
+}
+
 function cancelSynthesis(): void {
   if (!state.synthesizing) {
     return;
@@ -781,8 +917,9 @@ worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
     if (p.stage === "init") {
       refs.loadStatusText.textContent = STRINGS[state.uiLang].loadStatusInit;
     } else {
-      const origin = p.fromCache ? "cache hit" : "downloaded";
-      refs.loadStatusText.textContent = `Loading ${p.stage} shard ${p.shardsLoaded ?? p.overallShardsLoaded}/${p.totalShards ?? p.overallTotalShards} (${origin})…`;
+      const src = p.source || (p.fromCache ? "Browser Cache" : "Primary (R2)");
+      const fo = p.failoverCount && p.failoverCount > 0 ? ` · ${p.failoverCount} failovers` : "";
+      refs.loadStatusText.textContent = `Loading ${p.stage} shard ${p.shardsLoaded ?? p.overallShardsLoaded}/${p.totalShards ?? p.overallTotalShards} (${src}${fo})…`;
     }
     return;
   }
@@ -796,12 +933,13 @@ worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
     refs.loadProgressTrack.setAttribute("aria-valuenow", "100");
     refs.loadProgressDetail.textContent = `${msg.loadStats.totalShards} / ${msg.loadStats.totalShards} shards · ${fmtBytesMiB(
       msg.manifestSummary.totalBytes
-    )} (${msg.loadStats.cacheMisses === 0 ? "0 net" : `${msg.loadStats.cacheMisses} net`})`;
-    refs.loadStatusText.textContent = `${STRINGS[state.uiLang].loadStatusDone} (${msg.loadStats.backend}, ${fmtMs(
+    )} (${msg.loadStats.cacheMisses === 0 ? "0 net" : `${msg.loadStats.cacheMisses} net`} · ${msg.loadStats.shardSource})`;
+    refs.loadStatusText.textContent = `${STRINGS[state.uiLang].loadStatusDone} (${msg.loadStats.backend}, ${msg.loadStats.shardSource}, ${fmtMs(
       msg.loadStats.loadMs
     )})`;
     renderBackendBadge();
     renderCacheBadges();
+    renderLoadTelemetry(msg.loadStats);
     updateButtons();
     if (state.refDecoded) {
       refs.synthStatusText.textContent = STRINGS[state.uiLang].loadStatusDone;
@@ -819,6 +957,9 @@ worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
     refs.loadProgressTrack.setAttribute("aria-valuenow", "0");
     refs.loadProgressDetail.textContent = "0 / 0 shards · 0.0 / 0.0 MiB";
     refs.loadStatusText.textContent = STRINGS[state.uiLang].cacheCleared;
+    refs.tSource.textContent = "—";
+    refs.tBreakdown.textContent = "—";
+    refs.tFailovers.textContent = "—";
     renderBackendBadge();
     renderCacheBadges();
     updateButtons();
@@ -897,6 +1038,18 @@ function bindEvents(): void {
   refs.langBtnEn.addEventListener("click", () => applyLanguage("en"));
   refs.langBtnKo.addEventListener("click", () => applyLanguage("ko"));
 
+  refs.quickSampleEnBtn.addEventListener("click", () => {
+    state.quickSampleLang = "en";
+    renderQuickSampleToggle();
+  });
+  refs.quickSampleKoBtn.addEventListener("click", () => {
+    state.quickSampleLang = "ko";
+    renderQuickSampleToggle();
+  });
+  refs.trySampleBtn.addEventListener("click", () => {
+    void trySampleVoice(state.quickSampleLang).catch(() => {});
+  });
+
   refs.variantSelect.addEventListener("change", () => {
     state.selectedVariant = refs.variantSelect.value as ModelVariantId;
     state.modelLoaded = false;
@@ -905,6 +1058,12 @@ function bindEvents(): void {
 
   refs.modelBaseInput.addEventListener("change", () => {
     void refreshVariants();
+  });
+  refs.modelMirrorInput.addEventListener("change", () => {
+    void refreshVariants();
+  });
+  refs.resetEndpointsBtn.addEventListener("click", () => {
+    void resetEndpointsToDefaults();
   });
 
   refs.loadModelBtn.addEventListener("click", () => {
@@ -1116,7 +1275,7 @@ async function maybeRunAutomation(): Promise<void> {
       steps = JSON.parse(suiteRaw) as E2eSuiteStep[];
     } else {
       const lang: UiLang = params.get("lang") === "ko" ? "ko" : "en";
-      const preset = REFERENCE_PRESETS.find((p) => p.lang === lang) ?? REFERENCE_PRESETS[0];
+      const builtin = BUILTIN_SAMPLES[lang];
       steps = [
         {
           runId: params.get("runId") || `autorun-${lang}`,
@@ -1125,9 +1284,9 @@ async function maybeRunAutomation(): Promise<void> {
           storage: (params.get("storage") || "auto") as StorageOption,
           clearCache: params.get("clearCache") === "1",
           resetServerStats: true,
-          sampleRefUrl: params.get("sampleRefUrl") || `/refs/${lang}_ref.wav`,
-          refText: params.get("sampleTranscript") || preset.text,
-          targetText: params.get("targetText") || TARGET_SAMPLES[lang],
+          sampleRefUrl: params.get("sampleRefUrl") || builtin.url,
+          refText: params.get("sampleTranscript") || builtin.refText,
+          targetText: params.get("targetText") || builtin.targetText,
           greedy: params.get("greedy") === "1",
           temperature: Number(params.get("temperature") || 0.9),
           topK: Number(params.get("topK") || 10),
@@ -1190,14 +1349,32 @@ function exposeInspectionHook(): void {
     get uiLang() {
       return state.uiLang;
     },
+    get quickSampleLang() {
+      return state.quickSampleLang;
+    },
+    get isEmbedded() {
+      return isEmbedded;
+    },
     get loadingModel() {
       return state.loadingModel;
     },
     get synthesizing() {
       return state.synthesizing;
     },
+    get runningSampleDemo() {
+      return state.runningSampleDemo;
+    },
     get modelLoaded() {
       return state.modelLoaded;
+    },
+    get primaryBaseUrl() {
+      return refs.modelBaseInput.value.trim();
+    },
+    get mirrorBaseUrl() {
+      return refs.modelMirrorInput.value.trim();
+    },
+    get fetchTimeoutMs() {
+      return fetchTimeoutMs;
     },
     get loadStats() {
       return state.loadStats;
@@ -1253,13 +1430,22 @@ function exposeInspectionHook(): void {
     exportLastWavBase64: () => (state.lastWavBytes ? uint8ToBase64(state.lastWavBytes) : null),
     loadModel,
     loadSampleRefUrl,
+    trySampleVoice,
+    resetEndpointsToDefaults,
     synthesize,
     cancelSynthesis,
   };
 }
 
 async function initApp(): Promise<void> {
-  refs.modelBaseInput.value = params.get("modelBase") || envDefaultModelBase;
+  refs.modelBaseInput.value = params.has("modelBase")
+    ? params.get("modelBase")!
+    : envDefaultModelBase;
+  // Honor explicit empty `?modelMirror=` to disable mirror failover during tests.
+  refs.modelMirrorInput.value = params.has("modelMirror")
+    ? params.get("modelMirror")!
+    : envDefaultModelMirror;
+
   const reqBackend = params.get("backend");
   if (reqBackend === "auto" || reqBackend === "webgpu" || reqBackend === "cpu") {
     refs.backendSelect.value = reqBackend;

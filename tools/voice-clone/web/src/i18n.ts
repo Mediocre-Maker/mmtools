@@ -8,7 +8,23 @@ export interface PromptPreset {
   text: string;
 }
 
+export interface BuiltinSampleSpec {
+  lang: UiLang;
+  url: string;
+  presetId: string;
+  refText: string;
+  targetText: string;
+  durationHint: string;
+}
+
 export const REFERENCE_PRESETS: PromptPreset[] = [
+  {
+    id: "en-quilter",
+    lang: "en",
+    label: "EN · Built-in Sample (3.9 s · CC-BY-4.0)",
+    durationHint: "3.9 s",
+    text: "Nor is Mister Quilter's manner less interesting than his matter.",
+  },
   {
     id: "en-luminous",
     lang: "en",
@@ -33,8 +49,8 @@ export const REFERENCE_PRESETS: PromptPreset[] = [
   {
     id: "ko-coffee",
     lang: "ko",
-    label: "KO · 커피 공정 문장 (6 s)",
-    durationHint: "~6 s",
+    label: "KO · Built-in Sample (4.7 s · CC-BY-4.0)",
+    durationHint: "4.7 s",
     text: "한 잔의 커피가 소비자에게 전해지기 위해선 여러 차례의 공정을 거쳐야 한다.",
   },
   {
@@ -58,14 +74,42 @@ export const TARGET_SAMPLES: Record<UiLang, string> = {
   ko: "안녕하세요. 오늘은 로컬 음성 복제 모델의 한국어 품질을 테스트하고 있습니다.",
 };
 
+export const BUILTIN_SAMPLES: Record<UiLang, BuiltinSampleSpec> = {
+  en: {
+    lang: "en",
+    url: "./samples/en-sample-ref.wav",
+    presetId: "en-quilter",
+    refText: "Nor is Mister Quilter's manner less interesting than his matter.",
+    targetText: TARGET_SAMPLES.en,
+    durationHint: "3.9 s · CC-BY-4.0",
+  },
+  ko: {
+    lang: "ko",
+    url: "./samples/ko-sample-ref.wav",
+    presetId: "ko-coffee",
+    refText: "한 잔의 커피가 소비자에게 전해지기 위해선 여러 차례의 공정을 거쳐야 한다.",
+    targetText: TARGET_SAMPLES.ko,
+    durationHint: "4.7 s · CC-BY-4.0",
+  },
+};
+
 export interface UiStrings {
   appTitle: string;
   appSubtitle: string;
   backendIdle: string;
+  quickTryTitle: string;
+  quickTryDesc: string;
+  quickSampleEn: string;
+  quickSampleKo: string;
+  trySampleBtn: string;
+  trySampleRunningBtn: string;
+  loadPrivacyNote: string;
   modelSectionTitle: string;
   modelSectionDesc: string;
   cacheNotLoaded: string;
   codecPending: string;
+  sourcePending: string;
+  sourceLabelPrefix: string;
   m5Meta: string;
   statusActive: string;
   variantLabel: string;
@@ -74,7 +118,11 @@ export interface UiStrings {
   qwenNote: string;
   sovitsMeta: string;
   sovitsNote: string;
+  endpointSettingsSummary: string;
   modelBaseLabel: string;
+  modelMirrorLabel: string;
+  modelMirrorPlaceholder: string;
+  resetEndpointsBtn: string;
   backendSelectLabel: string;
   storageSelectLabel: string;
   loadModelBtn: string;
@@ -124,6 +172,9 @@ export interface UiStrings {
   tBackend: string;
   tLoad: string;
   tCache: string;
+  tSource: string;
+  tBreakdown: string;
+  tFailovers: string;
   tEncode: string;
   tLm: string;
   tDecode: string;
@@ -143,11 +194,21 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     appTitle: "Voice Clone Studio",
     appSubtitle: "Local browser zero-shot TTS via Rust + Burn WebGPU & WASM",
     backendIdle: "Backend: Idle",
+    quickTryTitle: "Instant Demo (No Microphone Needed)",
+    quickTryDesc: "Clone a built-in CC-BY-4.0 English or Korean clip and synthesize immediately.",
+    quickSampleEn: "EN Sample Voice (3.9s)",
+    quickSampleKo: "KO Sample Voice (4.7s)",
+    trySampleBtn: "Try with Sample Voice (No Mic Needed)",
+    trySampleRunningBtn: "Running Sample Demo…",
+    loadPrivacyNote:
+      "~261 MiB one-time download · cached in your browser · 100% local, your voice is never uploaded",
     modelSectionTitle: "Model & Runtime",
     modelSectionDesc:
-      "Stream SHA-256 content-addressed shards once and reuse the shared 12Hz codec across models.",
+      "Stream SHA-256 verified shards once with automatic R2 -> Hugging Face failover and shared 12Hz codec reuse.",
     cacheNotLoaded: "Cache: Not loaded",
     codecPending: "12Hz Codec: Pending",
+    sourcePending: "Source: Not loaded",
+    sourceLabelPrefix: "Source",
     m5Meta: "50M params · EN / KO · WebGPU & CPU",
     statusActive: "Active",
     variantLabel: "Precision",
@@ -156,7 +217,11 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     qwenNote: "Shares the exact 12Hz audio codec cache (0 MB codec re-download).",
     sovitsMeta: "1-min fine-tuned custom voices",
     sovitsNote: "Custom checkpoint loader hook (.ckpt / .safetensors slot reserved).",
-    modelBaseLabel: "Manifest Base URL",
+    endpointSettingsSummary: "Endpoint & Failover Settings (R2 + Hugging Face)",
+    modelBaseLabel: "Primary Base URL (Cloudflare R2)",
+    modelMirrorLabel: "Mirror Fallback URL (Hugging Face Hub)",
+    modelMirrorPlaceholder: "Leave empty to disable mirror failover",
+    resetEndpointsBtn: "Reset to Defaults",
     backendSelectLabel: "Backend",
     storageSelectLabel: "Cache Store",
     loadModelBtn: "Load Model",
@@ -206,6 +271,9 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     tBackend: "Backend",
     tLoad: "Load",
     tCache: "Cache / 12Hz Codec",
+    tSource: "Shard Source",
+    tBreakdown: "Source Breakdown",
+    tFailovers: "Failovers",
     tEncode: "Encode",
     tLm: "LM",
     tDecode: "Decode",
@@ -224,11 +292,21 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     appTitle: "음성 복제 스튜디오",
     appSubtitle: "Rust + Burn WebGPU 및 WASM 기반 로컬 브라우저 제로샷 TTS",
     backendIdle: "백엔드: 대기",
+    quickTryTitle: "바로 체험하기 (마이크 불필요)",
+    quickTryDesc: "내장된 CC-BY-4.0 영어 또는 한국어 샘플 음성으로 즉시 복제 합성을 실행합니다.",
+    quickSampleEn: "영어 샘플 음성 (3.9초)",
+    quickSampleKo: "한국어 샘플 음성 (4.7초)",
+    trySampleBtn: "샘플 음성으로 바로 체험 (마이크 불필요)",
+    trySampleRunningBtn: "샘플 데모 실행 중…",
+    loadPrivacyNote:
+      "약 261 MiB 최초 1회 다운로드 · 브라우저에 캐시 저장 · 100% 로컬 실행, 음성은 절대 업로드되지 않습니다",
     modelSectionTitle: "모델 및 런타임",
     modelSectionDesc:
-      "SHA-256 청크 샤드를 한 번만 내려받아 로컬 캐시에 저장하고 공유 12Hz 코덱을 모델 간 재사용합니다.",
+      "SHA-256 검증 샤드를 R2 -> Hugging Face 자동 페일오버로 한 번만 받아 공유 12Hz 코덱을 재사용합니다.",
     cacheNotLoaded: "캐시: 미로드",
     codecPending: "12Hz 코덱: 대기",
+    sourcePending: "소스: 미로드",
+    sourceLabelPrefix: "소스",
     m5Meta: "50M 파라미터 · 영어 / 한국어 · WebGPU & CPU",
     statusActive: "사용 가능",
     variantLabel: "양자화",
@@ -237,7 +315,11 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     qwenNote: "동일한 12Hz 오디오 코덱 캐시를 공유합니다 (코덱 재다운로드 0 MB).",
     sovitsMeta: "1분 파인튜닝 커스텀 보이스",
     sovitsNote: "커스텀 체크포인트 로더 훅 (.ckpt / .safetensors 슬롯 예약됨).",
-    modelBaseLabel: "매니페스트 기본 URL",
+    endpointSettingsSummary: "엔드포인트 및 페일오버 설정 (R2 + Hugging Face)",
+    modelBaseLabel: "기본 모델 URL (Cloudflare R2)",
+    modelMirrorLabel: "미러 폴백 URL (Hugging Face Hub)",
+    modelMirrorPlaceholder: "비워 두면 미러 폴백 비활성화",
+    resetEndpointsBtn: "기본값 복원",
     backendSelectLabel: "실행 백엔드",
     storageSelectLabel: "캐시 저장소",
     loadModelBtn: "모델 로드",
@@ -287,6 +369,9 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     tBackend: "백엔드",
     tLoad: "로드",
     tCache: "캐시 / 12Hz 코덱",
+    tSource: "샤드 소스",
+    tBreakdown: "소스 내역",
+    tFailovers: "페일오버",
     tEncode: "인코딩",
     tLm: "LM",
     tDecode: "디코딩",
