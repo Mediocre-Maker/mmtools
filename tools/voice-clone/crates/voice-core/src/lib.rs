@@ -40,8 +40,8 @@ pub use quant::{
     DEFAULT_QUANT_GROUP_SIZE, MAX_EMBED_PART_F32_BYTES,
 };
 pub use qwen3_tts::{
-    compute_icl_cut_samples, decode_qwen3_waveform, resolve_qwen3_language, Qwen3CloneMode,
-    Qwen3Config, Qwen3GenerationOutput, Qwen3PackageLoader, Qwen3SamplingConfig,
-    Qwen3Stage3Trace, Qwen3Tts,
+    compute_icl_cut_samples, decode_qwen3_waveform, decode_qwen3_waveform_async,
+    resolve_qwen3_language, Qwen3CloneMode, Qwen3Config, Qwen3GenerationOutput,
+    Qwen3PackageLoader, Qwen3SamplingConfig, Qwen3Stage3Trace, Qwen3Tts,
 };
 pub use sampling::{SamplingConfig, DEFAULT_READBACK_BATCH_FRAMES};

@@ -1029,7 +1029,12 @@ fn write_package_dir(
         )));
     }
 
-    let mut policy = PrecisionPolicy::describe(dtype, group_size, max_tensor_buffer_bytes);
+    let mut policy = PrecisionPolicy::describe_for_package(
+        package_kind,
+        dtype,
+        group_size,
+        max_tensor_buffer_bytes,
+    );
     for e in &entries {
         record_format_counts(&mut policy, e.format, e.numel, e.data.len());
     }
@@ -1475,7 +1480,11 @@ pub fn export_chunked_bundle(
             .map_err(|e| VoiceError::Safetensors(format!("{name}: {e}")))?;
         let shape = view.shape().to_vec();
         if (!is_qwen3 && (name == "text_embeddings.weight" || name == "audio_embeddings.weight"))
-            || (is_qwen3 && name == "talker.model.text_embedding.weight")
+            || (is_qwen3
+                && (name == "talker.model.text_embedding.weight"
+                    || name == "talker.model.codec_embedding.weight"
+                    || (name.starts_with("talker.code_predictor.model.codec_embedding.")
+                        && name.ends_with(".weight"))))
         {
             let mut parts = split_embedding_entries(
                 &name,
@@ -1590,175 +1599,302 @@ pub fn export_chunked_bundle(
         )?;
     }
 
-    // 2. Build shared 12Hz codec chunked sub-package with pre-normalized RVQ codebooks & tiled convs.
+    // 2. Build or reuse verified shared 12Hz codec chunked sub-package.
     let resolved_codec_dir = resolve_package_dir(codec_dir, "codec")?;
     let codec_ckpt_path = resolved_codec_dir.join("model.safetensors");
-    let source_codec_sha256 = sha256_file(&codec_ckpt_path)?;
-    let shared_identity = SharedCodecIdentity::for_package(
-        expected_shared_codec_sha256,
-        &source_codec_sha256,
-        dtype,
-        effective_group,
-    );
+    let codec_manifest_in = resolved_codec_dir.join("manifest.json");
+    let codec_dir_out = out_dir.join("codec");
 
-    let codec_bytes = read_file_bytes(&codec_ckpt_path)?;
-    let codec_st = SafeTensors::deserialize(&codec_bytes)
-        .map_err(|e| VoiceError::Safetensors(e.to_string()))?;
-    let mut codec_names: Vec<String> = codec_st.names().into_iter().map(|s| s.to_string()).collect();
-    codec_names.sort();
-
-    // First pass: detect tiled conv weights so their companion biases are tiled identically.
-    let mut split_bias_parts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut codec_entries = Vec::new();
-    let mut deferred_biases: Vec<(String, Vec<f32>)> = Vec::new();
-
-    for name in codec_names {
-        if name.ends_with(".cluster_usage")
-            || name.ends_with(".initialized")
-            || is_unused_codec_tensor(&name)
-        {
-            continue;
+    let (codec_manifest, codec_manifest_path, shared_identity) = if !codec_ckpt_path.exists()
+        && codec_manifest_in.exists()
+    {
+        let existing_codec_manifest = load_package_manifest(&codec_manifest_in)?;
+        if existing_codec_manifest.schema_version != PACKAGE_SCHEMA_VERSION {
+            return Err(VoiceError::InvalidConfig(format!(
+                "pre-chunked codec schema_version {} != {PACKAGE_SCHEMA_VERSION}",
+                existing_codec_manifest.schema_version
+            )));
         }
-        if let Some(prefix) = name
-            .strip_suffix(".embed_sum")
-            .or_else(|| name.strip_suffix(".embedding_sum"))
-        {
-            let sum_view = codec_st
+        if existing_codec_manifest.package_kind != "shared-codec-12hz" {
+            return Err(VoiceError::InvalidConfig(format!(
+                "pre-chunked codec package_kind `{}` != `shared-codec-12hz`",
+                existing_codec_manifest.package_kind
+            )));
+        }
+        if existing_codec_manifest.dtype != dtype.as_str() {
+            return Err(VoiceError::InvalidConfig(format!(
+                "pre-chunked codec dtype `{}` does not match requested `{}`",
+                existing_codec_manifest.dtype,
+                dtype.as_str()
+            )));
+        }
+        if existing_codec_manifest.group_size != effective_group {
+            return Err(VoiceError::InvalidConfig(format!(
+                "pre-chunked codec group_size {} does not match requested {effective_group}",
+                existing_codec_manifest.group_size
+            )));
+        }
+        if existing_codec_manifest.max_shard_bytes > SHARD_MAX_BYTES as u64 {
+            return Err(VoiceError::InvalidConfig(format!(
+                "pre-chunked codec max_shard_bytes {} exceeds {SHARD_MAX_BYTES}",
+                existing_codec_manifest.max_shard_bytes
+            )));
+        }
+        if existing_codec_manifest.max_tensor_buffer_bytes > MAX_TENSOR_BUFFER_BYTES {
+            return Err(VoiceError::InvalidConfig(format!(
+                "pre-chunked codec max_tensor_buffer_bytes {} exceeds {MAX_TENSOR_BUFFER_BYTES}",
+                existing_codec_manifest.max_tensor_buffer_bytes
+            )));
+        }
+        let shared = existing_codec_manifest
+            .shared_codec_12hz
+            .clone()
+            .ok_or_else(|| {
+                VoiceError::InvalidConfig(
+                    "pre-chunked codec manifest missing shared_codec_12hz identity".to_string(),
+                )
+            })?;
+        if shared.upstream_safetensors_sha256 != expected_shared_codec_sha256 {
+            return Err(VoiceError::InvalidConfig(format!(
+                "pre-chunked codec upstream SHA-256 {} != expected {expected_shared_codec_sha256}",
+                shared.upstream_safetensors_sha256
+            )));
+        }
+        let same_dir = std::fs::canonicalize(&resolved_codec_dir).ok()
+            == std::fs::canonicalize(&codec_dir_out).ok();
+        for shard in &existing_codec_manifest.shards {
+            let src_shard = resolved_codec_dir.join(&shard.path);
+            let meta = std::fs::metadata(&src_shard).map_err(|source| VoiceError::Io {
+                path: src_shard.clone(),
+                source,
+            })?;
+            if meta.len() != shard.bytes {
+                return Err(VoiceError::Safetensors(format!(
+                    "pre-chunked codec shard {} size mismatch: expected {}, got {}",
+                    shard.path,
+                    shard.bytes,
+                    meta.len()
+                )));
+            }
+            let actual_sha = sha256_file(&src_shard)?;
+            if actual_sha != shard.sha256 {
+                return Err(VoiceError::Safetensors(format!(
+                    "pre-chunked codec shard {} SHA-256 mismatch: expected {}, got {actual_sha}",
+                    shard.path, shard.sha256
+                )));
+            }
+            if !same_dir {
+                copy_if_exists(&src_shard, &codec_dir_out.join(&shard.path))?;
+            }
+        }
+        let dst_manifest = codec_dir_out.join("manifest.json");
+        if !same_dir {
+            copy_if_exists(&codec_manifest_in, &dst_manifest)?;
+            copy_if_exists(
+                &resolved_codec_dir.join("config.json"),
+                &codec_dir_out.join("config.json"),
+            )?;
+        }
+        (existing_codec_manifest, dst_manifest, shared)
+    } else {
+        let source_codec_sha256 = sha256_file(&codec_ckpt_path)?;
+        let shared_identity = SharedCodecIdentity::for_package(
+            expected_shared_codec_sha256,
+            &source_codec_sha256,
+            dtype,
+            effective_group,
+        );
+
+        let codec_bytes = read_file_bytes(&codec_ckpt_path)?;
+        let codec_st = SafeTensors::deserialize(&codec_bytes)
+            .map_err(|e| VoiceError::Safetensors(e.to_string()))?;
+        let mut codec_names: Vec<String> =
+            codec_st.names().into_iter().map(|s| s.to_string()).collect();
+        codec_names.sort();
+
+        // First pass: detect tiled conv weights so their companion biases are tiled identically.
+        let mut split_bias_parts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut codec_entries = Vec::new();
+        let mut deferred_biases: Vec<(String, Vec<f32>)> = Vec::new();
+
+        for name in codec_names {
+            if name.ends_with(".cluster_usage")
+                || name.ends_with(".initialized")
+                || is_unused_codec_tensor(&name)
+            {
+                continue;
+            }
+            if let Some(prefix) = name
+                .strip_suffix(".embed_sum")
+                .or_else(|| name.strip_suffix(".embedding_sum"))
+            {
+                let sum_view = codec_st
+                    .tensor(&name)
+                    .map_err(|e| VoiceError::Safetensors(format!("{name}: {e}")))?;
+                let usage_key = format!("{prefix}.cluster_usage");
+                let usage_view = codec_st
+                    .tensor(&usage_key)
+                    .map_err(|e| VoiceError::Safetensors(format!("{usage_key}: {e}")))?;
+                let sum =
+                    decode_safetensors_slice_to_f32(sum_view.dtype(), sum_view.data(), &name)?;
+                let usage = decode_safetensors_slice_to_f32(
+                    usage_view.dtype(),
+                    usage_view.data(),
+                    &usage_key,
+                )?;
+                let shape = sum_view.shape().to_vec();
+                let [rows, cols] = [shape[0], shape[1]];
+                let mut norm = vec![0.0f32; sum.len()];
+                for r in 0..rows {
+                    let d = usage[r].max(ema_eps);
+                    for c in 0..cols {
+                        norm[r * cols + c] = sum[r * cols + c] / d;
+                    }
+                }
+                let embed_name = format!("{prefix}.embed");
+                let fmt = PrecisionPolicy::select_tensor_format(dtype, &embed_name, &shape);
+                let g = if fmt.uses_groups() {
+                    effective_group
+                } else {
+                    0
+                };
+                let numel = norm.len();
+                let data = encode_tensor(&norm, fmt, g)?;
+                codec_entries.push(PendingEntry {
+                    name: embed_name,
+                    role: TensorRole::HostFloatVec,
+                    format: fmt,
+                    group_size: g,
+                    shape,
+                    numel,
+                    runtime_buffer_bytes: numel * 4,
+                    data,
+                });
+                continue;
+            }
+
+            let view = codec_st
                 .tensor(&name)
                 .map_err(|e| VoiceError::Safetensors(format!("{name}: {e}")))?;
-            let usage_key = format!("{prefix}.cluster_usage");
-            let usage_view = codec_st
-                .tensor(&usage_key)
-                .map_err(|e| VoiceError::Safetensors(format!("{usage_key}: {e}")))?;
-            let sum = decode_safetensors_slice_to_f32(sum_view.dtype(), sum_view.data(), &name)?;
-            let usage =
-                decode_safetensors_slice_to_f32(usage_view.dtype(), usage_view.data(), &usage_key)?;
-            let shape = sum_view.shape().to_vec();
-            let [rows, cols] = [shape[0], shape[1]];
-            let mut norm = vec![0.0f32; sum.len()];
-            for r in 0..rows {
-                let d = usage[r].max(ema_eps);
-                for c in 0..cols {
-                    norm[r * cols + c] = sum[r * cols + c] / d;
+            let shape = view.shape().to_vec();
+            let vals = decode_safetensors_slice_to_f32(view.dtype(), view.data(), &name)?;
+
+            if name.ends_with(".embed") {
+                let fmt = PrecisionPolicy::select_tensor_format(dtype, &name, &shape);
+                let g = if fmt.uses_groups() {
+                    effective_group
+                } else {
+                    0
+                };
+                let numel = vals.len();
+                let data = encode_tensor(&vals, fmt, g)?;
+                codec_entries.push(PendingEntry {
+                    name,
+                    role: TensorRole::HostFloatVec,
+                    format: fmt,
+                    group_size: g,
+                    shape,
+                    numel,
+                    runtime_buffer_bytes: numel * 4,
+                    data,
+                });
+            } else if name.ends_with(".conv.weight") {
+                let is_tconv = is_transposed_conv_weight(&name);
+                let (mut parts, split_count) = split_conv_weight_entries(
+                    &name,
+                    &vals,
+                    &shape,
+                    is_tconv,
+                    dtype,
+                    effective_group,
+                )?;
+                if let Some(n) = split_count {
+                    let bias_name = name.replace(".weight", ".bias");
+                    split_bias_parts.insert(bias_name, n);
                 }
-            }
-            let embed_name = format!("{prefix}.embed");
-            let fmt = PrecisionPolicy::select_tensor_format(dtype, &embed_name, &shape);
-            let g = if fmt.uses_groups() { effective_group } else { 0 };
-            let numel = norm.len();
-            let data = encode_tensor(&norm, fmt, g)?;
-            codec_entries.push(PendingEntry {
-                name: embed_name,
-                role: TensorRole::HostFloatVec,
-                format: fmt,
-                group_size: g,
-                shape,
-                numel,
-                runtime_buffer_bytes: numel * 4,
-                data,
-            });
-            continue;
-        }
-
-        let view = codec_st
-            .tensor(&name)
-            .map_err(|e| VoiceError::Safetensors(format!("{name}: {e}")))?;
-        let shape = view.shape().to_vec();
-        let vals = decode_safetensors_slice_to_f32(view.dtype(), view.data(), &name)?;
-
-        if name.ends_with(".embed") {
-            let fmt = PrecisionPolicy::select_tensor_format(dtype, &name, &shape);
-            let g = if fmt.uses_groups() { effective_group } else { 0 };
-            let numel = vals.len();
-            let data = encode_tensor(&vals, fmt, g)?;
-            codec_entries.push(PendingEntry {
-                name,
-                role: TensorRole::HostFloatVec,
-                format: fmt,
-                group_size: g,
-                shape,
-                numel,
-                runtime_buffer_bytes: numel * 4,
-                data,
-            });
-        } else if name.ends_with(".conv.weight") {
-            let is_tconv = is_transposed_conv_weight(&name);
-            let (mut parts, split_count) =
-                split_conv_weight_entries(&name, &vals, &shape, is_tconv, dtype, effective_group)?;
-            if let Some(n) = split_count {
-                let bias_name = name.replace(".weight", ".bias");
-                split_bias_parts.insert(bias_name, n);
-            }
-            codec_entries.append(&mut parts);
-        } else if name.ends_with(".conv.bias") {
-            deferred_biases.push((name, vals));
-        } else {
-            let numel = vals.len();
-            let fmt = PrecisionPolicy::select_tensor_format(dtype, &name, &shape);
-            let g = if fmt.uses_groups() { effective_group } else { 0 };
-            let role = if is_linear_weight_name(&name) {
-                TensorRole::DeviceLinearTransposed
+                codec_entries.append(&mut parts);
+            } else if name.ends_with(".conv.bias") {
+                deferred_biases.push((name, vals));
             } else {
-                TensorRole::DeviceFloat
-            };
-            let data = encode_tensor(&vals, fmt, g)?;
-            codec_entries.push(PendingEntry {
-                name,
-                role,
-                format: fmt,
-                group_size: g,
-                shape,
-                numel,
-                runtime_buffer_bytes: numel * 4,
-                data,
-            });
+                let numel = vals.len();
+                let fmt = PrecisionPolicy::select_tensor_format(dtype, &name, &shape);
+                let g = if fmt.uses_groups() {
+                    effective_group
+                } else {
+                    0
+                };
+                let role = if is_linear_weight_name(&name) {
+                    TensorRole::DeviceLinearTransposed
+                } else {
+                    TensorRole::DeviceFloat
+                };
+                let data = encode_tensor(&vals, fmt, g)?;
+                codec_entries.push(PendingEntry {
+                    name,
+                    role,
+                    format: fmt,
+                    group_size: g,
+                    shape,
+                    numel,
+                    runtime_buffer_bytes: numel * 4,
+                    data,
+                });
+            }
         }
-    }
 
-    for (bias_name, vals) in deferred_biases {
-        if let Some(&num_parts) = split_bias_parts.get(&bias_name) {
-            let mut parts = split_conv_bias_entries(&bias_name, &vals, num_parts)?;
-            codec_entries.append(&mut parts);
-        } else {
-            let numel = vals.len();
-            let data = encode_tensor(&vals, WeightFormat::F32, 0)?;
-            codec_entries.push(PendingEntry {
-                name: bias_name,
-                role: TensorRole::DeviceFloat,
-                format: WeightFormat::F32,
-                group_size: 0,
-                shape: vec![numel],
-                numel,
-                runtime_buffer_bytes: numel * 4,
-                data,
-            });
+        for (bias_name, vals) in deferred_biases {
+            if let Some(&num_parts) = split_bias_parts.get(&bias_name) {
+                let mut parts = split_conv_bias_entries(&bias_name, &vals, num_parts)?;
+                codec_entries.append(&mut parts);
+            } else {
+                let numel = vals.len();
+                let data = encode_tensor(&vals, WeightFormat::F32, 0)?;
+                codec_entries.push(PendingEntry {
+                    name: bias_name,
+                    role: TensorRole::DeviceFloat,
+                    format: WeightFormat::F32,
+                    group_size: 0,
+                    shape: vec![numel],
+                    numel,
+                    runtime_buffer_bytes: numel * 4,
+                    data,
+                });
+            }
         }
-    }
-    drop(codec_st);
-    drop(codec_bytes);
+        drop(codec_st);
+        drop(codec_bytes);
 
-    let codec_dir_out = out_dir.join("codec");
-    let (codec_manifest, codec_manifest_path) = write_package_dir(
-        &codec_dir_out,
-        "shared-codec-12hz",
-        "Qwen/Qwen3-TTS-Tokenizer-12Hz",
-        dtype,
-        effective_group,
-        shard_target_bytes,
-        true,
-        Some(shared_identity.clone()),
-        codec_entries,
-    )?;
-    copy_if_exists(
-        &resolved_codec_dir.join("config.json"),
-        &codec_dir_out.join("config.json"),
-    )?;
+        let (codec_manifest, codec_manifest_path) = write_package_dir(
+            &codec_dir_out,
+            "shared-codec-12hz",
+            "Qwen/Qwen3-TTS-Tokenizer-12Hz",
+            dtype,
+            effective_group,
+            shard_target_bytes,
+            true,
+            Some(shared_identity.clone()),
+            codec_entries,
+        )?;
+        copy_if_exists(
+            &resolved_codec_dir.join("config.json"),
+            &codec_dir_out.join("config.json"),
+        )?;
+        (codec_manifest, codec_manifest_path, shared_identity)
+    };
 
     let max_tensor_buffer_bytes = lm_manifest
         .max_tensor_buffer_bytes
         .max(codec_manifest.max_tensor_buffer_bytes);
-    let mut bundle_policy =
-        PrecisionPolicy::describe(dtype, effective_group, max_tensor_buffer_bytes);
+    let mut bundle_policy = PrecisionPolicy::describe_for_package(
+        if is_qwen3 {
+            "qwen3-voice-clone-bundle"
+        } else {
+            "m5-voice-clone-bundle"
+        },
+        dtype,
+        effective_group,
+        max_tensor_buffer_bytes,
+    );
     for (fmt, counts) in &lm_manifest.precision_policy.counts_by_format {
         let b = bundle_policy.counts_by_format.entry(fmt.clone()).or_default();
         b.tensors += counts.tensors;
@@ -1956,5 +2092,126 @@ mod tests {
         let b = acc.tensor_1d("lin.bias", 8, &device).unwrap();
         assert_eq!(w.dims(), [8, 8]);
         assert_eq!(b.dims(), [8]);
+    }
+
+    #[test]
+    fn host_quant_embedding_roundtrip_and_prechunked_codec_reuse() {
+        use std::collections::HashMap;
+        let tmp = std::env::temp_dir().join(format!("voice_pkg_reuse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let lm_src = tmp.join("lm_src");
+        let pre_codec = tmp.join("pre_codec");
+        let out_dir = tmp.join("out_bundle");
+        std::fs::create_dir_all(&lm_src).unwrap();
+        std::fs::create_dir_all(&pre_codec).unwrap();
+
+        let emb_vals: Vec<f32> = (0..(16 * 64)).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let emb_bytes: Vec<u8> = emb_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut tmap: HashMap<String, safetensors::tensor::TensorView<'_>> = HashMap::new();
+        tmap.insert(
+            "talker.model.codec_embedding.weight".to_string(),
+            safetensors::tensor::TensorView::new(Dtype::F32, vec![16, 64], &emb_bytes).unwrap(),
+        );
+        let st_bytes = safetensors::tensor::serialize(tmap, None).unwrap();
+        std::fs::write(lm_src.join("model.safetensors"), &st_bytes).unwrap();
+        std::fs::write(
+            lm_src.join("config.json"),
+            r#"{"model_type":"qwen3_tts"}"#,
+        )
+        .unwrap();
+        std::fs::write(lm_src.join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+
+        let fake_upstream_sha = "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258";
+        let shared = SharedCodecIdentity::for_package(
+            fake_upstream_sha,
+            fake_upstream_sha,
+            WeightFormat::Q4,
+            32,
+        );
+        let c_vals = vec![0.25f32; 64];
+        let c_entries = vec![PendingEntry {
+            name: "codec.norm.weight".to_string(),
+            role: TensorRole::DeviceFloat,
+            format: WeightFormat::F32,
+            group_size: 0,
+            shape: vec![64],
+            numel: 64,
+            runtime_buffer_bytes: 256,
+            data: encode_tensor(&c_vals, WeightFormat::F32, 0).unwrap(),
+        }];
+        let (c_manifest, c_manifest_path) = write_package_dir(
+            &pre_codec,
+            "shared-codec-12hz",
+            "Qwen/Qwen3-TTS-Tokenizer-12Hz",
+            WeightFormat::Q4,
+            32,
+            SHARD_DEFAULT_TARGET_BYTES,
+            true,
+            Some(shared),
+            c_entries,
+        )
+        .unwrap();
+        std::fs::write(pre_codec.join("config.json"), "{}").unwrap();
+        let orig_manifest_bytes = read_file_bytes(&c_manifest_path).unwrap();
+        let orig_shard_sha = c_manifest.shards[0].sha256.clone();
+
+        let summary = export_chunked_bundle(
+            &lm_src,
+            &pre_codec,
+            &out_dir,
+            WeightFormat::Q4,
+            32,
+            SHARD_DEFAULT_TARGET_BYTES,
+            fake_upstream_sha,
+            1e-5,
+        )
+        .unwrap();
+        assert_eq!(summary.codec_shard_count, 1);
+        let copied_manifest = read_file_bytes(&out_dir.join("codec/manifest.json")).unwrap();
+        assert_eq!(copied_manifest, orig_manifest_bytes);
+        let copied_shard = out_dir.join("codec").join(&c_manifest.shards[0].path);
+        assert_eq!(sha256_file(&copied_shard).unwrap(), orig_shard_sha);
+
+        let lm_manifest = load_package_manifest(&out_dir.join("lm/manifest.json")).unwrap();
+        let entry = lm_manifest
+            .tensors
+            .iter()
+            .find(|t| t.name == "talker.model.codec_embedding.weight.part0")
+            .unwrap();
+        assert!(matches!(entry.role, TensorRole::HostQuantEmbeddingPart { .. }));
+        let device = resolve_device(BackendChoice::Cpu).unwrap();
+        let mut acc = PackageTensorAccumulator::new(lm_manifest, device.clone()).unwrap();
+        stream_package_shards_from_dir(&out_dir.join("lm"), &mut acc).unwrap();
+        let emb = acc
+            .quant_embedding("talker.model.codec_embedding.weight", [16, 64])
+            .unwrap();
+        let row = emb
+            .lookup_tensor_2d(&[3], &device)
+            .unwrap()
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        for j in 0..64 {
+            assert!((row[j] - emb_vals[3 * 64 + j]).abs() < 1e-4);
+        }
+
+        let bad_shard = pre_codec.join(&c_manifest.shards[0].path);
+        let mut tampered = read_file_bytes(&bad_shard).unwrap();
+        tampered[0] ^= 0x01;
+        std::fs::write(&bad_shard, tampered).unwrap();
+        let out_bad = tmp.join("out_bad");
+        assert!(export_chunked_bundle(
+            &lm_src,
+            &pre_codec,
+            &out_bad,
+            WeightFormat::Q4,
+            32,
+            SHARD_DEFAULT_TARGET_BYTES,
+            fake_upstream_sha,
+            1e-5,
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

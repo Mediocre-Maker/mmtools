@@ -131,6 +131,11 @@ pub fn compute_qwen3_mel_spectrogram(wav_24k: &[f32]) -> Result<(Vec<f32>, usize
         )));
     }
     let t_mel = (padded.len() - MEL_N_FFT) / MEL_HOP_LENGTH + 1;
+    if t_mel <= 4 {
+        return Err(VoiceError::Audio(format!(
+            "reference audio too short for ECAPA-TDNN reflect padding (t_mel={t_mel}, need > 4)"
+        )));
+    }
     let n_freqs = MEL_N_FFT / 2 + 1;
     let window: Vec<f32> = audio::hann_window(MEL_WIN_LENGTH)
         .into_iter()

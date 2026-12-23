@@ -144,6 +144,29 @@ pub struct PrecisionPolicy;
 impl PrecisionPolicy {
     /// Returns true if `name` is a sensitive layer kept at `Q8` inside `Q4` packages.
     pub fn is_q4_sensitive_layer(name: &str) -> bool {
+        // Qwen3-TTS explicit mixed-precision policy (checked before generic `.self_attn.`).
+        if name.starts_with("speaker_encoder.") {
+            return name.ends_with(".weight");
+        }
+        if name.starts_with("talker.") {
+            if name == "talker.codec_head.weight"
+                || name == "talker.model.codec_embedding.weight"
+                || (name.starts_with("talker.text_projection.") && name.ends_with(".weight"))
+                || name == "talker.code_predictor.small_to_mtp_projection.weight"
+                || (name.starts_with("talker.code_predictor.lm_head.") && name.ends_with(".weight"))
+                || (name.starts_with("talker.code_predictor.model.codec_embedding.")
+                    && name.ends_with(".weight"))
+                || (name.starts_with("talker.code_predictor.model.layers.")
+                    && name.contains(".self_attn.")
+                    && name.ends_with(".weight"))
+                || (name.starts_with("talker.model.layers.")
+                    && (name.ends_with(".self_attn.k_proj.weight")
+                        || name.ends_with(".self_attn.v_proj.weight")))
+            {
+                return true;
+            }
+            return false;
+        }
         // LM heads, audio embeddings, all 15 depth heads, and the 5-layer depth/MTP
         // decoder that govern codebook0/EOS and residual acoustic codebooks c1..c15.
         if name == "codebook0_head.weight"
@@ -151,16 +174,6 @@ impl PrecisionPolicy {
             || name == "audio_embeddings.weight"
             || name.starts_with("audio_head.")
             || (name.starts_with("decoder.layers.") && name.ends_with(".weight"))
-        {
-            return true;
-        }
-        // Qwen3-TTS sensitive layers: speaker encoder, code predictor, text projection,
-        // codec embedding, and codec LM head.
-        if (name.starts_with("speaker_encoder.") && name.ends_with(".weight"))
-            || name == "talker.codec_head.weight"
-            || name == "talker.model.codec_embedding.weight"
-            || (name.starts_with("talker.text_projection.") && name.ends_with(".weight"))
-            || (name.starts_with("talker.code_predictor.") && name.ends_with(".weight"))
         {
             return true;
         }
@@ -294,6 +307,34 @@ impl PrecisionPolicy {
             rules,
             counts_by_format: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Build a package-aware precision policy document while keeping `shared-codec-12hz`
+    /// and `M5-TTS` manifests byte-for-byte identical to [`Self::describe`].
+    pub fn describe_for_package(
+        package_kind: &str,
+        target_dtype: WeightFormat,
+        group_size: usize,
+        max_single_tensor_f32_bytes: usize,
+    ) -> PrecisionPolicyDoc {
+        let mut doc = Self::describe(target_dtype, group_size, max_single_tensor_f32_bytes);
+        if package_kind == "qwen3-tts-lm" || package_kind == "qwen3-voice-clone-bundle" {
+            doc.host_embedding_rows_per_part = embed_part_rows_for_dim(2_048);
+            if target_dtype == WeightFormat::Q4 {
+                doc.rules = vec![
+                    format!(
+                        "1D tensors and small tensors (numel < {SMALL_TENSOR_F32_THRESHOLD}) kept in F32 (RMSNorm/LayerNorm, q_norm/k_norm, biases, Res2Net 64x64x3 convs, SnakeBeta, LayerScale, edge/depthwise convs)."
+                    ),
+                    format!(
+                        "Sensitive Qwen3 layers kept in group-{group_size} Q8: speaker_encoder.* weights (ECAPA-TDNN), talker.text_projection.*, talker.codec_head, talker.model.codec_embedding (host-sharded), talker.code_predictor.small_to_mtp_projection, talker.code_predictor.lm_head.*, talker.code_predictor.model.codec_embedding.* (host-sharded), talker.code_predictor.model.layers.*.self_attn.*, talker.model.layers.*.self_attn.{{k_proj,v_proj}}, plus shared 12Hz codec sensitive layers (RVQ codebooks, input_proj/output_proj, pre_conv, pre_transformer, upsample.*.0, decoder.decoder.0/2/3/4, decoder.decoder.1.block.2/3/4, encoder.downsample, encoder.encoder.layers.* except layers.12)."
+                    ),
+                    format!(
+                        "Bulk Qwen3 layers quantized to group-{group_size} Affine-MSE Q4 (f16 scale + f16 min + unsigned 0..=15 packed nibbles): talker.model.text_embedding (host-sharded in 2,048-row parts), talker.model.layers.*.mlp.{{gate_proj,up_proj,down_proj}}, talker.model.layers.*.self_attn.{{q_proj,o_proj}}, talker.code_predictor.model.layers.*.mlp.{{gate_proj,up_proj,down_proj}}, plus shared 12Hz codec bulk layers (encoder_transformer MLPs, encoder.encoder.layers.12, decoder.upsample.*.1.pwconv*, decoder.decoder.1.block.1)."
+                    ),
+                ];
+            }
+        }
+        doc
     }
 }
 
@@ -1168,6 +1209,24 @@ mod tests {
             "talker.code_predictor.lm_head.0.weight"
         ));
         assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.code_predictor.model.codec_embedding.0.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.code_predictor.model.layers.0.self_attn.q_proj.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.code_predictor.model.layers.0.self_attn.k_proj.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.code_predictor.small_to_mtp_projection.weight"
+        ));
+        assert!(!PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.code_predictor.model.layers.0.mlp.gate_proj.weight"
+        ));
+        assert!(!PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.code_predictor.model.layers.0.mlp.down_proj.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
             "talker.text_projection.linear_fc1.weight"
         ));
         assert!(PrecisionPolicy::is_q4_sensitive_layer(
@@ -1176,12 +1235,30 @@ mod tests {
         assert!(PrecisionPolicy::is_q4_sensitive_layer(
             "talker.model.codec_embedding.weight"
         ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.model.layers.0.self_attn.k_proj.weight"
+        ));
+        assert!(PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.model.layers.0.self_attn.v_proj.weight"
+        ));
+        assert!(!PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.model.layers.0.self_attn.q_proj.weight"
+        ));
+        assert!(!PrecisionPolicy::is_q4_sensitive_layer(
+            "talker.model.layers.0.self_attn.o_proj.weight"
+        ));
         assert!(!PrecisionPolicy::is_q4_sensitive_layer(
             "talker.model.text_embedding.weight"
         ));
         assert!(!PrecisionPolicy::is_q4_sensitive_layer(
             "talker.model.layers.0.mlp.down_proj.weight"
         ));
+        let qwen_doc = PrecisionPolicy::describe_for_package("qwen3-tts-lm", WeightFormat::Q4, 32, 16 * 1024 * 1024);
+        assert_eq!(qwen_doc.host_embedding_rows_per_part, 2_048);
+        let codec_doc = PrecisionPolicy::describe_for_package("shared-codec-12hz", WeightFormat::Q4, 32, 18 * 1024 * 1024);
+        let base_doc = PrecisionPolicy::describe(WeightFormat::Q4, 32, 18 * 1024 * 1024);
+        assert_eq!(codec_doc.host_embedding_rows_per_part, base_doc.host_embedding_rows_per_part);
+        assert_eq!(codec_doc.rules, base_doc.rules);
         assert_eq!(embed_part_rows_for_dim(512), 8_192);
         assert_eq!(embed_part_rows_for_dim(2_048), 2_048);
         assert_eq!(embed_part_rows_for_dim(2_048) * 2_048 * 4, MAX_EMBED_PART_F32_BYTES);

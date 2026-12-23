@@ -131,6 +131,209 @@ pub fn sample_logits_gpu(
     sample_full_vocab_gpu(&masked, cfg.temperature, u)
 }
 
+/// Select one token ID (`Tensor<1, Int>` shaped `[1]`) completely on device with zero readback,
+/// supporting combined `top_k` and nucleus (`top_p`) filtering without calling `float_sort`.
+pub fn sample_logits_topk_topp_gpu(
+    logits: &Tensor<2>,
+    do_sample: bool,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut Xoshiro256StarStar,
+    device: &Device,
+) -> Tensor<1, Int> {
+    if !do_sample || temperature <= 0.0 {
+        return logits.clone().argmax(1).reshape([1]);
+    }
+    let vocab_size = logits.dims()[1];
+    let eff_k = if top_k == 0 {
+        vocab_size
+    } else {
+        top_k.clamp(1, vocab_size)
+    };
+    if top_p <= 0.0 || top_p >= 1.0 {
+        let cfg = SamplingConfig {
+            greedy: false,
+            temperature,
+            topk: eff_k,
+            ..Default::default()
+        };
+        return sample_logits_gpu(logits, &cfg, rng, device);
+    }
+
+    let u = (rng.next_f64() as f32).clamp(0.0, f32::from_bits(1.0f32.to_bits() - 1));
+    if eff_k == 1 {
+        return logits.clone().argmax(1).reshape([1]);
+    }
+
+    if eff_k <= MAX_GPU_TOPK_DIRECT {
+        let (top_vals, top_idx) = logits.clone().topk_with_indices(eff_k, 1); // [1, k]
+        let max_val = top_vals.clone().narrow(1, 0, 1).clamp_min(-1e30);
+        let weights = ((top_vals - max_val) / temperature).exp();
+        let cdf = weights.clone().cumsum(1);
+        let sum = cdf.clone().narrow(1, eff_k - 1, 1);
+        // `cdf_before[0] == 0.0`, so `cdf_before > sum * top_p` always retains at least slot 0.
+        let cdf_before = cdf - weights.clone();
+        let kept_weights = weights.mask_fill(cdf_before.greater(sum * top_p), 0.0);
+        let kept_cdf = kept_weights.cumsum(1);
+        let kept_sum = kept_cdf.clone().narrow(1, eff_k - 1, 1);
+        let target = kept_sum.clone() * u;
+        let valid = kept_sum.greater_elem(0.0).int();
+        let slot = (kept_cdf.lower_equal(target).int().sum_dim(1) * valid)
+            .clamp(0, (eff_k - 1) as i64)
+            .reshape([1]);
+        return top_idx.reshape([eff_k]).select(0, slot).reshape([1]);
+    }
+
+    // Intermediate/full vocab with nucleus filtering: pairwise descending precedence on GPU (no sort).
+    let row = logits
+        .clone()
+        .reshape([vocab_size, 1])
+        .expand([vocab_size, vocab_size]);
+    let col = logits
+        .clone()
+        .reshape([1, vocab_size])
+        .expand([vocab_size, vocab_size]);
+    let idx = Tensor::<1, Int>::arange(0..vocab_size as i64, device);
+    let idx_row = idx
+        .clone()
+        .reshape([vocab_size, 1])
+        .expand([vocab_size, vocab_size]);
+    let idx_col = idx.reshape([1, vocab_size]).expand([vocab_size, vocab_size]);
+    let beats = col.clone().greater(row.clone()).int()
+        + col.equal(row).int() * idx_col.lower(idx_row).int();
+    let masked = if eff_k < vocab_size {
+        let rank = beats.clone().sum_dim(1).reshape([1, vocab_size]);
+        logits
+            .clone()
+            .mask_fill(rank.greater_equal_elem(eff_k as i64), f32::NEG_INFINITY)
+    } else {
+        logits.clone()
+    };
+    let max_val = masked.clone().max_dim(1).clamp_min(-1e30);
+    let weights = ((masked - max_val) / temperature).exp();
+    let sum = weights.clone().sum_dim(1);
+    let w_col = weights
+        .clone()
+        .reshape([1, vocab_size])
+        .expand([vocab_size, vocab_size]);
+    let cdf_before = (w_col * beats.float()).sum_dim(1).reshape([1, vocab_size]);
+    let kept_weights = weights.mask_fill(cdf_before.greater(sum * top_p), 0.0);
+    let kept_cdf = kept_weights.cumsum(1);
+    let kept_sum = kept_cdf.clone().narrow(1, vocab_size - 1, 1);
+    let target = kept_sum.clone() * u;
+    let valid = kept_sum.greater_elem(0.0).int();
+    (kept_cdf.lower_equal(target).int().sum_dim(1) * valid)
+        .clamp(0, (vocab_size - 1) as i64)
+        .reshape([1])
+}
+
+/// Fast CPU `f32` top-k + nucleus (`top_p`) sampler matching [`sample_logits_topk_topp_gpu`].
+pub fn sample_logits_topk_topp_host_f32(
+    logits: &[f32],
+    do_sample: bool,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut Xoshiro256StarStar,
+) -> usize {
+    if !do_sample || temperature <= 0.0 {
+        return argmax(logits);
+    }
+    let vocab_size = logits.len();
+    if vocab_size == 0 {
+        return 0;
+    }
+    let eff_k = if top_k == 0 {
+        vocab_size
+    } else {
+        top_k.clamp(1, vocab_size)
+    };
+    let u = (rng.next_f64() as f32).clamp(0.0, f32::from_bits(1.0f32.to_bits() - 1));
+    if eff_k == 1 {
+        return argmax(logits);
+    }
+
+    let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+    let cmp = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if eff_k < indexed.len() {
+        indexed.select_nth_unstable_by(eff_k - 1, cmp);
+        indexed.truncate(eff_k);
+    }
+    indexed.sort_by(cmp);
+
+    let use_vocab_order = eff_k > MAX_GPU_TOPK_DIRECT;
+    let max_val = indexed[0].1.max(-1e30);
+    let mut weights: Vec<f32> = indexed
+        .iter()
+        .map(|&(_, v)| ((v - max_val) / temperature).exp())
+        .collect();
+    let sum: f32 = weights.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return 0;
+    }
+
+    if top_p > 0.0 && top_p < 1.0 {
+        let cutoff = sum * top_p;
+        let mut cdf = 0.0f32;
+        for w in &mut weights {
+            let cdf_before = cdf;
+            cdf += *w;
+            if cdf_before > cutoff {
+                *w = 0.0;
+            }
+        }
+    }
+
+    if use_vocab_order {
+        let mut pairs: Vec<(usize, f32)> = indexed
+            .iter()
+            .zip(weights.iter())
+            .map(|(&(id, _), &w)| (id, w))
+            .collect();
+        pairs.sort_unstable_by_key(|&(id, _)| id);
+        let kept_sum: f32 = pairs.iter().map(|&(_, w)| w).sum();
+        if kept_sum <= 0.0 || !kept_sum.is_finite() {
+            return 0;
+        }
+        let target = kept_sum * u;
+        let mut cdf = 0.0f32;
+        let mut last_kept = 0usize;
+        let mut count_le = 0usize;
+        // Count vocab indices whose full-vocab cumulative sum <= target.
+        let mut full_w = vec![0.0f32; vocab_size];
+        for (id, w) in pairs {
+            full_w[id] = w;
+            if w > 0.0 {
+                last_kept = id;
+            }
+        }
+        for w in full_w {
+            cdf += w;
+            if cdf <= target {
+                count_le += 1;
+            }
+        }
+        let _ = last_kept;
+        return count_le.min(vocab_size - 1);
+    }
+
+    let kept_sum: f32 = weights.iter().sum();
+    if kept_sum <= 0.0 || !kept_sum.is_finite() {
+        return 0;
+    }
+    let target = kept_sum * u;
+    let mut cdf = 0.0f32;
+    let mut slot = 0usize;
+    for &w in &weights {
+        cdf += w;
+        if cdf <= target {
+            slot += 1;
+        }
+    }
+    indexed[slot.min(eff_k - 1)].0
+}
+
 /// Deterministic Xoshiro256** PRNG seeded through SplitMix64.
 #[derive(Debug, Clone)]
 pub struct Xoshiro256StarStar {
@@ -406,5 +609,38 @@ mod tests {
             tensor_data_to_i64_vec(sample_logits_gpu(&neg_inf, &k3_cfg, &mut r_inf, &device).to_data())
                 .unwrap()[0];
         assert_eq!(t_inf, 0);
+    }
+
+    #[test]
+    fn gpu_and_host_topk_topp_match_across_cutoffs() {
+        let device = crate::backend::resolve_device(crate::backend::BackendChoice::Cpu).unwrap();
+        let vals: Vec<f32> = (0..96)
+            .map(|i| ((i as f32) * 0.27).sin() * 2.5 + ((i as f32) * 0.09).cos())
+            .collect();
+        let logits = Tensor::<2>::from_data(TensorData::new(vals.clone(), [1, vals.len()]), &device);
+
+        for (top_k, top_p) in [(50, 1.0f32), (50, 0.9), (50, 0.5), (50, 0.01), (80, 0.85)] {
+            let mut rg = Xoshiro256StarStar::from_seed(1337);
+            let mut rh = Xoshiro256StarStar::from_seed(1337);
+            for _ in 0..12 {
+                let tg = tensor_data_to_i64_vec(
+                    sample_logits_topk_topp_gpu(&logits, true, 0.9, top_k, top_p, &mut rg, &device)
+                        .to_data(),
+                )
+                .unwrap()[0] as usize;
+                let th = sample_logits_topk_topp_host_f32(&vals, true, 0.9, top_k, top_p, &mut rh);
+                assert_eq!(tg, th, "mismatch for top_k={top_k} top_p={top_p}");
+            }
+        }
+        // Greedy ignores top_p and matches argmax.
+        let mut rg = Xoshiro256StarStar::from_seed(1);
+        let mut rh = Xoshiro256StarStar::from_seed(1);
+        let tg = tensor_data_to_i64_vec(
+            sample_logits_topk_topp_gpu(&logits, false, 0.9, 50, 0.5, &mut rg, &device).to_data(),
+        )
+        .unwrap()[0] as usize;
+        let th = sample_logits_topk_topp_host_f32(&vals, false, 0.9, 50, 0.5, &mut rh);
+        assert_eq!(tg, th);
+        assert_eq!(tg, argmax(&vals));
     }
 }

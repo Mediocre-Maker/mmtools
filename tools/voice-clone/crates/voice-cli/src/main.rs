@@ -195,11 +195,13 @@ enum Commands {
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
-        codec_dir: PathBuf,
+        codec_dir: Option<PathBuf>,
         #[arg(long)]
         out_dir: PathBuf,
         #[arg(long, value_enum, default_value_t = PrepDtype::F16)]
         dtype: PrepDtype,
+        #[arg(long)]
+        chunked: bool,
         #[arg(long, default_value_t = DEFAULT_QUANT_GROUP_SIZE)]
         group_size: usize,
         #[arg(long, default_value_t = SHARD_DEFAULT_TARGET_BYTES / (1024 * 1024))]
@@ -446,9 +448,10 @@ fn build_schema() -> serde_json::Value {
                 "args": [
                     { "name": "--model", "type": "enum(auto|m5-tts-50m|qwen3-tts-0.6b)", "default": "auto" },
                     { "name": "--model-dir", "type": "path", "required": true },
-                    { "name": "--codec-dir", "type": "path", "required": true },
+                    { "name": "--codec-dir", "type": "path", "required": false, "note": "optional when --model-dir contains speech_tokenizer/" },
                     { "name": "--out-dir", "type": "path", "required": true },
                     { "name": "--dtype", "type": "enum(f32|f16|q8|q4)", "default": "f16" },
+                    { "name": "--chunked", "type": "bool", "default": true, "note": "accepted explicitly; schema_version=2 chunked export is always enabled" },
                     { "name": "--group-size", "type": "usize", "default": DEFAULT_QUANT_GROUP_SIZE, "range": "8..=256" },
                     { "name": "--shard-max-mb", "type": "usize", "default": SHARD_DEFAULT_TARGET_BYTES / (1024 * 1024), "range": format!("{}..={}", SHARD_MIN_BYTES / (1024 * 1024), SHARD_MAX_BYTES / (1024 * 1024)) },
                     { "name": "--json", "type": "bool", "default": false }
@@ -649,13 +652,24 @@ fn run_inspect(
 fn run_prep(
     requested_model: CliModelKind,
     model_dir: &Path,
-    codec_dir: &Path,
+    codec_dir_opt: Option<&Path>,
     out_dir: &Path,
     dtype: PrepDtype,
     group_size: usize,
     shard_max_mb: usize,
 ) -> Result<PrepReport> {
     let _ = detect_model_kind(model_dir, requested_model)?;
+    let bundled_codec = model_dir.join("speech_tokenizer");
+    let codec_dir_buf = match codec_dir_opt {
+        Some(p) => p.to_path_buf(),
+        None if bundled_codec.exists() => bundled_codec,
+        None => {
+            return Err(VoiceError::InvalidArgument(
+                "--codec-dir is required when --model-dir does not contain speech_tokenizer/"
+                    .to_string(),
+            ));
+        }
+    };
     let min_mb = SHARD_MIN_BYTES / (1024 * 1024);
     let max_mb = SHARD_MAX_BYTES / (1024 * 1024);
     if !(min_mb..=max_mb).contains(&shard_max_mb) {
@@ -670,7 +684,7 @@ fn run_prep(
         )));
     }
     let target_bytes = shard_max_mb * 1024 * 1024;
-    let resolved_codec = resolve_package_dir(codec_dir, "codec")?;
+    let resolved_codec = resolve_package_dir(&codec_dir_buf, "codec")?;
     let summary = export_chunked_bundle(
         model_dir,
         &resolved_codec,
@@ -1032,13 +1046,14 @@ fn main() -> ExitCode {
             codec_dir,
             out_dir,
             dtype,
+            chunked: _,
             group_size,
             shard_max_mb,
             json,
         } => match run_prep(
             model,
             &model_dir,
-            &codec_dir,
+            codec_dir.as_deref(),
             &out_dir,
             dtype,
             group_size,
@@ -1287,6 +1302,26 @@ mod tests {
             "1.05",
             "--out",
             "/tmp/o.wav",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.command.is_json());
+    }
+
+    #[test]
+    fn cli_parses_qwen3_prep_chunked_flags() {
+        let cli = Cli::try_parse_from([
+            "voice-cli",
+            "prep",
+            "--model",
+            "qwen3-tts-0.6b",
+            "--dtype",
+            "q4",
+            "--chunked",
+            "--model-dir",
+            "/tmp/m",
+            "--out-dir",
+            "/tmp/o",
             "--json",
         ])
         .unwrap();

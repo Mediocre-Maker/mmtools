@@ -23,6 +23,8 @@ pub struct RotaryEmbedding {
     cached_len: usize,
     cos_cache: Option<Tensor<4>>,
     sin_cache: Option<Tensor<4>>,
+    cos_half_cache: Option<Tensor<4>>,
+    sin_half_cache: Option<Tensor<4>>,
 }
 
 impl RotaryEmbedding {
@@ -38,6 +40,8 @@ impl RotaryEmbedding {
             cached_len: 0,
             cos_cache: None,
             sin_cache: None,
+            cos_half_cache: None,
+            sin_half_cache: None,
         }
     }
 
@@ -87,6 +91,8 @@ impl RotaryEmbedding {
             cached_len: 0,
             cos_cache: None,
             sin_cache: None,
+            cos_half_cache: None,
+            sin_half_cache: None,
         }
     }
 
@@ -115,8 +121,11 @@ impl RotaryEmbedding {
     }
 
     fn populate_cache(&mut self, max_cached_pos: usize, device: &Device) {
+        let half = self.head_dim / 2;
         let (cos, sin) = self.compute_cos_sin_fresh(0, max_cached_pos, device);
         self.cached_len = max_cached_pos;
+        self.cos_half_cache = Some(cos.clone().narrow(3, 0, half));
+        self.sin_half_cache = Some(sin.clone().narrow(3, 0, half));
         self.cos_cache = Some(cos);
         self.sin_cache = Some(sin);
     }
@@ -169,6 +178,49 @@ impl RotaryEmbedding {
             }
         }
         self.compute_cos_sin_fresh(start_pos, seq_len, device)
+    }
+
+    /// Return half-width `(cos, sin)` tables shaped `[1, 1, seq_len, head_dim / 2]`.
+    pub fn cos_sin_half(
+        &self,
+        start_pos: usize,
+        seq_len: usize,
+        device: &Device,
+    ) -> (Tensor<4>, Tensor<4>) {
+        if start_pos + seq_len <= self.cached_len {
+            if let (Some(c), Some(s)) = (&self.cos_half_cache, &self.sin_half_cache) {
+                return (
+                    c.clone().narrow(2, start_pos, seq_len),
+                    s.clone().narrow(2, start_pos, seq_len),
+                );
+            }
+        }
+        let half = self.head_dim / 2;
+        let (cos, sin) = self.compute_cos_sin_fresh(start_pos, seq_len, device);
+        (cos.narrow(3, 0, half), sin.narrow(3, 0, half))
+    }
+
+    fn rotate_with_half(x: Tensor<4>, cos_h: &Tensor<4>, sin_h: &Tensor<4>) -> Tensor<4> {
+        let half = x.dims()[3] / 2;
+        let x1 = x.clone().narrow(3, 0, half);
+        let x2 = x.narrow(3, half, half);
+        let out1 = x1.clone() * cos_h.clone() - x2.clone() * sin_h.clone();
+        let out2 = x2 * cos_h.clone() + x1 * sin_h.clone();
+        Tensor::cat(vec![out1, out2], 3)
+    }
+
+    /// Apply half-width `(cos_half, sin_half)` tables to `[B, H, T, D]` Q and K without
+    /// allocating an intermediate full-width `rotate_half` buffer.
+    pub fn apply_with_cos_sin_half(
+        q: Tensor<4>,
+        k: Tensor<4>,
+        cos_half: &Tensor<4>,
+        sin_half: &Tensor<4>,
+    ) -> (Tensor<4>, Tensor<4>) {
+        (
+            Self::rotate_with_half(q, cos_half, sin_half),
+            Self::rotate_with_half(k, cos_half, sin_half),
+        )
     }
 
     /// Rotate half along the last axis of `[B, H, T, D]`.
@@ -974,6 +1026,23 @@ mod tests {
         let dc = (c0 - c1).abs().max().into_scalar::<f32>();
         let ds = (s0 - s1).abs().max().into_scalar::<f32>();
         assert!(dc < 1e-6 && ds < 1e-6);
+
+        let (ch, sh) = cached.cos_sin_half(7, 5, &device);
+        let (cf, sf) = cached.cos_sin(7, 5, &device);
+        let q = Tensor::<4>::from_data(
+            TensorData::new(
+                (0..(2 * 5 * 64))
+                    .map(|i| (i as f32 * 0.03).sin())
+                    .collect::<Vec<_>>(),
+                [1, 2, 5, 64],
+            ),
+            &device,
+        );
+        let k = q.clone() * 0.5;
+        let (qf, kf) = RotaryEmbedding::apply_with_cos_sin(q.clone(), k.clone(), &cf, &sf);
+        let (qh, kh) = RotaryEmbedding::apply_with_cos_sin_half(q, k, &ch, &sh);
+        assert!((qf - qh).abs().max().into_scalar::<f32>() < 1e-6);
+        assert!((kf - kh).abs().max().into_scalar::<f32>() < 1e-6);
     }
 
     #[test]

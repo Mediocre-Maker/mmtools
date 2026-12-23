@@ -418,7 +418,7 @@ impl TransformerBlock {
             (q, k, v)
         };
 
-        let (q, k) = RotaryEmbedding::apply_with_cos_sin(q, k, cos, sin);
+        let (q, k) = RotaryEmbedding::apply_with_cos_sin_half(q, k, cos, sin);
         let (k_full, v_full) = cache.append(layer_idx, k, v);
         let kv_len = k_full.dims()[2];
         let scale = (self.head_dim as f32).powf(-0.5);
@@ -540,7 +540,7 @@ impl TransformerStack {
     fn forward(&self, x: Tensor<3>, cache: &mut KvCache, device: &Device) -> Tensor<3> {
         let start_pos = cache.seq_len();
         let q_len = x.dims()[1];
-        let (cos, sin) = self.rope.cos_sin(start_pos, q_len, device);
+        let (cos, sin) = self.rope.cos_sin_half(start_pos, q_len, device);
         let mask = if q_len == 2 && start_pos == 0 {
             Some(self.causal_mask_2x2.clone())
         } else if q_len > 1 {
