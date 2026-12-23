@@ -51,6 +51,36 @@ Outputs are written outside the repository:
   - `stage3_m5_lm_greedy.safetensors` — prefill embeddings, step-0/step-1 backbone hidden states, codebook 0..15 logits/argmax, and full predicted sequence (`F32`/`I64`)
   - `stage4_codec_decoder.safetensors` — reference round-trip and generated quantizer latents and 24 kHz waveforms (`F32`/`I64`)
 
+## Qwen3-TTS-12Hz-0.6B-Base Phase M0 Baseline (`uv`)
+
+Clean-room MIT Python baseline, benchmarking suite (`xvector` and `icl` modes), and deterministic Stage 1–4 Golden Test fixture exporter for `Qwen/Qwen3-TTS-12Hz-0.6B-Base` (`Apache-2.0`, code `QwenLM/Qwen3-TTS` `Apache-2.0`) paired with the byte-identical shared 12Hz audio tokenizer (`SHA-256: 836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`).
+
+- Uses a pure-NumPy Slaney mel filterbank and `scipy.signal.resample_poly` so `librosa`, `soxr` (`LGPL-2.1+`), `gradio`, `sox`, and `onnxruntime` remain pruned.
+- Single-utterance CLI:
+
+```bash
+cd tools/voice-clone/scripts
+uv run python qwen3_tts_baseline.py \
+  --ref-audio /path/to/reference.wav \
+  --ref-text "Exact transcript of the reference clip." \
+  --target-text "Target sentence to synthesize." \
+  --language korean \
+  --mode icl \
+  --device auto \
+  --out-dir /tmp/voice-clone-qwen3-m0-samples
+```
+
+- Reproducible M0 evaluation (reuses the pinned `CC-BY-4.0` reference clips from M5-TTS M0, exports `model-specs.json` + 4 FP32 greedy Golden fixture sets `en_xvector`/`en_icl`/`ko_xvector`/`ko_icl` with self-check verification, and benchmarks KO/EN/KO→EN/EN→KO × `xvector`/`icl` on CPU and CUDA):
+
+```bash
+cd tools/voice-clone/scripts
+uv run python run_qwen3_m0_eval.py
+```
+
+Key outputs (written outside the repository):
+- `/tmp/voice-clone-qwen3-m0-samples/`: `cpu_*.wav`, `cuda_*.wav`, `golden_*.wav`, and `benchmark.json`.
+- `/tmp/voice-clone-qwen3-m0-fixtures/`: `model-specs.json`, `manifest.json`, and `{en_xvector,en_icl,ko_xvector,ko_icl}/stage{1,2a,2b,3,4}_*.safetensors`.
+
 ## Notes
 
 - Output model weights, audio clips, and large tensor fixtures are excluded by `.gitignore` and never committed.
