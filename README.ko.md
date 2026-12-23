@@ -23,9 +23,9 @@ Mediocre Maker의 **소프트웨어 도구, AI 유틸리티, 인터랙티브 웹
 
 | # | 도구 | 상태 | 기술 스택 | 문서 |
 | --- | --- | --- | --- | --- |
-| 1 | [`tools/voice-clone/`](./tools/voice-clone/) | 설계 (Concept) | Rust + Burn `v0.22` (WebGPU + CPU fallback), WASM, Vite + TypeScript | [DESIGN.md](./tools/voice-clone/DESIGN.md) · [ROADMAP.md](./tools/voice-clone/ROADMAP.md) |
+| 1 | [`tools/voice-clone/`](./tools/voice-clone/) | 설계 (Concept) | Rust + Burn `v0.22` (WebGPU + CPU fallback), `voice-ko-g2p` (순수 Rust 한국어 G2P), WASM, Vite + TypeScript | [DESIGN.md](./tools/voice-clone/DESIGN.md) · [ROADMAP.md](./tools/voice-clone/ROADMAP.md) |
 
-- **`tools/voice-clone/`**: Rust + Burn `v0.22`(WebGPU 가속 및 CPU fallback) 기반으로 설계 중인 Zero-shot TTS 보이스 클로닝 웹 데모입니다. 브라우저에서 짧은 한국어·영어 예문을 녹음해 목소리를 복제하고 임의의 문장을 로컬에서 직접 합성하는 것을 목표로 합니다.
+- **`tools/voice-clone/`**: Rust + Burn `v0.22`(WebGPU 가속 및 CPU fallback) 기반으로 설계 중인 허용적 오픈 라이선스 3종 모델 구성의 브라우저 보이스 클로닝 TTS 웹 데모입니다. 단일 12Hz 오디오 코덱 캐시를 공유하는 `M5-TTS-50M`(초경량 CPU 스트리밍)과 `Qwen3-TTS-0.6B`(고품질 WebGPU), 그리고 클린룸 MIT 순수 Rust 한국어 G2P 크레이트(`voice-ko-g2p`)와 결합된 `GPT-SoVITS v2ProPlus`(제로샷 및 1분 파인튜닝 체크포인트 지원)를 통해 짧은 한국어·영어 예문 녹음만으로 로컬 브라우저에서 목소리를 복제하고 임의의 문장을 직접 합성합니다.
 
 ## 저장소 구조
 

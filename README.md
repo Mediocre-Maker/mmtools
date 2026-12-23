@@ -23,9 +23,9 @@ Browser-ready demos are published on [mediocremaker.org](https://mediocremaker.o
 
 | # | Tool | Status | Stack | Docs |
 | --- | --- | --- | --- | --- |
-| 1 | [`tools/voice-clone/`](./tools/voice-clone/) | Concept / Design | Rust + Burn `v0.22` (WebGPU + CPU fallback), WASM, Vite + TypeScript | [DESIGN.md](./tools/voice-clone/DESIGN.md) · [ROADMAP.md](./tools/voice-clone/ROADMAP.md) |
+| 1 | [`tools/voice-clone/`](./tools/voice-clone/) | Concept / Design | Rust + Burn `v0.22` (WebGPU + CPU fallback), `voice-ko-g2p` (pure-Rust Korean G2P), WASM, Vite + TypeScript | [DESIGN.md](./tools/voice-clone/DESIGN.md) · [ROADMAP.md](./tools/voice-clone/ROADMAP.md) |
 
-- **`tools/voice-clone/`**: Zero-shot TTS voice cloning web demo planned in Rust + Burn `v0.22` with browser WebGPU acceleration and CPU fallback. Users record a short Korean or English prompt in the browser, clone their voice locally, and synthesize arbitrary target sentences.
+- **`tools/voice-clone/`**: In-browser voice cloning TTS web demo planned in Rust + Burn `v0.22` (WebGPU + CPU fallback) around a permissive 3-model roster — `M5-TTS-50M` (ultra-light CPU streaming) and `Qwen3-TTS-0.6B` (WebGPU quality) sharing a single cached 12Hz audio codec, plus `GPT-SoVITS v2ProPlus` (zero-shot & 1-minute few-shot checkpoint support) paired with a clean-room MIT pure-Rust Korean G2P crate (`voice-ko-g2p`). Users record a short Korean or English prompt in the browser, clone their voice locally, and synthesize arbitrary target sentences.
 
 ## Repository Structure
 
