@@ -6,6 +6,8 @@ import {
   loadVoiceCloneBundle,
   normalizeModelId,
   sha256HexBytes,
+  synthesizeWithTelemetry,
+  isSynthesisCancelled,
 } from "./loader.js";
 
 async function makeShard(tag, length = 32) {
@@ -147,7 +149,376 @@ test("normalizeModelId handles aliases and rejects unknown ids", () => {
   assert.equal(normalizeModelId("m5-tts-50m"), "m5-tts-50m");
   assert.equal(normalizeModelId("qwen3"), "qwen3-tts-0.6b");
   assert.equal(normalizeModelId("qwen3-tts-0.6b"), "qwen3-tts-0.6b");
+  assert.equal(normalizeModelId("gpt-sovits-v2proplus"), "gpt-sovits-v2proplus");
+  assert.equal(normalizeModelId("gsv"), "gpt-sovits-v2proplus");
+  assert.equal(normalizeModelId("gpt-sovits"), "gpt-sovits-v2proplus");
   assert.throws(() => normalizeModelId("nonexistent"));
+});
+
+async function buildGsvFixtures() {
+  const stageNames = ["cnhubert", "eres2netv2", "t2s", "sovits"];
+  const counts = { cnhubert: 3, eres2netv2: 1, t2s: 2, sovits: 3 };
+  const shards = [];
+  const stages = [];
+  const files = new Map();
+  let idx = 0;
+  for (const st of stageNames) {
+    const indices = [];
+    let totalBytes = 0;
+    for (let i = 0; i < counts[st]; i += 1) {
+      const s = await makeShard(`gsv-${st}-${i}`, 64);
+      shards.push({
+        index: idx,
+        path: `shards/${s.sha256}.bin`,
+        bytes: s.bytes.byteLength,
+        sha256: s.sha256,
+        tensor_count: 1,
+        stage: st,
+      });
+      files.set(`gpt-sovits-v2proplus/shards/${s.sha256}.bin`, s.bytes);
+      indices.push(idx);
+      totalBytes += s.bytes.byteLength;
+      idx += 1;
+    }
+    stages.push({
+      stage: st,
+      shard_indices: indices,
+      shard_count: indices.length,
+      total_tensors: indices.length,
+      total_elements: 16,
+      total_shard_bytes: totalBytes,
+      min_shard_bytes: 64,
+      max_shard_bytes: 64,
+      max_tensor_buffer_bytes: 64,
+    });
+  }
+  const manifest = {
+    schema_version: 2,
+    package_kind: "gpt-sovits-v2proplus",
+    dtype: "q4",
+    max_tensor_buffer_bytes: 64,
+    shards,
+    stages,
+  };
+  const config = {
+    model_type: "gpt_sovits_v2proplus",
+    native_sample_rate_hz: 32000,
+    ssl_sample_rate_hz: 16000,
+    symbols_v2_sha256: "0".repeat(64),
+    roberta_omitted: true,
+  };
+  const enc = (o) => new TextEncoder().encode(JSON.stringify(o));
+  files.set("gpt-sovits-v2proplus/manifest.json", enc(manifest));
+  files.set("gpt-sovits-v2proplus/config.json", enc(config));
+  return { files, manifest };
+}
+
+function makeFakeGsvWasm(events, state, opts = {}) {
+  return {
+    wasm_memory_bytes: () => 20 * 1024 * 1024,
+    WasmVoiceEngine: {
+      async create(backend) {
+        events.push(`create:${backend}`);
+        let activeStage = null;
+        let pushedInStage = 0;
+        let cancelRequested = false;
+        const enterStage = (st) => {
+          assert.equal(activeStage, null, `stage ${activeStage} was not unloaded before ${st}`);
+          activeStage = st;
+          pushedInStage = 0;
+          state.maxConcurrentStages = Math.max(state.maxConcurrentStages, 1);
+          events.push(`stage_begin:${st}`);
+        };
+        const exitStage = (st) => {
+          assert.equal(activeStage, st);
+          activeStage = null;
+          events.push(`stage_unload:${st}`);
+        };
+        return {
+          runtime_info: () => ({ backend: "cpu", requestedBackend: backend }),
+          begin_codec_load: () => {},
+          push_codec_shard: (idx) => ({
+            shards_loaded: idx + 1,
+            total_shards: 6,
+            wasmMemoryBytes: 16 * 1024 * 1024,
+          }),
+          finish_codec_load: () => ({ maxTensorBufferBytes: 18_874_368, wasmMemoryBytes: 16 * 1024 * 1024 }),
+          begin_lm_load: () => {
+            events.push("begin_lm:m5");
+          },
+          begin_qwen3_lm_load: () => {
+            events.push("begin_lm:qwen3");
+          },
+          push_lm_shard: (idx) => ({
+            shards_loaded: idx + 1,
+            total_shards: idx + 1,
+            wasmMemoryBytes: 16 * 1024 * 1024,
+          }),
+          finish_lm_load: () => ({
+            maxTensorBufferBytes: 16_777_216,
+            hostEmbeddingBytes: 1024,
+            wasmMemoryBytes: 16 * 1024 * 1024,
+          }),
+          configure_gptsovits: () => {
+            events.push("configure_gptsovits");
+            return { ready: true, wasmMemoryBytes: 20 * 1024 * 1024 };
+          },
+          gsv_prepare_synthesis: () => {
+            cancelRequested = false;
+            events.push("gsv_prepare");
+            return { ready: true, wasmMemoryBytes: 21 * 1024 * 1024 };
+          },
+          gsv_begin_stage: (st) => {
+            enterStage(st);
+          },
+          gsv_push_stage_shard: () => {
+            pushedInStage += 1;
+            return { shards_loaded: pushedInStage, total_shards: pushedInStage, wasmMemoryBytes: 24 * 1024 * 1024 };
+          },
+          gsv_run_stage2_hubert: async () => {
+            exitStage("cnhubert");
+            return { refFrames: 10, hubertMs: 12, wasmMemoryBytes: 22 * 1024 * 1024 };
+          },
+          gsv_run_stage2_sv: async () => {
+            exitStage("eres2netv2");
+            return { speakerEncoderMs: 8, wasmMemoryBytes: 22 * 1024 * 1024 };
+          },
+          gsv_run_stage3_t2s: async (onProg, shouldCancel) => {
+            if (opts.cancelInT2s && ((shouldCancel && shouldCancel()) || cancelRequested)) {
+              exitStage("t2s");
+              const err = new Error("SYNTHESIS_CANCELLED: synthesis cancelled");
+              err.name = "AbortError";
+              throw err;
+            }
+            if (onProg) {
+              onProg({ stage: "generating", framesGenerated: 12, maxFrames: 300 });
+            }
+            exitStage("t2s");
+            return { framesGenerated: 12, eosHit: true, lmReadbacks: 3, lmBatchFrames: 4, lmMs: 25, wasmMemoryBytes: 22 * 1024 * 1024 };
+          },
+          gsv_run_stage4_sovits: async () => {
+            exitStage("sovits");
+            return {
+              wavBytes: new Uint8Array(64),
+              metrics: {
+                model: "gpt-sovits-v2proplus",
+                backend: "cpu",
+                lang: "ko",
+                refFrames: 10,
+                frames: 12,
+                framesGenerated: 12,
+                eosHit: true,
+                silenceGuardTriggered: false,
+                lmReadbacks: 3,
+                lmBatchFrames: 4,
+                greedy: false,
+                temperature: 1.0,
+                topK: 15,
+                repetitionPenalty: 1.35,
+                seed: 42,
+                maxFrames: 300,
+                encodeMs: 20,
+                speakerEncoderMs: 8,
+                codecEncodeMs: 12,
+                lmMs: 25,
+                decodeMs: 18,
+                totalInferMs: 63,
+                audioDurationSec: 0.48,
+                rtf: 0.1313,
+                sampleRate: 32000,
+                numSamples: 15360,
+                rmsDbfs: -20,
+                peakDbfs: -3,
+                clippingSamples: 0,
+                wavSha256: "a".repeat(64),
+                wasmMemoryBytes: 20 * 1024 * 1024,
+                peakWasmBytes: 24 * 1024 * 1024,
+                maxTensorBufferBytes: 64,
+                hostEmbeddingBytes: 0,
+              },
+            };
+          },
+          gsv_abort_session: () => {
+            activeStage = null;
+            events.push("gsv_abort_session");
+          },
+          request_cancel: () => {
+            cancelRequested = true;
+            events.push("request_cancel");
+          },
+          unload_all: () => {
+            activeStage = null;
+            events.push("unload_all");
+          },
+          free: () => {
+            events.push("free");
+          },
+        };
+      },
+    },
+  };
+}
+
+test("GPT-SoVITS staged synthesis loads/unloads 1 stage at a time, 32 kHz, warm=0 net, 3-model codec 6/6 preserved", async () => {
+  const base = await buildFixtures();
+  const gsv = await buildGsvFixtures();
+  const allFiles = new Map([...base.files, ...gsv.files]);
+  const store = await createShardCacheStore("auto");
+  const events = [];
+  const state = { maxConcurrentStages: 0 };
+  const wasmModule = makeFakeGsvWasm(events, state);
+
+  const origFetch = globalThis.fetch;
+  const fetchedPaths = [];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    const rel = u.pathname.replace(/^\/primary\//, "");
+    fetchedPaths.push(rel);
+    const data = allFiles.get(rel);
+    return data ? new Response(data.slice(), { status: 200 }) : new Response("nf", { status: 404 });
+  };
+
+  try {
+    // 1. M5 cold caches shared 12Hz codec (6/6)
+    const m5 = await loadVoiceCloneBundle({
+      wasmModule,
+      modelId: "m5-tts-50m",
+      modelBaseUrl: "https://mock.local/primary/",
+      modelMirrorUrl: "https://mock.local/mirror/",
+      backend: "cpu",
+      cacheStore: store,
+    });
+    assert.equal(m5.loadStats.codecShardsNetwork, 6);
+
+    // 2. Switch to GPT-SoVITS v2ProPlus
+    fetchedPaths.length = 0;
+    const gsvLoaded = await loadVoiceCloneBundle({
+      wasmModule,
+      modelId: "gpt-sovits-v2proplus",
+      modelBaseUrl: "https://mock.local/primary/",
+      modelMirrorUrl: "https://mock.local/mirror/",
+      backend: "cpu",
+      cacheStore: store,
+      previousLoaded: m5,
+    });
+    assert.equal(gsvLoaded.loadStats.modelShardsTotal, 9);
+    assert.equal(gsvLoaded.loadStats.modelShardsNetwork, 9);
+    assert.equal(gsvLoaded.loadStats.sampleRate, 32000);
+    assert.equal(gsvLoaded.loadStats.stagedExecution, true);
+
+    // 3. Synthesize stage-by-stage (warm cache -> 0 network calls during synth)
+    fetchedPaths.length = 0;
+    const stagesSeen = [];
+    const { wavBytes, telemetry } = await synthesizeWithTelemetry(gsvLoaded, {
+      refWavBytes: new Uint8Array(16),
+      refText: "참고 문장.",
+      targetText: "합성 문장.",
+      options: { lang: "ko" },
+      onProgress: (ev) => stagesSeen.push(ev.subStage || ev.stage),
+    });
+    assert.equal(wavBytes.byteLength, 64);
+    assert.equal(telemetry.sampleRate, 32000);
+    assert.equal(telemetry.eosHit, true);
+    assert.equal(state.maxConcurrentStages, 1);
+    assert.equal(fetchedPaths.length, 0);
+    assert.deepEqual(stagesSeen, ["cnhubert", "eres2netv2", "generating", "sovits"]);
+    assert.deepEqual(
+      events.filter((e) => e.startsWith("stage_")),
+      [
+        "stage_begin:cnhubert",
+        "stage_unload:cnhubert",
+        "stage_begin:eres2netv2",
+        "stage_unload:eres2netv2",
+        "stage_begin:t2s",
+        "stage_unload:t2s",
+        "stage_begin:sovits",
+        "stage_unload:sovits",
+      ]
+    );
+
+    // 4. Switch to Qwen3 -> shared 12Hz codec MUST still be 6/6 cached (0 B re-download)!
+    fetchedPaths.length = 0;
+    const qwen = await loadVoiceCloneBundle({
+      wasmModule,
+      modelId: "qwen3-tts-0.6b",
+      modelBaseUrl: "https://mock.local/primary/",
+      modelMirrorUrl: "https://mock.local/mirror/",
+      backend: "cpu",
+      cacheStore: store,
+      previousLoaded: gsvLoaded,
+    });
+    assert.equal(qwen.loadStats.codecShardsCached, 6);
+    assert.equal(qwen.loadStats.codecShardsNetwork, 0);
+    assert.equal(qwen.loadStats.codecBytesRedownloaded, 0);
+    assert.equal(fetchedPaths.filter((p) => p.startsWith("codec/shards/")).length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GPT-SoVITS failover (HTTP 503 + SHA-256 mismatch) and AbortController cancel invoke gsv_abort_session", async () => {
+  const gsv = await buildGsvFixtures();
+  const corruptRel = `gpt-sovits-v2proplus/${gsv.manifest.shards[0].path}`;
+  const store = await createShardCacheStore("auto");
+  const events = [];
+  const state = { maxConcurrentStages: 0 };
+  const wasmModule = makeFakeGsvWasm(events, state, { cancelInT2s: true });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.startsWith("/primary/")) {
+      const rel = u.pathname.slice("/primary/".length);
+      if (rel === corruptRel) {
+        const bad = gsv.files.get(rel).slice();
+        bad[0] ^= 0xff;
+        return new Response(bad, { status: 200 });
+      }
+      if (rel === `gpt-sovits-v2proplus/${gsv.manifest.shards[1].path}`) {
+        return new Response("unavailable", { status: 503 });
+      }
+      const data = gsv.files.get(rel);
+      return data ? new Response(data.slice(), { status: 200 }) : new Response("nf", { status: 404 });
+    }
+    if (u.pathname.startsWith("/mirror/")) {
+      const rel = u.pathname.slice("/mirror/".length);
+      const data = gsv.files.get(rel);
+      return data ? new Response(data.slice(), { status: 200 }) : new Response("nf", { status: 404 });
+    }
+    return new Response("bad", { status: 404 });
+  };
+
+  try {
+    const loaded = await loadVoiceCloneBundle({
+      wasmModule,
+      modelId: "gpt-sovits-v2proplus",
+      modelBaseUrl: "https://mock.local/primary/",
+      modelMirrorUrl: "https://mock.local/mirror/",
+      backend: "cpu",
+      cacheStore: store,
+    });
+    assert.equal(loaded.loadStats.sha256Failures, 1);
+    assert.equal(loaded.loadStats.shardFailovers, 2);
+    assert.equal(loaded.loadStats.mirrorShardHits, 2);
+    assert.equal(loaded.loadStats.activeSource, "Primary (R2) + Mirror (HF)");
+
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () =>
+        synthesizeWithTelemetry(loaded, {
+          refWavBytes: new Uint8Array(16),
+          refText: "참고.",
+          targetText: "대상.",
+          signal: ac.signal,
+        }),
+      (err) => isSynthesisCancelled(err)
+    );
+    assert.ok(events.includes("gsv_abort_session"));
+    assert.ok(events.includes("request_cancel"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test("M5 cold -> Qwen3 switch (6/6 codec hit, 0 B redownloaded) -> M5 warm (net=0) with teardown", async () => {

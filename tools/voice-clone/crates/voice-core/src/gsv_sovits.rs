@@ -402,6 +402,49 @@ impl TextEncoder {
         })
     }
 
+    fn interpolate_speed(
+        raw: Vec<f32>,
+        b: usize,
+        c: usize,
+        t_in: usize,
+        speed: f32,
+        device: &Device,
+    ) -> Tensor<3> {
+        let t_out = ((t_in as f32 / speed) as usize + 1).max(1);
+        let mut interp = vec![0.0f32; b * c * t_out];
+        for ch in 0..c {
+            for i in 0..t_out {
+                let src = if t_out > 1 && t_in > 1 {
+                    ((i as f32 + 0.5) * (t_in as f32 / t_out as f32) - 0.5)
+                        .clamp(0.0, (t_in - 1) as f32)
+                } else {
+                    0.0
+                };
+                let i0 = src.floor() as usize;
+                let i1 = (i0 + 1).min(t_in - 1);
+                let f = src - i0 as f32;
+                interp[ch * t_out + i] =
+                    raw[ch * t_in + i0] * (1.0 - f) + raw[ch * t_in + i1] * f;
+            }
+        }
+        Tensor::from_data(TensorData::new(interp, [b, c, t_out]), device)
+    }
+
+    fn forward_pre_proj(
+        &self,
+        vq_50hz: Tensor<3>,
+        target_phone_ids: &[i64],
+        ge512: Tensor<3>,
+        device: &Device,
+    ) -> Tensor<3> {
+        let y = self.encoder_ssl.forward(self.ssl_proj.forward(vq_50hz));
+        let p_ids = int_tensor_2d(target_phone_ids, [1, target_phone_ids.len()], device);
+        let te = self
+            .encoder_text
+            .forward(self.text_embedding.forward(p_ids).swap_dims(1, 2));
+        self.encoder2.forward(self.mrte.forward(y, te, ge512))
+    }
+
     fn forward(
         &self,
         vq_50hz: Tensor<3>,
@@ -410,36 +453,39 @@ impl TextEncoder {
         speed: f32,
         device: &Device,
     ) -> Result<(Tensor<3>, Tensor<3>)> {
-        let y = self.encoder_ssl.forward(self.ssl_proj.forward(vq_50hz));
-        let p_ids = int_tensor_2d(target_phone_ids, [1, target_phone_ids.len()], device);
-        let te = self
-            .encoder_text
-            .forward(self.text_embedding.forward(p_ids).swap_dims(1, 2));
-        let mut y = self.encoder2.forward(self.mrte.forward(y, te, ge512));
+        let mut y = self.forward_pre_proj(vq_50hz, target_phone_ids, ge512, device);
         if (speed - 1.0).abs() > 1e-4 {
             let [b, c, t_in] = y.dims();
-            let t_out = ((t_in as f32 / speed) as usize + 1).max(1);
             let raw = y
                 .to_data()
                 .try_to_vec::<f32>()
                 .map_err(|e| VoiceError::Safetensors(format!("speed interp: {e:?}")))?;
-            let mut interp = vec![0.0f32; b * c * t_out];
-            for ch in 0..c {
-                for i in 0..t_out {
-                    let src = if t_out > 1 && t_in > 1 {
-                        ((i as f32 + 0.5) * (t_in as f32 / t_out as f32) - 0.5)
-                            .clamp(0.0, (t_in - 1) as f32)
-                    } else {
-                        0.0
-                    };
-                    let i0 = src.floor() as usize;
-                    let i1 = (i0 + 1).min(t_in - 1);
-                    let f = src - i0 as f32;
-                    interp[ch * t_out + i] =
-                        raw[ch * t_in + i0] * (1.0 - f) + raw[ch * t_in + i1] * f;
-                }
-            }
-            y = Tensor::from_data(TensorData::new(interp, [b, c, t_out]), device);
+            y = Self::interpolate_speed(raw, b, c, t_in, speed, device);
+        }
+        let stats = self.proj.forward(y);
+        let m_p = stats.clone().narrow(1, 0, VITS_INTER_CH);
+        let logs_p = stats.narrow(1, VITS_INTER_CH, VITS_INTER_CH);
+        Ok((m_p, logs_p))
+    }
+
+    async fn forward_async(
+        &self,
+        vq_50hz: Tensor<3>,
+        target_phone_ids: &[i64],
+        ge512: Tensor<3>,
+        speed: f32,
+        device: &Device,
+    ) -> Result<(Tensor<3>, Tensor<3>)> {
+        let mut y = self.forward_pre_proj(vq_50hz, target_phone_ids, ge512, device);
+        if (speed - 1.0).abs() > 1e-4 {
+            let [b, c, t_in] = y.dims();
+            let raw = y
+                .into_data_async()
+                .await
+                .map_err(|e| VoiceError::Safetensors(format!("speed interp async: {e:?}")))?
+                .try_to_vec::<f32>()
+                .map_err(|e| VoiceError::Safetensors(format!("speed interp vec: {e:?}")))?;
+            y = Self::interpolate_speed(raw, b, c, t_in, speed, device);
         }
         let stats = self.proj.forward(y);
         let m_p = stats.clone().narrow(1, 0, VITS_INTER_CH);
@@ -723,27 +769,22 @@ fn fill_randn_seeded(len: usize, seed: u64) -> Vec<f32> {
     out
 }
 
-/// Pure-Rust Burn `0.22.1` WeightNorm-folded `SoVITS v2ProPlus` generator/vocoder (`32 kHz`).
+/// Stage 2a prompt semantic quantizer (`ssl_proj` + 1-codebook RVQ lookup).
+///
+/// Consumed and dropped immediately after Stage 2a so `CN-HuBERT` + `ssl_proj` never overlap
+/// with `T2S` or `SoVITS` in memory; `into_codebook_host()` retains only the `3.00 MiB` codebook.
 #[derive(Debug, Clone)]
-pub struct SoVitsV2ProPlus {
+pub struct GsvPromptQuantizer {
     ssl_proj: Conv1d,
-    codebook_embed: Tensor<2>,     // [1024, 768]
+    codebook_embed: Tensor<2>,       // [1024, 768]
     codebook_embed_norm2: Tensor<2>, // [1, 1024]
-    ref_enc: MelStyleEncoder,
-    sv_emb_parts: Vec<Linear>,     // 4 x Linear(5120 -> 1024, bias=false), each 20 MiB FP32
-    sv_emb_bias: Tensor<2>,        // [1, 1024]
-    prelu_weight: Tensor<1>,       // [1024]
-    ge_to512: Linear,
-    enc_p: TextEncoder,
-    flows: Vec<CouplingLayer>,     // 4 layers (reverse order: 3, 2, 1, 0)
-    dec: HifiGanGenerator,
+    codebook_host: Vec<f32>,         // 3.00 MiB F32 carried to Stage 4
     max_bytes: usize,
 }
 
-impl SoVitsV2ProPlus {
-    /// Load folded `SoVITS v2ProPlus` weights from `ws` using `prefix` (`""` or `"sovits."`).
+impl GsvPromptQuantizer {
     pub fn load(ws: &mut dyn WeightSource, prefix: &str, device: &Device) -> Result<Self> {
-        let (ssl_proj, mut max_bytes) = load_conv1d(
+        let (ssl_proj, max_bytes) = load_conv1d(
             ws,
             &format!("{prefix}ssl_proj"),
             VITS_SSL_CH,
@@ -755,16 +796,107 @@ impl SoVitsV2ProPlus {
             true,
             device,
         )?;
-        let codebook_embed = ws.tensor_2d(
-            &format!("{prefix}quantizer.vq.layers.0._codebook.embed"),
-            [VITS_CODEBOOK_SIZE, VITS_SSL_CH],
+        let cb_key = format!("{prefix}quantizer.vq.layers.0._codebook.embed");
+        let codebook_host = ws.host_f32_vec(&cb_key, &[VITS_CODEBOOK_SIZE, VITS_SSL_CH])?;
+        let cb_bytes = codebook_host.len() * 4;
+        let codebook_embed = Tensor::<2>::from_data(
+            TensorData::new(codebook_host.clone(), [VITS_CODEBOOK_SIZE, VITS_SSL_CH]),
             device,
-        )?;
+        );
         let codebook_embed_norm2 = codebook_embed
             .clone()
             .powf_scalar(2.0)
             .sum_dim(1)
             .reshape([1, VITS_CODEBOOK_SIZE]);
+        Ok(Self {
+            ssl_proj,
+            codebook_embed,
+            codebook_embed_norm2,
+            codebook_host,
+            max_bytes: max_bytes.max(cb_bytes),
+        })
+    }
+
+    pub fn max_buffer_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    fn neg_dist_indices(&self, hubert_bct: Tensor<3>) -> (Tensor<3>, Tensor<1, burn::tensor::Int>) {
+        let ssl = self.ssl_proj.forward(hubert_bct);
+        let [_, d, t] = ssl.dims();
+        let flat = ssl.clone().swap_dims(1, 2).reshape([t, d]); // [T, 768]
+        let x2 = flat.clone().powf_scalar(2.0).sum_dim(1); // [T, 1]
+        let dot = flat.matmul(self.codebook_embed.clone().swap_dims(0, 1)) * 2.0; // [T, 1024]
+        let neg_dist = dot - x2 - self.codebook_embed_norm2.clone();
+        (ssl, neg_dist.argmax(1).reshape([t]))
+    }
+
+    pub fn extract_latent(&self, hubert_bct: Tensor<3>) -> Result<(Tensor<3>, Vec<i64>)> {
+        let (ssl, argmax_t) = self.neg_dist_indices(hubert_bct);
+        let codes = crate::sampling::tensor_data_to_i64_vec(argmax_t.to_data())?;
+        Ok((ssl, codes))
+    }
+
+    pub async fn extract_latent_codes_async(&self, hubert_bct: Tensor<3>) -> Result<Vec<i64>> {
+        let (ssl, argmax_t) = self.neg_dist_indices(hubert_bct);
+        drop(ssl);
+        let data = argmax_t
+            .into_data_async()
+            .await
+            .map_err(|e| VoiceError::Safetensors(format!("prompt_codes async: {e:?}")))?;
+        crate::sampling::tensor_data_to_i64_vec(data)
+    }
+
+    /// Consume this quantizer, dropping its GPU tensors and returning the host codebook copy.
+    pub fn into_codebook_host(self) -> Vec<f32> {
+        self.codebook_host
+    }
+}
+
+/// Stage 4 `SoVITS v2ProPlus` generator/vocoder (`32 kHz`), excluding Stage 2a `ssl_proj`.
+#[derive(Debug, Clone)]
+pub struct SoVitsDecoder {
+    codebook_embed: Tensor<2>, // [1024, 768]
+    ref_enc: MelStyleEncoder,
+    sv_emb_parts: Vec<Linear>, // 4 x Linear(5120 -> 1024, bias=false), each 20 MiB FP32
+    sv_emb_bias: Tensor<2>,    // [1, 1024]
+    prelu_weight: Tensor<1>,   // [1024]
+    ge_to512: Linear,
+    enc_p: TextEncoder,
+    flows: Vec<CouplingLayer>, // 4 layers (reverse order: 3, 2, 1, 0)
+    dec: HifiGanGenerator,
+    max_bytes: usize,
+}
+
+impl SoVitsDecoder {
+    /// Load Stage 4 decoder weights, reusing `codebook_host` carried from Stage 2a when available.
+    pub fn load_with_codebook(
+        ws: &mut dyn WeightSource,
+        prefix: &str,
+        codebook_host: Option<Vec<f32>>,
+        device: &Device,
+    ) -> Result<Self> {
+        let cb_vec = match codebook_host {
+            Some(v) => {
+                if v.len() != VITS_CODEBOOK_SIZE * VITS_SSL_CH {
+                    return Err(VoiceError::ShapeMismatch {
+                        name: format!("{prefix}quantizer.vq.layers.0._codebook.embed"),
+                        expected: vec![VITS_CODEBOOK_SIZE, VITS_SSL_CH],
+                        actual: vec![v.len()],
+                    });
+                }
+                v
+            }
+            None => ws.host_f32_vec(
+                &format!("{prefix}quantizer.vq.layers.0._codebook.embed"),
+                &[VITS_CODEBOOK_SIZE, VITS_SSL_CH],
+            )?,
+        };
+        let mut max_bytes = cb_vec.len() * 4;
+        let codebook_embed = Tensor::<2>::from_data(
+            TensorData::new(cb_vec, [VITS_CODEBOOK_SIZE, VITS_SSL_CH]),
+            device,
+        );
 
         let ref_enc = MelStyleEncoder::load(ws, &format!("{prefix}ref_enc"), device)?;
 
@@ -803,9 +935,7 @@ impl SoVitsV2ProPlus {
         max_bytes = max_bytes.max(dec.max_bytes);
 
         Ok(Self {
-            ssl_proj,
             codebook_embed,
-            codebook_embed_norm2,
             ref_enc,
             sv_emb_parts,
             sv_emb_bias,
@@ -822,16 +952,69 @@ impl SoVitsV2ProPlus {
         self.max_bytes
     }
 
-    /// Downsample `[1, 768, T_50hz]` -> `([1, 768, T_25hz], prompt_codes)` via `ssl_proj` + RVQ argmin.
-    pub fn extract_latent(&self, hubert_bct: Tensor<3>) -> Result<(Tensor<3>, Vec<i64>)> {
-        let ssl = self.ssl_proj.forward(hubert_bct);
-        let [_, d, t] = ssl.dims();
-        let flat = ssl.clone().swap_dims(1, 2).reshape([t, d]); // [T, 768]
-        let x2 = flat.clone().powf_scalar(2.0).sum_dim(1); // [T, 1]
-        let dot = flat.matmul(self.codebook_embed.clone().swap_dims(0, 1)) * 2.0; // [T, 1024]
-        let neg_dist = dot - x2 - self.codebook_embed_norm2.clone();
-        let codes = crate::sampling::tensor_data_to_i64_vec(neg_dist.argmax(1).to_data())?;
-        Ok((ssl, codes))
+    fn compute_ge_and_vq(
+        &self,
+        pred_codes: &[i64],
+        ref_spec_704: Tensor<3>,
+        sv_emb: Tensor<2>,
+        device: &Device,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        let ge_style = self.ref_enc.forward(ref_spec_704); // [1, 1024, 1]
+        let mut sv_proj = self.sv_emb_bias.clone();
+        for (i, part) in self.sv_emb_parts.iter().enumerate() {
+            let chunk = sv_emb.clone().narrow(1, i * 5120, 5120);
+            sv_proj = sv_proj + part.forward(chunk);
+        }
+        let ge = prelu(
+            ge_style + sv_proj.reshape([1, VITS_GIN_CH, 1]),
+            self.prelu_weight.clone(),
+        );
+        let ge512 = self
+            .ge_to512
+            .forward(ge.clone().swap_dims(1, 2))
+            .swap_dims(1, 2);
+
+        let t25 = pred_codes.len();
+        let mut doubled = Vec::with_capacity(t25 * 2);
+        for &c in pred_codes {
+            let clamped = c.clamp(0, (VITS_CODEBOOK_SIZE - 1) as i64);
+            doubled.push(clamped);
+            doubled.push(clamped);
+        }
+        let idx_t = int_tensor_2d(&doubled, [1, t25 * 2], device).reshape([t25 * 2]);
+        let vq_50hz = self
+            .codebook_embed
+            .clone()
+            .select(0, idx_t)
+            .reshape([1, t25 * 2, VITS_SSL_CH])
+            .swap_dims(1, 2); // [1, 768, 2*T25]
+        (ge, ge512, vq_50hz)
+    }
+
+    fn run_flow_and_vocoder(
+        &self,
+        m_p: Tensor<3>,
+        logs_p: Tensor<3>,
+        ge: Tensor<3>,
+        noise_scale: f32,
+        seed: u64,
+        device: &Device,
+    ) -> Tensor<3> {
+        let z_p = if noise_scale == 0.0 {
+            m_p
+        } else {
+            let dims = m_p.dims();
+            let noise_vec = fill_randn_seeded(dims[0] * dims[1] * dims[2], seed);
+            let noise = Tensor::<3>::from_data(TensorData::new(noise_vec, dims), device);
+            m_p + noise * logs_p.exp() * noise_scale
+        };
+
+        let mut z = z_p;
+        for layer in self.flows.iter().rev() {
+            z = z.flip([1]);
+            z = layer.forward_reverse(z, ge.clone());
+        }
+        self.dec.forward(z, ge)
     }
 
     /// Decode `25 Hz` semantic codes + target phoneme IDs + reference conditioning -> `32 kHz` waveform.
@@ -848,20 +1031,7 @@ impl SoVitsV2ProPlus {
         device: &Device,
         mut trace: Option<&mut GptSovitsStage4Trace>,
     ) -> Result<Vec<f32>> {
-        let ge_style = self.ref_enc.forward(ref_spec_704); // [1, 1024, 1]
-        let mut sv_proj = self.sv_emb_bias.clone();
-        for (i, part) in self.sv_emb_parts.iter().enumerate() {
-            let chunk = sv_emb.clone().narrow(1, i * 5120, 5120);
-            sv_proj = sv_proj + part.forward(chunk);
-        }
-        let ge = prelu(
-            ge_style + sv_proj.reshape([1, VITS_GIN_CH, 1]),
-            self.prelu_weight.clone(),
-        );
-        let ge512 = self
-            .ge_to512
-            .forward(ge.clone().swap_dims(1, 2))
-            .swap_dims(1, 2);
+        let (ge, ge512, vq_50hz) = self.compute_ge_and_vq(pred_codes, ref_spec_704, sv_emb, device);
 
         if let Some(tr) = trace.as_deref_mut() {
             tr.ge = ge
@@ -872,25 +1042,6 @@ impl SoVitsV2ProPlus {
                 .to_data()
                 .try_to_vec::<f32>()
                 .map_err(|e| VoiceError::Safetensors(format!("ge512 readout: {e:?}")))?;
-        }
-
-        // RVQ decode + 2x nearest-neighbor upsample (25 Hz -> 50 Hz)
-        let t25 = pred_codes.len();
-        let mut doubled = Vec::with_capacity(t25 * 2);
-        for &c in pred_codes {
-            let clamped = c.clamp(0, (VITS_CODEBOOK_SIZE - 1) as i64);
-            doubled.push(clamped);
-            doubled.push(clamped);
-        }
-        let idx_t = int_tensor_2d(&doubled, [1, t25 * 2], device).reshape([t25 * 2]);
-        let vq_50hz = self
-            .codebook_embed
-            .clone()
-            .select(0, idx_t)
-            .reshape([1, t25 * 2, VITS_SSL_CH])
-            .swap_dims(1, 2); // [1, 768, 2*T25]
-
-        if let Some(tr) = trace.as_deref_mut() {
             tr.vq_decoded_50hz = vq_50hz
                 .to_data()
                 .try_to_vec::<f32>()
@@ -944,6 +1095,119 @@ impl SoVitsV2ProPlus {
             tr.waveform_32k_det = wav.clone();
         }
         Ok(wav)
+    }
+
+    /// Async WebGPU-safe `32 kHz` waveform decoding using `into_data_async().await`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decode_async(
+        &self,
+        pred_codes: &[i64],
+        target_phone_ids: &[i64],
+        ref_spec_704: Tensor<3>,
+        sv_emb: Tensor<2>,
+        noise_scale: f32,
+        speed: f32,
+        seed: u64,
+        device: &Device,
+    ) -> Result<Vec<f32>> {
+        let (ge, ge512, vq_50hz) = self.compute_ge_and_vq(pred_codes, ref_spec_704, sv_emb, device);
+        let (m_p, logs_p) = self
+            .enc_p
+            .forward_async(vq_50hz, target_phone_ids, ge512, speed, device)
+            .await?;
+        let wav_t = self.run_flow_and_vocoder(m_p, logs_p, ge, noise_scale, seed, device);
+        wav_t
+            .into_data_async()
+            .await
+            .map_err(|e| VoiceError::Safetensors(format!("wav_32k async readout: {e:?}")))?
+            .try_to_vec::<f32>()
+            .map_err(|e| VoiceError::Safetensors(format!("wav_32k async vec: {e:?}")))
+    }
+
+    /// Async WebGPU-safe `32 kHz` decode taking host slices directly (keeps callers free of `burn`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decode_from_host_async(
+        &self,
+        pred_codes: &[i64],
+        target_phone_ids: &[i64],
+        spec_704: Vec<f32>,
+        n_spec: usize,
+        sv_emb: Vec<f32>,
+        noise_scale: f32,
+        speed: f32,
+        seed: u64,
+        device: &Device,
+    ) -> Result<Vec<f32>> {
+        let ref_spec_t =
+            Tensor::<3>::from_data(TensorData::new(spec_704, [1, 704, n_spec]), device);
+        let sv_len = sv_emb.len();
+        let sv_t = Tensor::<2>::from_data(TensorData::new(sv_emb, [1, sv_len]), device);
+        self.decode_async(
+            pred_codes,
+            target_phone_ids,
+            ref_spec_t,
+            sv_t,
+            noise_scale,
+            speed,
+            seed,
+            device,
+        )
+        .await
+    }
+}
+
+/// Pure-Rust Burn `0.22.1` WeightNorm-folded `SoVITS v2ProPlus` generator/vocoder (`32 kHz`).
+#[derive(Debug, Clone)]
+pub struct SoVitsV2ProPlus {
+    quantizer: GsvPromptQuantizer,
+    decoder: SoVitsDecoder,
+}
+
+impl SoVitsV2ProPlus {
+    /// Load folded `SoVITS v2ProPlus` weights from `ws` using `prefix` (`""` or `"sovits."`).
+    pub fn load(ws: &mut dyn WeightSource, prefix: &str, device: &Device) -> Result<Self> {
+        let quantizer = GsvPromptQuantizer::load(ws, prefix, device)?;
+        let codebook_copy = quantizer.codebook_host.clone();
+        let decoder = SoVitsDecoder::load_with_codebook(ws, prefix, Some(codebook_copy), device)?;
+        Ok(Self { quantizer, decoder })
+    }
+
+    pub fn max_buffer_bytes(&self) -> usize {
+        self.quantizer
+            .max_buffer_bytes()
+            .max(self.decoder.max_buffer_bytes())
+    }
+
+    /// Downsample `[1, 768, T_50hz]` -> `([1, 768, T_25hz], prompt_codes)` via `ssl_proj` + RVQ argmin.
+    pub fn extract_latent(&self, hubert_bct: Tensor<3>) -> Result<(Tensor<3>, Vec<i64>)> {
+        self.quantizer.extract_latent(hubert_bct)
+    }
+
+    /// Decode `25 Hz` semantic codes + target phoneme IDs + reference conditioning -> `32 kHz` waveform.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode(
+        &self,
+        pred_codes: &[i64],
+        target_phone_ids: &[i64],
+        ref_spec_704: Tensor<3>,
+        sv_emb: Tensor<2>,
+        noise_scale: f32,
+        speed: f32,
+        seed: u64,
+        device: &Device,
+        trace: Option<&mut GptSovitsStage4Trace>,
+    ) -> Result<Vec<f32>> {
+        self.decoder.decode(
+            pred_codes,
+            target_phone_ids,
+            ref_spec_704,
+            sv_emb,
+            noise_scale,
+            speed,
+            seed,
+            device,
+            trace,
+        )
     }
 }
 

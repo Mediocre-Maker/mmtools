@@ -1294,6 +1294,7 @@ pub fn run_verify_golden_gptsovits(
             repetition_penalty: rep_pen,
             max_steps: 250,
             seed: 42,
+            readback_batch_frames: 1,
         };
         let mut s3_trace = GptSovitsStage3Trace::default();
         let t2s_out = model.generate_semantic(

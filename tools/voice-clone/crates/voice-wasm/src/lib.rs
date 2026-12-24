@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 
 pub use voice_core::codec_12hz::SHARED_CODEC_12HZ_SHA256;
 pub use voice_core::{
-    DEFAULT_READBACK_BATCH_FRAMES, HOP_LENGTH, MAX_TENSOR_BUFFER_BYTES, SAMPLE_RATE,
+    DEFAULT_READBACK_BATCH_FRAMES, GSV_SAMPLE_RATE_32K, HOP_LENGTH, MAX_TENSOR_BUFFER_BYTES,
+    SAMPLE_RATE,
 };
 
 /// Canonical error prefix emitted when synthesis stops due to cooperative cancellation.
@@ -27,6 +28,8 @@ pub enum WasmModelKind {
     M5Tts50m,
     #[serde(rename = "qwen3-tts-0.6b")]
     Qwen3Tts06b,
+    #[serde(rename = "gpt-sovits-v2proplus")]
+    GptSovitsV2ProPlus,
 }
 
 impl WasmModelKind {
@@ -34,6 +37,7 @@ impl WasmModelKind {
         match self {
             Self::M5Tts50m => "m5-tts-50m",
             Self::Qwen3Tts06b => "qwen3-tts-0.6b",
+            Self::GptSovitsV2ProPlus => "gpt-sovits-v2proplus",
         }
     }
 }
@@ -43,8 +47,11 @@ pub fn parse_model_kind(raw: &str) -> Result<WasmModelKind, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "m5-tts-50m" | "m5" | "m5-tts" => Ok(WasmModelKind::M5Tts50m),
         "qwen3-tts-0.6b" | "qwen3" | "qwen3-tts" => Ok(WasmModelKind::Qwen3Tts06b),
+        "gpt-sovits-v2proplus" | "gpt-sovits" | "gptsovits" | "gsv" | "v2proplus" => {
+            Ok(WasmModelKind::GptSovitsV2ProPlus)
+        }
         other => Err(format!(
-            "unsupported model `{other}` (expected m5-tts-50m|qwen3-tts-0.6b)"
+            "unsupported model `{other}` (expected m5-tts-50m|qwen3-tts-0.6b|gpt-sovits-v2proplus)"
         )),
     }
 }
@@ -166,6 +173,18 @@ fn default_subtalker_top_k() -> usize {
     50
 }
 
+fn default_ref_lang() -> String {
+    "auto".to_string()
+}
+
+fn default_noise_scale() -> f32 {
+    0.5
+}
+
+fn default_speed() -> f32 {
+    1.0
+}
+
 /// JSON synthesis options passed to `WasmVoiceEngine::synthesize_wav` and
 /// `WasmVoiceEngine::synthesize_wav_with_callbacks`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +197,8 @@ pub struct WasmSynthOptions {
     )]
     pub mode: String,
     pub lang: String,
+    #[serde(default = "default_ref_lang", alias = "refLang", alias = "ref_lang")]
+    pub ref_lang: String,
     pub accent: String,
     pub greedy: bool,
     pub temperature: f32,
@@ -191,6 +212,14 @@ pub struct WasmSynthOptions {
         alias = "repetition_penalty"
     )]
     pub repetition_penalty: f32,
+    #[serde(
+        default = "default_noise_scale",
+        alias = "noiseScale",
+        alias = "noise_scale"
+    )]
+    pub noise_scale: f32,
+    #[serde(default = "default_speed")]
+    pub speed: f32,
     #[serde(
         default = "default_subtalker_temperature",
         alias = "subtalkerTemperature",
@@ -236,12 +265,15 @@ impl Default for WasmSynthOptions {
         Self {
             mode: default_clone_mode(),
             lang: "auto".to_string(),
+            ref_lang: default_ref_lang(),
             accent: String::new(),
             greedy: false,
             temperature: 0.9,
             topk: 10,
             top_p: default_top_p(),
             repetition_penalty: default_repetition_penalty(),
+            noise_scale: default_noise_scale(),
+            speed: default_speed(),
             subtalker_temperature: default_subtalker_temperature(),
             subtalker_top_k: default_subtalker_top_k(),
             no_subtalker_dosample: false,
@@ -255,7 +287,7 @@ impl Default for WasmSynthOptions {
     }
 }
 
-/// Parse synthesis options JSON with model-specific defaults for omitted `topK`/`minFrames`.
+/// Parse synthesis options JSON with model-specific defaults for omitted fields.
 pub fn parse_synth_options_for_model(
     options_json: &str,
     model: WasmModelKind,
@@ -268,25 +300,43 @@ pub fn parse_synth_options_for_model(
             .map_err(|e| format!("invalid synthesis options: {e}"))?
     };
 
+    let raw_obj = if trimmed.is_empty() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(trimmed).ok()
+    };
+    let has_any = |keys: &[&str]| -> bool {
+        raw_obj
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| keys.iter().any(|k| m.contains_key(*k)))
+    };
+
     if model == WasmModelKind::Qwen3Tts06b {
-        let raw_obj = if trimmed.is_empty() {
-            None
-        } else {
-            serde_json::from_str::<serde_json::Value>(trimmed).ok()
-        };
-        let has_topk = raw_obj
-            .as_ref()
-            .and_then(|v| v.as_object())
-            .is_some_and(|m| m.contains_key("topk") || m.contains_key("topK") || m.contains_key("top_k"));
-        let has_min_frames = raw_obj
-            .as_ref()
-            .and_then(|v| v.as_object())
-            .is_some_and(|m| m.contains_key("minFrames") || m.contains_key("min_frames"));
-        if !has_topk {
+        if !has_any(&["topk", "topK", "top_k"]) {
             opts.topk = 50;
         }
-        if !has_min_frames {
+        if !has_any(&["minFrames", "min_frames"]) {
             opts.min_frames = 2;
+        }
+    } else if model == WasmModelKind::GptSovitsV2ProPlus {
+        if !has_any(&["topk", "topK", "top_k"]) {
+            opts.topk = 15;
+        }
+        if !has_any(&["temperature"]) {
+            opts.temperature = 1.0;
+        }
+        if !has_any(&["repetitionPenalty", "repetition_penalty"]) {
+            opts.repetition_penalty = 1.35;
+        }
+        if !has_any(&["maxFrames", "max_frames"]) {
+            opts.max_frames = 300;
+        }
+        if !has_any(&["noiseScale", "noise_scale"]) {
+            opts.noise_scale = 0.5;
+        }
+        if !has_any(&["speed"]) {
+            opts.speed = 1.0;
         }
     }
 
@@ -316,6 +366,18 @@ pub fn validate_synth_options(opts: &WasmSynthOptions) -> Result<(), String> {
         return Err(format!(
             "repetitionPenalty must be finite and > 0.0 (got {})",
             opts.repetition_penalty
+        ));
+    }
+    if !opts.noise_scale.is_finite() || !(0.0..=2.0).contains(&opts.noise_scale) {
+        return Err(format!(
+            "noiseScale must be finite and within 0.0..=2.0 (got {})",
+            opts.noise_scale
+        ));
+    }
+    if !opts.speed.is_finite() || !(0.25..=4.0).contains(&opts.speed) {
+        return Err(format!(
+            "speed must be finite and within 0.25..=4.0 (got {})",
+            opts.speed
         ));
     }
     if !opts.subtalker_temperature.is_finite()
@@ -414,11 +476,15 @@ mod wasm_bindings {
     use voice_core::backend::{init_wgpu_device_async, resolve_device, BackendChoice, WgpuAdapterMetadata};
     use voice_core::codec_12hz::{Codec12Hz, CodecPackageLoader};
     use voice_core::m5_tts::{ConditioningConfig, M5Config, M5PackageLoader, M5Tts};
-    use voice_core::package::PackageManifest;
+    use voice_core::package::{PackageManifest, PackageTensorAccumulator, GSV_STAGE_ORDER};
     use voice_core::{
-        compute_audio_metrics, decode_qwen3_waveform_async, encode_wav_pcm16_bytes,
-        read_wav_mono_24k_from_bytes, resolve_lang_tag, resolve_qwen3_language, Qwen3CloneMode,
-        Qwen3Config, Qwen3PackageLoader, Qwen3SamplingConfig, Qwen3Tts, SamplingConfig, VoiceError,
+        compute_audio_metrics, compute_kaldi_fbank_80, compute_linear_spectrogram_32k,
+        decode_qwen3_waveform_async, encode_wav_pcm16_bytes, gsv_preprocess_text,
+        gsv_zero_bert_shape, read_wav_gsv_reference_from_bytes, read_wav_mono_24k_from_bytes,
+        resolve_gsv_g2p_lang, resolve_lang_tag, resolve_qwen3_language, slice_spec_704,
+        ERes2NetV2, GptSovitsConfig, GptSovitsSamplingConfig, GsvStage2Hubert, Qwen3CloneMode,
+        Qwen3Config, Qwen3PackageLoader, Qwen3SamplingConfig, Qwen3Tts, SamplingConfig,
+        SoVitsDecoder, T2sDecoder, VoiceError,
     };
     use wasm_bindgen::prelude::*;
 
@@ -578,6 +644,21 @@ mod wasm_bindings {
         SHARED_CODEC_12HZ_SHA256.to_string()
     }
 
+    /// Pure-Rust MIT Korean/English G2P preview for `GPT-SoVITS v2ProPlus` (`symbols2` IDs + zero-BERT shape).
+    #[wasm_bindgen]
+    pub fn gsv_g2p_preview(text: &str, lang: &str) -> Result<JsValue, JsValue> {
+        let res = gsv_preprocess_text(text, lang).map_err(|e| js_err(e.to_string()))?;
+        let zero_bert = gsv_zero_bert_shape(res.phoneme_ids.len());
+        let doc = serde_json::json!({
+            "phonemes": res.phonemes,
+            "phonemeIds": res.phoneme_ids,
+            "bertShape": res.bert_shape,
+            "zeroBertShape": zero_bert,
+            "segments": res.segments,
+        });
+        to_js_json(&doc)
+    }
+
     fn adapter_info_from_meta(m: &WgpuAdapterMetadata) -> WasmAdapterInfo {
         WasmAdapterInfo {
             name: m.name.clone(),
@@ -629,6 +710,37 @@ mod wasm_bindings {
         }
     }
 
+    struct GsvConfiguredPackage {
+        manifest: PackageManifest,
+        sample_rate_hz: u32,
+    }
+
+    struct GsvSynthSession {
+        opts: WasmSynthOptions,
+        resolved_lang: String,
+        target_ids: Vec<i64>,
+        all_ids: Vec<i64>,
+        wav_16k_padded: Option<Vec<f32>>,
+        fbank: Option<Vec<f32>>,
+        n_fbank: usize,
+        spec_704: Vec<f32>,
+        n_spec: usize,
+        prompt_semantic_codes: Vec<i64>,
+        codebook_f32: Option<Vec<f32>>,
+        sv_embedding: Vec<f32>,
+        pred_semantic_codes: Vec<i64>,
+        eos_hit: bool,
+        lm_readbacks: usize,
+        lm_batch_frames: usize,
+        hubert_ms: f64,
+        speaker_encoder_ms: f64,
+        spec_ms: f64,
+        lm_ms: f64,
+        max_buf: usize,
+        sample_rate_hz: u32,
+        peak_wasm: usize,
+    }
+
     enum ActiveLmLoader {
         M5(M5PackageLoader),
         Qwen3(Qwen3PackageLoader),
@@ -637,6 +749,7 @@ mod wasm_bindings {
     enum ActiveLm {
         M5(M5Tts),
         Qwen3(Box<Qwen3Tts>),
+        GptSovitsStaged(GsvConfiguredPackage),
     }
 
     impl ActiveLm {
@@ -644,13 +757,15 @@ mod wasm_bindings {
             match self {
                 Self::M5(_) => WasmModelKind::M5Tts50m,
                 Self::Qwen3(_) => WasmModelKind::Qwen3Tts06b,
+                Self::GptSovitsStaged(_) => WasmModelKind::GptSovitsV2ProPlus,
             }
         }
     }
 
     /// Stateful browser voice-cloning engine supporting incremental shard loading,
-    /// both `M5-TTS-50M` and `Qwen3-TTS-0.6B` LMs atop the shared 12Hz codec, and
-    /// WebGPU primary execution with `burn-flex` CPU fallback.
+    /// `M5-TTS-50M` and `Qwen3-TTS-0.6B` atop the shared 12Hz codec, stage-by-stage
+    /// low-memory `GPT-SoVITS v2ProPlus` (`32 kHz`, `< 4 GiB` WASM32), and WebGPU
+    /// primary execution with `burn-flex` CPU fallback.
     #[wasm_bindgen]
     pub struct WasmVoiceEngine {
         choice: BackendChoice,
@@ -661,6 +776,8 @@ mod wasm_bindings {
         lm_loader: Option<ActiveLmLoader>,
         codec: Option<Codec12Hz>,
         lm: Option<ActiveLm>,
+        gsv_stage_acc: Option<(String, PackageTensorAccumulator)>,
+        gsv_session: Option<GsvSynthSession>,
         cancel_flag: AtomicBool,
     }
 
@@ -681,6 +798,8 @@ mod wasm_bindings {
                     lm_loader: None,
                     codec: None,
                     lm: None,
+                    gsv_stage_acc: None,
+                    gsv_session: None,
                     cancel_flag: AtomicBool::new(false),
                 }),
                 RequestedBackend::WebGpu => {
@@ -694,6 +813,8 @@ mod wasm_bindings {
                         lm_loader: None,
                         codec: None,
                         lm: None,
+                        gsv_stage_acc: None,
+                        gsv_session: None,
                         cancel_flag: AtomicBool::new(false),
                     })
                 }
@@ -707,6 +828,8 @@ mod wasm_bindings {
                         lm_loader: None,
                         codec: None,
                         lm: None,
+                        gsv_stage_acc: None,
+                        gsv_session: None,
                         cancel_flag: AtomicBool::new(false),
                     }),
                     Err(reason) => Ok(Self {
@@ -718,6 +841,8 @@ mod wasm_bindings {
                         lm_loader: None,
                         codec: None,
                         lm: None,
+                        gsv_stage_acc: None,
+                        gsv_session: None,
                         cancel_flag: AtomicBool::new(false),
                     }),
                 },
@@ -823,10 +948,12 @@ mod wasm_bindings {
             self.codec.is_some()
         }
 
-        /// Drop the active LM (and any in-progress LM loader) while retaining the shared 12Hz codec.
+        /// Drop the active LM (and any in-progress LM/stage loader) while retaining the shared 12Hz codec.
         pub fn unload_lm(&mut self) -> JsValue {
             self.lm = None;
             self.lm_loader = None;
+            self.gsv_stage_acc = None;
+            self.gsv_session = None;
             let out = Object::new();
             let _ = Reflect::set(&out, &JsValue::from_str("unloaded"), &JsValue::TRUE);
             let _ = Reflect::set(&out, &JsValue::from_str("hasCodec"), &JsValue::from_bool(self.codec.is_some()));
@@ -834,10 +961,12 @@ mod wasm_bindings {
             out.into()
         }
 
-        /// Drop both LM and shared 12Hz codec resources to release device and heap allocations.
+        /// Drop all LM, stage, session, and shared 12Hz codec resources to release device/heap allocations.
         pub fn unload_all(&mut self) -> JsValue {
             self.lm = None;
             self.lm_loader = None;
+            self.gsv_stage_acc = None;
+            self.gsv_session = None;
             self.codec = None;
             self.codec_loader = None;
             let out = Object::new();
@@ -856,6 +985,8 @@ mod wasm_bindings {
         ) -> Result<JsValue, JsValue> {
             self.lm = None;
             self.lm_loader = None;
+            self.gsv_stage_acc = None;
+            self.gsv_session = None;
             let manifest: PackageManifest =
                 serde_json::from_str(manifest_json).map_err(|e| js_err(format!("lm manifest: {e}")))?;
             let config: M5Config =
@@ -883,6 +1014,8 @@ mod wasm_bindings {
         ) -> Result<JsValue, JsValue> {
             self.lm = None;
             self.lm_loader = None;
+            self.gsv_stage_acc = None;
+            self.gsv_session = None;
             let manifest: PackageManifest =
                 serde_json::from_str(manifest_json).map_err(|e| js_err(format!("qwen3 manifest: {e}")))?;
             let config: Qwen3Config =
@@ -957,6 +1090,546 @@ mod wasm_bindings {
             let _ = Reflect::set(&out, &JsValue::from_str("hostEmbeddingBytes"), &JsValue::from_f64(host_emb as f64));
             let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(wasm_memory_bytes() as f64));
             Ok(out.into())
+        }
+
+        /// Configure stage-by-stage low-memory `GPT-SoVITS v2ProPlus` (`32 kHz`, `< 4 GiB` WASM32).
+        ///
+        /// Drops any previously loaded codec/LM/session and retains only compact JSON metadata
+        /// so each synthesis stage loads, executes, and unloads its own shards sequentially.
+        pub fn configure_gptsovits(
+            &mut self,
+            manifest_json: &str,
+            config_json: &str,
+        ) -> Result<JsValue, JsValue> {
+            self.unload_all();
+            let manifest: PackageManifest = serde_json::from_str(manifest_json)
+                .map_err(|e| js_err(format!("gptsovits manifest: {e}")))?;
+            if manifest.schema_version != voice_core::PACKAGE_SCHEMA_VERSION {
+                return Err(js_err(format!(
+                    "unsupported gptsovits schema_version {} (expected {})",
+                    manifest.schema_version,
+                    voice_core::PACKAGE_SCHEMA_VERSION
+                )));
+            }
+            if manifest.package_kind != "gpt-sovits-v2proplus" {
+                return Err(js_err(format!(
+                    "unexpected gptsovits package_kind `{}`",
+                    manifest.package_kind
+                )));
+            }
+            for req_stage in GSV_STAGE_ORDER {
+                if !manifest.stages.iter().any(|s| s.stage == req_stage) {
+                    return Err(js_err(format!(
+                        "gptsovits manifest missing required stage `{req_stage}`"
+                    )));
+                }
+            }
+            let config: GptSovitsConfig = serde_json::from_str(config_json)
+                .map_err(|e| js_err(format!("gptsovits config: {e}")))?;
+            if !config.roberta_omitted {
+                return Err(js_err("gptsovits config must have roberta_omitted == true"));
+            }
+            let shard_count = manifest.shards.len();
+            let max_buf = manifest.max_tensor_buffer_bytes;
+            let sample_rate = config.native_sample_rate_hz;
+            self.lm = Some(ActiveLm::GptSovitsStaged(GsvConfiguredPackage {
+                manifest,
+                sample_rate_hz: sample_rate,
+            }));
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("ready"), &JsValue::TRUE);
+            let _ = Reflect::set(
+                &out,
+                &JsValue::from_str("model"),
+                &JsValue::from_str(WasmModelKind::GptSovitsV2ProPlus.as_str()),
+            );
+            let _ = Reflect::set(&out, &JsValue::from_str("shardCount"), &JsValue::from_f64(shard_count as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("sampleRate"), &JsValue::from_f64(sample_rate as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("maxTensorBufferBytes"), &JsValue::from_f64(max_buf as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(wasm_memory_bytes() as f64));
+            Ok(out.into())
+        }
+
+        /// Drop any active stage accumulator and synthesis session for `GPT-SoVITS v2ProPlus`.
+        pub fn gsv_abort_session(&mut self) {
+            self.gsv_stage_acc = None;
+            self.gsv_session = None;
+            self.clear_cancel();
+        }
+
+        /// Stage 1: pure-Rust `voice-ko-g2p` + WAV resampling + Kaldi fbank + 32 kHz STFT.
+        pub fn gsv_prepare_synthesis(
+            &mut self,
+            ref_wav_bytes: &[u8],
+            ref_text: &str,
+            target_text: &str,
+            options_json: &str,
+        ) -> Result<JsValue, JsValue> {
+            self.clear_cancel();
+            self.gsv_stage_acc = None;
+            let (max_buf, sample_rate_hz) = match self.lm.as_ref() {
+                Some(ActiveLm::GptSovitsStaged(pkg)) => {
+                    (pkg.manifest.max_tensor_buffer_bytes, pkg.sample_rate_hz)
+                }
+                _ => return Err(js_err("GPT-SoVITS is not configured; call configure_gptsovits first")),
+            };
+            if ref_text.trim().is_empty() {
+                return Err(js_err("reference transcript is required for GPT-SoVITS v2ProPlus"));
+            }
+            let opts = parse_synth_options_for_model(
+                options_json,
+                WasmModelKind::GptSovitsV2ProPlus,
+            )
+            .map_err(js_err)?;
+            let resolved_lang = match resolve_gsv_g2p_lang(&opts.lang, target_text)
+                .map_err(|e| js_err(e.to_string()))?
+            {
+                voice_core::G2pLang::En => "en",
+                voice_core::G2pLang::AllKo => "all_ko",
+                voice_core::G2pLang::Ko | voice_core::G2pLang::Auto => "ko",
+            }
+            .to_string();
+            let p_g2p = gsv_preprocess_text(ref_text, &opts.ref_lang)
+                .map_err(|e| js_err(e.to_string()))?;
+            let t_g2p = gsv_preprocess_text(target_text, &opts.lang)
+                .map_err(|e| js_err(e.to_string()))?;
+            let prompt_ids: Vec<i64> = p_g2p.phoneme_ids.iter().map(|&v| v as i64).collect();
+            let target_ids: Vec<i64> = t_g2p.phoneme_ids.iter().map(|&v| v as i64).collect();
+            let mut all_ids = Vec::with_capacity(prompt_ids.len() + target_ids.len());
+            all_ids.extend_from_slice(&prompt_ids);
+            all_ids.extend_from_slice(&target_ids);
+
+            let ref_audio = read_wav_gsv_reference_from_bytes(
+                ref_wav_bytes,
+                opts.trim_ref_silence,
+                0.01,
+                80,
+            )
+            .map_err(|e| js_err(e.to_string()))?;
+
+            let t_fb = now_ms();
+            let (fbank, n_fbank) =
+                compute_kaldi_fbank_80(&ref_audio.wav_16k).map_err(|e| js_err(e.to_string()))?;
+            let fbank_ms = now_ms() - t_fb;
+
+            let t_sp = now_ms();
+            let (spec_1025, n_spec) = compute_linear_spectrogram_32k(&ref_audio.wav_32k)
+                .map_err(|e| js_err(e.to_string()))?;
+            let spec_704 = slice_spec_704(&spec_1025, n_spec);
+            let spec_ms = now_ms() - t_sp;
+
+            let wav_16k_padded = ref_audio.wav_16k_padded;
+            drop(ref_audio.wav_16k);
+            drop(ref_audio.wav_32k);
+            let peak_wasm = wasm_memory_bytes();
+
+            self.gsv_session = Some(GsvSynthSession {
+                opts,
+                resolved_lang,
+                target_ids,
+                all_ids,
+                wav_16k_padded: Some(wav_16k_padded),
+                fbank: Some(fbank),
+                n_fbank,
+                spec_704,
+                n_spec,
+                prompt_semantic_codes: Vec::new(),
+                codebook_f32: None,
+                sv_embedding: Vec::new(),
+                pred_semantic_codes: Vec::new(),
+                eos_hit: false,
+                lm_readbacks: 0,
+                lm_batch_frames: 1,
+                hubert_ms: 0.0,
+                speaker_encoder_ms: fbank_ms,
+                spec_ms,
+                lm_ms: 0.0,
+                max_buf,
+                sample_rate_hz,
+                peak_wasm,
+            });
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("ready"), &JsValue::TRUE);
+            let _ = Reflect::set(&out, &JsValue::from_str("promptPhones"), &JsValue::from_f64(prompt_ids.len() as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(peak_wasm as f64));
+            Ok(out.into())
+        }
+
+        /// Begin streaming one `GPT-SoVITS v2ProPlus` stage (`cnhubert|eres2netv2|t2s|sovits`).
+        pub fn gsv_begin_stage(&mut self, stage_id: &str) -> Result<JsValue, JsValue> {
+            self.gsv_stage_acc = None;
+            let manifest = match self.lm.as_ref() {
+                Some(ActiveLm::GptSovitsStaged(pkg)) => &pkg.manifest,
+                _ => return Err(js_err("GPT-SoVITS is not configured")),
+            };
+            let device = resolve_device(self.choice).map_err(|e| js_err(e.to_string()))?;
+            let acc = PackageTensorAccumulator::new_for_stage(manifest, stage_id, device)
+                .map_err(|e| js_err(e.to_string()))?;
+            let shard_count = acc.shard_count();
+            self.gsv_stage_acc = Some((stage_id.to_string(), acc));
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("stage"), &JsValue::from_str(stage_id));
+            let _ = Reflect::set(&out, &JsValue::from_str("shardCount"), &JsValue::from_f64(shard_count as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(wasm_memory_bytes() as f64));
+            Ok(out.into())
+        }
+
+        /// Push one SHA-256-verified shard belonging to the active `GPT-SoVITS` stage.
+        pub fn gsv_push_stage_shard(
+            &mut self,
+            shard_index: usize,
+            shard_bytes: &[u8],
+        ) -> Result<JsValue, JsValue> {
+            let (_stage, acc) = self
+                .gsv_stage_acc
+                .as_mut()
+                .ok_or_else(|| js_err("no active GPT-SoVITS stage; call gsv_begin_stage first"))?;
+            let prog = acc
+                .push_shard(shard_index, shard_bytes)
+                .map_err(|e| js_err(e.to_string()))?;
+            let mem = wasm_memory_bytes();
+            if let Some(sess) = self.gsv_session.as_mut() {
+                sess.peak_wasm = sess.peak_wasm.max(mem);
+            }
+            let out = to_js_json(&prog)?;
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
+            Ok(out)
+        }
+
+        /// Stage 2a: load `CN-HuBERT` + `ssl_proj`, extract prompt semantic codes, and unload immediately.
+        pub async fn gsv_run_stage2_hubert(&mut self) -> Result<JsValue, JsValue> {
+            let (stage, mut acc) = self
+                .gsv_stage_acc
+                .take()
+                .ok_or_else(|| js_err("cnhubert stage shards not loaded"))?;
+            if stage != "cnhubert" {
+                return Err(js_err(format!("expected stage `cnhubert`, got `{stage}`")));
+            }
+            acc.ensure_complete().map_err(|e| js_err(e.to_string()))?;
+            let device = resolve_device(self.choice).map_err(|e| js_err(e.to_string()))?;
+            let s2a = GsvStage2Hubert::load(&mut acc, "cnhubert.", "sovits.", &device)
+                .map_err(|e| js_err(e.to_string()))?;
+            drop(acc);
+            let max_buf = s2a.max_buffer_bytes();
+
+            let wav_16k_padded = self
+                .gsv_session
+                .as_mut()
+                .and_then(|s| s.wav_16k_padded.take())
+                .ok_or_else(|| js_err("GPT-SoVITS session missing wav_16k_padded"))?;
+            let t0 = now_ms();
+            let (codes, cb_f32) = s2a
+                .extract_codes_and_into_codebook_async(&wav_16k_padded, &device)
+                .await
+                .map_err(|e| js_err(format!("CN-HuBERT failed: {e}")))?;
+            // `s2a` is consumed & dropped inside `extract_codes_and_into_codebook_async`.
+            let hubert_ms = now_ms() - t0;
+            let mem = wasm_memory_bytes();
+            let ref_frames = codes.len();
+            let sess = self
+                .gsv_session
+                .as_mut()
+                .ok_or_else(|| js_err("GPT-SoVITS session missing"))?;
+            sess.prompt_semantic_codes = codes;
+            sess.codebook_f32 = Some(cb_f32);
+            sess.hubert_ms = hubert_ms;
+            sess.max_buf = sess.max_buf.max(max_buf);
+            sess.peak_wasm = sess.peak_wasm.max(mem);
+
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("hubertMs"), &JsValue::from_f64(round_2(hubert_ms)));
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
+            Ok(out.into())
+        }
+
+        /// Stage 2b: load `ERes2NetV2`, extract `[20480]` speaker embedding, and unload immediately.
+        pub async fn gsv_run_stage2_sv(&mut self) -> Result<JsValue, JsValue> {
+            let (stage, mut acc) = self
+                .gsv_stage_acc
+                .take()
+                .ok_or_else(|| js_err("eres2netv2 stage shards not loaded"))?;
+            if stage != "eres2netv2" {
+                return Err(js_err(format!("expected stage `eres2netv2`, got `{stage}`")));
+            }
+            acc.ensure_complete().map_err(|e| js_err(e.to_string()))?;
+            let device = resolve_device(self.choice).map_err(|e| js_err(e.to_string()))?;
+            let sv = ERes2NetV2::load(&mut acc, "sv.", &device)
+                .map_err(|e| js_err(e.to_string()))?;
+            drop(acc);
+            let max_buf = sv.max_buffer_bytes();
+
+            let (fbank, n_fbank) = {
+                let sess = self
+                    .gsv_session
+                    .as_mut()
+                    .ok_or_else(|| js_err("GPT-SoVITS session missing"))?;
+                let fb = sess
+                    .fbank
+                    .take()
+                    .ok_or_else(|| js_err("GPT-SoVITS session missing fbank"))?;
+                (fb, sess.n_fbank)
+            };
+            let t0 = now_ms();
+            let emb = sv
+                .forward3_from_fbank_async(&fbank, n_fbank, &device)
+                .await
+                .map_err(|e| js_err(format!("ERes2NetV2 failed: {e}")))?;
+            drop(sv);
+            let sv_ms = now_ms() - t0;
+            let mem = wasm_memory_bytes();
+            let sess = self
+                .gsv_session
+                .as_mut()
+                .ok_or_else(|| js_err("GPT-SoVITS session missing"))?;
+            sess.sv_embedding = emb;
+            sess.speaker_encoder_ms += sv_ms;
+            sess.max_buf = sess.max_buf.max(max_buf);
+            sess.peak_wasm = sess.peak_wasm.max(mem);
+
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("speakerEncoderMs"), &JsValue::from_f64(round_2(sess.speaker_encoder_ms)));
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
+            Ok(out.into())
+        }
+
+        /// Stage 3: load `T2S` + KV cache, generate 25 Hz semantic tokens, and unload immediately.
+        pub async fn gsv_run_stage3_t2s(
+            &mut self,
+            on_progress: Option<js_sys::Function>,
+            should_cancel: Option<js_sys::Function>,
+        ) -> Result<JsValue, JsValue> {
+            let (stage, mut acc) = self
+                .gsv_stage_acc
+                .take()
+                .ok_or_else(|| js_err("t2s stage shards not loaded"))?;
+            if stage != "t2s" {
+                return Err(js_err(format!("expected stage `t2s`, got `{stage}`")));
+            }
+            acc.ensure_complete().map_err(|e| js_err(e.to_string()))?;
+            let device = resolve_device(self.choice).map_err(|e| js_err(e.to_string()))?;
+            let t2s = T2sDecoder::load(&mut acc, "t2s.", &device)
+                .map_err(|e| js_err(e.to_string()))?;
+            drop(acc);
+            let max_buf = t2s.max_buffer_bytes();
+
+            let (all_ids, prompt_codes, cfg, ref_frames) = {
+                let sess = self
+                    .gsv_session
+                    .as_ref()
+                    .ok_or_else(|| js_err("GPT-SoVITS session missing"))?;
+                let cfg = GptSovitsSamplingConfig {
+                    greedy: sess.opts.greedy,
+                    top_k: sess.opts.topk,
+                    top_p: sess.opts.top_p,
+                    temperature: if sess.opts.greedy {
+                        0.0
+                    } else {
+                        sess.opts.temperature
+                    },
+                    repetition_penalty: sess.opts.repetition_penalty,
+                    max_steps: sess.opts.max_frames.clamp(1, 1500),
+                    seed: sess.opts.seed,
+                    readback_batch_frames: sess.opts.readback_batch_frames.max(1),
+                };
+                (
+                    sess.all_ids.clone(),
+                    sess.prompt_semantic_codes.clone(),
+                    cfg,
+                    sess.prompt_semantic_codes.len(),
+                )
+            };
+
+            let is_cpu = self.choice == BackendChoice::Cpu;
+            let cancel_flag = &self.cancel_flag;
+            let mut local_peak = wasm_memory_bytes();
+            let t0 = now_ms();
+            let gen_res = t2s
+                .generate_semantic_with_callbacks_async(
+                    &all_ids,
+                    &prompt_codes,
+                    &cfg,
+                    &device,
+                    |prog| {
+                        let mem = wasm_memory_bytes();
+                        local_peak = local_peak.max(mem);
+                        let ev = Object::new();
+                        let _ = Reflect::set(&ev, &JsValue::from_str("stage"), &JsValue::from_str("generating"));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(prog.frames_generated as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("maxFrames"), &JsValue::from_f64(prog.max_frames as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("refFrames"), &JsValue::from_f64(ref_frames as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("batchFrames"), &JsValue::from_f64(prog.batch_frames as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(prog.lm_readbacks as f64));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("eosHit"), &JsValue::from_bool(prog.eos_hit));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("silenceGuardTriggered"), &JsValue::FALSE);
+                        let _ = Reflect::set(&ev, &JsValue::from_str("elapsedLmMs"), &JsValue::from_f64(round_2(now_ms() - t0)));
+                        let _ = Reflect::set(&ev, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
+                        emit_stage_progress(on_progress.as_ref(), &ev);
+                    },
+                    || {
+                        let cancel_cb = should_cancel.as_ref();
+                        async move {
+                            if is_cpu {
+                                yield_macrotask_js().await;
+                            }
+                            if should_cancel_now(cancel_flag, cancel_cb) {
+                                Err(VoiceError::Cancelled)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    },
+                )
+                .await;
+            drop(t2s);
+            let t2s_out = match gen_res {
+                Ok(g) => g,
+                Err(VoiceError::Cancelled) => {
+                    self.gsv_session = None;
+                    self.clear_cancel();
+                    return Err(js_abort_error());
+                }
+                Err(e) => return Err(js_err(format!("T2S generation failed: {e}"))),
+            };
+            let lm_ms = now_ms() - t0;
+            let mem = wasm_memory_bytes();
+            local_peak = local_peak.max(mem);
+            let frames_generated = t2s_out.pred_semantic_codes.len();
+            let eos_hit = t2s_out.eos_hit;
+            let lm_readbacks = t2s_out.lm_readbacks;
+            let lm_batch_frames = t2s_out.lm_batch_frames;
+
+            let sess = self
+                .gsv_session
+                .as_mut()
+                .ok_or_else(|| js_err("GPT-SoVITS session missing"))?;
+            sess.pred_semantic_codes = t2s_out.pred_semantic_codes;
+            sess.eos_hit = eos_hit;
+            sess.lm_readbacks = lm_readbacks;
+            sess.lm_batch_frames = lm_batch_frames;
+            sess.lm_ms = lm_ms;
+            sess.max_buf = sess.max_buf.max(max_buf);
+            sess.peak_wasm = sess.peak_wasm.max(local_peak);
+
+            let out = Object::new();
+            let _ = Reflect::set(&out, &JsValue::from_str("framesGenerated"), &JsValue::from_f64(frames_generated as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("eosHit"), &JsValue::from_bool(eos_hit));
+            let _ = Reflect::set(&out, &JsValue::from_str("lmReadbacks"), &JsValue::from_f64(lm_readbacks as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("lmBatchFrames"), &JsValue::from_f64(lm_batch_frames as f64));
+            let _ = Reflect::set(&out, &JsValue::from_str("lmMs"), &JsValue::from_f64(round_2(lm_ms)));
+            let _ = Reflect::set(&out, &JsValue::from_str("wasmMemoryBytes"), &JsValue::from_f64(mem as f64));
+            Ok(out.into())
+        }
+
+        /// Stage 4: load `SoVITS v2ProPlus`, decode `32 kHz` PCM WAV, unload immediately, and return `{ wavBytes, metrics }`.
+        pub async fn gsv_run_stage4_sovits(&mut self) -> Result<JsValue, JsValue> {
+            let (stage, mut acc) = self
+                .gsv_stage_acc
+                .take()
+                .ok_or_else(|| js_err("sovits stage shards not loaded"))?;
+            if stage != "sovits" {
+                return Err(js_err(format!("expected stage `sovits`, got `{stage}`")));
+            }
+            acc.ensure_complete().map_err(|e| js_err(e.to_string()))?;
+            let mut sess = self
+                .gsv_session
+                .take()
+                .ok_or_else(|| js_err("GPT-SoVITS session missing"))?;
+            let device = resolve_device(self.choice).map_err(|e| js_err(e.to_string()))?;
+            let dec = SoVitsDecoder::load_with_codebook(
+                &mut acc,
+                "sovits.",
+                sess.codebook_f32.take(),
+                &device,
+            )
+            .map_err(|e| js_err(e.to_string()))?;
+            drop(acc);
+            sess.max_buf = sess.max_buf.max(dec.max_buffer_bytes());
+
+            let t0 = now_ms();
+            let eff_noise = if sess.opts.greedy {
+                0.0
+            } else {
+                sess.opts.noise_scale
+            };
+            let wav_samples = dec
+                .decode_from_host_async(
+                    &sess.pred_semantic_codes,
+                    &sess.target_ids,
+                    sess.spec_704,
+                    sess.n_spec,
+                    sess.sv_embedding,
+                    eff_noise,
+                    sess.opts.speed,
+                    sess.opts.seed,
+                    &device,
+                )
+                .await
+                .map_err(|e| js_err(format!("SoVITS decode failed: {e}")))?;
+            drop(dec);
+            let decode_ms = now_ms() - t0;
+
+            let wav_bytes = encode_wav_pcm16_bytes(&wav_samples, sess.sample_rate_hz)
+                .map_err(|e| js_err(e.to_string()))?;
+            let wav_metrics = compute_audio_metrics(&wav_samples, sess.sample_rate_hz);
+            drop(wav_samples);
+            let encode_ms = sess.hubert_ms + sess.speaker_encoder_ms + sess.spec_ms;
+            let total_infer_ms = encode_ms + sess.lm_ms + decode_ms;
+            let rtf = if wav_metrics.duration_s > 0.0 {
+                (total_infer_ms / 1000.0) / wav_metrics.duration_s
+            } else {
+                0.0
+            };
+            let cur_wasm = wasm_memory_bytes();
+            let peak_wasm = sess.peak_wasm.max(cur_wasm);
+            let wav_sha256 = sha256_hex(&wav_bytes);
+            let metrics = WasmSynthMetrics {
+                model: WasmModelKind::GptSovitsV2ProPlus.as_str().to_string(),
+                mode: None,
+                backend: self.backend(),
+                lang: sess.resolved_lang,
+                ref_frames: sess.prompt_semantic_codes.len(),
+                frames: sess.pred_semantic_codes.len(),
+                frames_generated: sess.pred_semantic_codes.len(),
+                eos_hit: sess.eos_hit,
+                silence_guard_triggered: false,
+                lm_readbacks: sess.lm_readbacks,
+                lm_batch_frames: sess.lm_batch_frames,
+                greedy: sess.opts.greedy,
+                temperature: if sess.opts.greedy {
+                    0.0
+                } else {
+                    sess.opts.temperature
+                },
+                top_k: sess.opts.topk,
+                repetition_penalty: Some(sess.opts.repetition_penalty),
+                seed: sess.opts.seed,
+                max_frames: sess.opts.max_frames,
+                encode_ms: round_2(encode_ms),
+                speaker_encoder_ms: Some(round_2(sess.speaker_encoder_ms)),
+                codec_encode_ms: Some(round_2(sess.hubert_ms)),
+                lm_ms: round_2(sess.lm_ms),
+                decode_ms: round_2(decode_ms),
+                total_infer_ms: round_2(total_infer_ms),
+                audio_duration_sec: round_4(wav_metrics.duration_s),
+                rtf: round_4(rtf),
+                sample_rate: sess.sample_rate_hz,
+                num_samples: wav_metrics.num_samples,
+                rms_dbfs: wav_metrics.rms_dbfs,
+                peak_dbfs: wav_metrics.peak_dbfs,
+                clipping_samples: wav_metrics.clipping_samples,
+                wav_sha256,
+                wasm_memory_bytes: cur_wasm,
+                peak_wasm_bytes: peak_wasm,
+                max_tensor_buffer_bytes: sess.max_buf,
+                host_embedding_bytes: 0,
+            };
+
+            let result = Object::new();
+            let js_wav = Uint8Array::from(&wav_bytes[..]);
+            Reflect::set(&result, &JsValue::from_str("wavBytes"), &js_wav)?;
+            Reflect::set(&result, &JsValue::from_str("metrics"), &to_js_json(&metrics)?)?;
+            Ok(result.into())
         }
 
         /// Run full async encode -> AR LM -> decode synthesis with stage progress callbacks
@@ -1051,7 +1724,7 @@ mod wasm_bindings {
                         max_frames: opts.max_frames,
                         max_silence_frames: opts.max_silence_frames,
                         readback_batch_frames: opts.readback_batch_frames.max(1),
-                    };
+            };
                     let ref_frames = ref_codes.len();
 
                     let t1 = now_ms();
@@ -1099,7 +1772,7 @@ mod wasm_bindings {
                             return Err(js_abort_error());
                         }
                         Err(e) => return Err(js_err(format!("LM generation failed: {e}"))),
-                    };
+            };
                     let lm_ms = now_ms() - t1;
                     peak_wasm = peak_wasm.max(wasm_memory_bytes());
 
@@ -1150,7 +1823,7 @@ mod wasm_bindings {
                     let clone_mode = match parsed_mode {
                         WasmCloneMode::Xvector => Qwen3CloneMode::Xvector,
                         WasmCloneMode::Icl => Qwen3CloneMode::Icl,
-                    };
+            };
                     if clone_mode == Qwen3CloneMode::Icl && ref_text.trim().is_empty() {
                         return Err(js_err(
                             "reference transcript is required for Qwen3-TTS ICL mode",
@@ -1183,7 +1856,7 @@ mod wasm_bindings {
                         (Some(codes), now_ms() - t_enc0)
                     } else {
                         (None, 0.0)
-                    };
+            };
                     drop(ref_wav);
                     peak_wasm = peak_wasm.max(wasm_memory_bytes());
 
@@ -1202,7 +1875,7 @@ mod wasm_bindings {
                         )
                     } else {
                         None
-                    };
+            };
                     let ref_frames = ref_codes_opt.as_ref().map_or(0, Vec::len);
                     let q_cfg = Qwen3SamplingConfig {
                         do_sample: !opts.greedy,
@@ -1218,7 +1891,7 @@ mod wasm_bindings {
                         max_new_tokens: opts.max_frames,
                         seed: opts.seed,
                         readback_batch_frames: opts.readback_batch_frames.max(1),
-                    };
+            };
 
                     let t1 = now_ms();
                     let gen_res = qwen
@@ -1270,7 +1943,7 @@ mod wasm_bindings {
                             return Err(js_abort_error());
                         }
                         Err(e) => return Err(js_err(format!("Qwen3 generation failed: {e}"))),
-                    };
+            };
                     let lm_ms = now_ms() - t1;
                     peak_wasm = peak_wasm.max(wasm_memory_bytes());
 
@@ -1319,6 +1992,11 @@ mod wasm_bindings {
                         qwen.host_embedding_bytes(),
                         Some(opts.repetition_penalty),
                     )
+                }
+                ActiveLm::GptSovitsStaged(_) => {
+                    return Err(js_err(
+                        "GPT-SoVITS v2ProPlus requires stage-by-stage synthesis via loader.js synthesizeWithTelemetry() / gsv_* methods",
+                    ));
                 }
             };
             peak_wasm = peak_wasm.max(wasm_memory_bytes());
@@ -1518,6 +2196,34 @@ mod tests {
         assert!(parse_synth_options_for_model(
             r#"{"topP":1.5}"#,
             WasmModelKind::Qwen3Tts06b
+        )
+        .is_err());
+
+        assert_eq!(
+            parse_model_kind("gpt-sovits-v2proplus").unwrap(),
+            WasmModelKind::GptSovitsV2ProPlus
+        );
+        assert_eq!(parse_model_kind("gsv").unwrap(), WasmModelKind::GptSovitsV2ProPlus);
+        assert_eq!(
+            parse_model_kind("GPT-SoVITS").unwrap(),
+            WasmModelKind::GptSovitsV2ProPlus
+        );
+        let gsv_def =
+            parse_synth_options_for_model("{}", WasmModelKind::GptSovitsV2ProPlus).unwrap();
+        assert_eq!(gsv_def.topk, 15);
+        assert_eq!(gsv_def.temperature, 1.0);
+        assert_eq!(gsv_def.repetition_penalty, 1.35);
+        assert_eq!(gsv_def.max_frames, 300);
+        assert_eq!(gsv_def.noise_scale, 0.5);
+        assert_eq!(gsv_def.speed, 1.0);
+        assert!(parse_synth_options_for_model(
+            r#"{"noiseScale":3.0}"#,
+            WasmModelKind::GptSovitsV2ProPlus
+        )
+        .is_err());
+        assert!(parse_synth_options_for_model(
+            r#"{"speed":0.1}"#,
+            WasmModelKind::GptSovitsV2ProPlus
         )
         .is_err());
     }

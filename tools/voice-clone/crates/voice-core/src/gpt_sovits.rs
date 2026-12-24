@@ -6,6 +6,7 @@
 //! loading (non-Chinese KO/EN inference omits RoBERTa bit-exactly).
 
 use std::path::Path;
+use std::time::Instant;
 
 use burn::tensor::{Device, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
@@ -14,15 +15,16 @@ use voice_ko_g2p::{preprocess_text, zero_bert_shape, G2pLang, G2pResult};
 use crate::audio::GsvReferenceAudio;
 use crate::error::{Result, VoiceError};
 use crate::gsv_hubert::CnHubert;
-use crate::gsv_sovits::{GptSovitsStage4Trace, SoVitsV2ProPlus};
+use crate::gsv_sovits::{GptSovitsStage4Trace, GsvPromptQuantizer, SoVitsDecoder, SoVitsV2ProPlus};
 use crate::gsv_sv::{
     compute_kaldi_fbank_80, compute_linear_spectrogram_32k, slice_spec_704, ERes2NetV2,
     GSV_SPEC_BINS,
 };
 use crate::gsv_t2s::{GptSovitsSamplingConfig, GptSovitsStage3Trace, T2sDecoder};
 use crate::package::{
-    load_package_manifest, stream_package_shards_from_dir, PackageTensorAccumulator,
-    StWeightSource, WeightSource,
+    load_package_manifest, stream_package_shards_from_dir, stream_stage_shards_from_dir,
+    PackageTensorAccumulator, StWeightSource, WeightSource, GSV_STAGE_CNHUBERT,
+    GSV_STAGE_ERES2NETV2, GSV_STAGE_SOVITS, GSV_STAGE_T2S,
 };
 use crate::safetensors_io::read_file_bytes;
 
@@ -135,6 +137,397 @@ impl GptSovitsPackageLoader {
             max_tensor_buffer_bytes: max_buf,
         })
     }
+}
+
+/// Combined Stage 2a model bundle (`CN-HuBERT` + `ssl_proj` + prompt RVQ codebook).
+///
+/// Consumed and dropped immediately after Stage 2a completes so `CN-HuBERT` never overlaps
+/// with `ERes2NetV2`, `T2S`, or `SoVITS` in WASM32 or GPU memory.
+#[derive(Debug, Clone)]
+pub struct GsvStage2Hubert {
+    pub hubert: CnHubert,
+    pub quantizer: GsvPromptQuantizer,
+}
+
+impl GsvStage2Hubert {
+    pub fn load(
+        ws: &mut dyn WeightSource,
+        hubert_prefix: &str,
+        sovits_prefix: &str,
+        device: &Device,
+    ) -> Result<Self> {
+        let hubert = CnHubert::load(ws, hubert_prefix, device)?;
+        let quantizer = GsvPromptQuantizer::load(ws, sovits_prefix, device)?;
+        Ok(Self { hubert, quantizer })
+    }
+
+    pub fn max_buffer_bytes(&self) -> usize {
+        self.hubert
+            .max_buffer_bytes()
+            .max(self.quantizer.max_buffer_bytes())
+    }
+
+    /// Run `CN-HuBERT` + `ssl_proj` + RVQ argmin, dropping all GPU tensors and returning
+    /// `(prompt_semantic_codes, codebook_host_f32)`.
+    pub fn extract_codes_and_into_codebook(
+        self,
+        wav_16k_padded: &[f32],
+        device: &Device,
+    ) -> Result<(Vec<i64>, Vec<f32>)> {
+        let hubert_out = self.hubert.forward_waveform(wav_16k_padded, device);
+        let (ssl_proj_out, codes) = self.quantizer.extract_latent(hubert_out)?;
+        drop(ssl_proj_out);
+        let cb = self.quantizer.into_codebook_host();
+        Ok((codes, cb))
+    }
+
+    /// Async WebGPU-safe variant dropping all GPU tensors before returning.
+    pub async fn extract_codes_and_into_codebook_async(
+        self,
+        wav_16k_padded: &[f32],
+        device: &Device,
+    ) -> Result<(Vec<i64>, Vec<f32>)> {
+        let hubert_out = self.hubert.forward_waveform(wav_16k_padded, device);
+        let codes = self.quantizer.extract_latent_codes_async(hubert_out).await?;
+        let cb = self.quantizer.into_codebook_host();
+        Ok((codes, cb))
+    }
+}
+
+/// Stage-by-stage timing breakdown for low-memory `GPT-SoVITS v2ProPlus` synthesis.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GptSovitsStagedTimings {
+    pub load_ms: f64,
+    pub hubert_ms: f64,
+    pub speaker_encoder_ms: f64,
+    pub spec_ms: f64,
+    pub encoder_ms: f64,
+    pub lm_ms: f64,
+    pub decoder_ms: f64,
+    pub total_infer_ms: f64,
+}
+
+/// Output returned by [`synthesize_gptsovits_staged`].
+#[derive(Debug, Clone)]
+pub struct GptSovitsStagedOutput {
+    pub waveform_32k: Vec<f32>,
+    pub sample_rate: u32,
+    pub package_dtype: String,
+    pub max_tensor_buffer_bytes: usize,
+    pub prompt_semantic_len: usize,
+    pub gen_semantic_len: usize,
+    pub eos_hit: bool,
+    pub steps_executed: usize,
+    pub lm_readbacks: usize,
+    pub lm_batch_frames: usize,
+    pub timings: GptSovitsStagedTimings,
+}
+
+/// Execute `GPT-SoVITS v2ProPlus` strictly stage-by-stage (`cnhubert` -> drop ->
+/// `eres2netv2` -> drop -> `t2s` + KV cache -> drop -> `sovits` -> drop) so only one
+/// module's weights ever occupy GPU/host memory at a time.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_gptsovits_staged(
+    model_dir: &Path,
+    prompt_phone_ids: &[i64],
+    target_phone_ids: &[i64],
+    ref_audio: &GsvReferenceAudio,
+    cfg: &GptSovitsSamplingConfig,
+    noise_scale: f32,
+    speed: f32,
+    device: &Device,
+) -> Result<GptSovitsStagedOutput> {
+    let cfg_bytes = read_file_bytes(&model_dir.join("config.json"))?;
+    let config: GptSovitsConfig = serde_json::from_slice(&cfg_bytes)?;
+    let manifest_path = model_dir.join("manifest.json");
+
+    let mut all_phone_ids = Vec::with_capacity(prompt_phone_ids.len() + target_phone_ids.len());
+    all_phone_ids.extend_from_slice(prompt_phone_ids);
+    all_phone_ids.extend_from_slice(target_phone_ids);
+
+    let mut timings = GptSovitsStagedTimings::default();
+    let mut max_buf = 0usize;
+    let package_dtype: String;
+
+    let (prompt_codes, codebook_host, sv_vec, t2s_out, wav_32k) = if manifest_path.exists() {
+        let manifest = load_package_manifest(&manifest_path)?;
+        if manifest.stages.is_empty() {
+            // Fallback for older unstaged chunked manifests.
+            let t_l0 = Instant::now();
+            let model = GptSovitsModel::load(model_dir, device)?;
+            timings.load_ms = t_l0.elapsed().as_secs_f64() * 1000.0;
+            package_dtype = model.package_dtype().to_string();
+            max_buf = model.max_tensor_buffer_bytes();
+            let t_enc0 = Instant::now();
+            let cond = model.prepare_conditioning(ref_audio)?;
+            timings.encoder_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
+            let p_codes = cond.prompt_semantic_codes.clone();
+            let t_lm0 = Instant::now();
+            let t2s_out = model.generate_semantic(&all_phone_ids, &cond.prompt_semantic_codes, cfg, None)?;
+            timings.lm_ms = t_lm0.elapsed().as_secs_f64() * 1000.0;
+            let t_dec0 = Instant::now();
+            let wav = model.decode_waveform(
+                &t2s_out.pred_semantic_codes,
+                target_phone_ids,
+                cond.ref_spec_704,
+                cond.sv_embedding,
+                noise_scale,
+                speed,
+                cfg.seed,
+                None,
+            )?;
+            timings.decoder_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+            timings.total_infer_ms = timings.encoder_ms + timings.lm_ms + timings.decoder_ms;
+            return Ok(GptSovitsStagedOutput {
+                waveform_32k: wav,
+                sample_rate: model.config.native_sample_rate_hz,
+                package_dtype,
+                max_tensor_buffer_bytes: max_buf,
+                prompt_semantic_len: p_codes.len(),
+                gen_semantic_len: t2s_out.pred_semantic_codes.len(),
+                eos_hit: t2s_out.eos_hit,
+                steps_executed: t2s_out.steps_executed,
+                lm_readbacks: t2s_out.lm_readbacks,
+                lm_batch_frames: t2s_out.lm_batch_frames,
+                timings,
+            });
+        }
+
+        package_dtype = manifest.dtype.clone();
+        max_buf = max_buf.max(manifest.max_tensor_buffer_bytes);
+
+        // Stage 2a: CN-HuBERT + ssl_proj + RVQ -> immediately drop.
+        let (prompt_codes, codebook_host) = {
+            let t_l = Instant::now();
+            let mut acc = PackageTensorAccumulator::new_for_stage(
+                &manifest,
+                GSV_STAGE_CNHUBERT,
+                device.clone(),
+            )?;
+            stream_stage_shards_from_dir(model_dir, GSV_STAGE_CNHUBERT, &mut acc)?;
+            let s2a = GsvStage2Hubert::load(&mut acc, "cnhubert.", "sovits.", device)?;
+            drop(acc);
+            timings.load_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+            max_buf = max_buf.max(s2a.max_buffer_bytes());
+
+            let t_r = Instant::now();
+            let out = s2a.extract_codes_and_into_codebook(&ref_audio.wav_16k_padded, device)?;
+            timings.hubert_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+            out
+        };
+
+        // Stage 2b: Kaldi fbank + ERes2NetV2 -> immediately drop.
+        let sv_vec = {
+            let t_r0 = Instant::now();
+            let (fbank, n_fbank) = compute_kaldi_fbank_80(&ref_audio.wav_16k)?;
+            let fbank_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
+
+            let t_l = Instant::now();
+            let mut acc = PackageTensorAccumulator::new_for_stage(
+                &manifest,
+                GSV_STAGE_ERES2NETV2,
+                device.clone(),
+            )?;
+            stream_stage_shards_from_dir(model_dir, GSV_STAGE_ERES2NETV2, &mut acc)?;
+            let sv = ERes2NetV2::load(&mut acc, "sv.", device)?;
+            drop(acc);
+            timings.load_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+            max_buf = max_buf.max(sv.max_buffer_bytes());
+
+            let t_r = Instant::now();
+            let emb = sv
+                .forward3_from_fbank(&fbank, n_fbank, device)
+                .to_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| VoiceError::Safetensors(format!("sv readout: {e:?}")))?;
+            timings.speaker_encoder_ms = fbank_ms + t_r.elapsed().as_secs_f64() * 1000.0;
+            emb
+        };
+
+        // Stage 3: T2S GPT AR + KV cache -> immediately drop.
+        let t2s_out = {
+            let t_l = Instant::now();
+            let mut acc = PackageTensorAccumulator::new_for_stage(
+                &manifest,
+                GSV_STAGE_T2S,
+                device.clone(),
+            )?;
+            stream_stage_shards_from_dir(model_dir, GSV_STAGE_T2S, &mut acc)?;
+            let t2s = T2sDecoder::load(&mut acc, "t2s.", device)?;
+            drop(acc);
+            timings.load_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+            max_buf = max_buf.max(t2s.max_buffer_bytes());
+
+            let t_r = Instant::now();
+            let out = t2s.generate_semantic(&all_phone_ids, &prompt_codes, cfg, device, None)?;
+            timings.lm_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+            out
+        };
+
+        // Stage 4: Linear spec + SoVITS v2ProPlus 32 kHz decode -> immediately drop.
+        let wav_32k = {
+            let t_s = Instant::now();
+            let (spec_1025, n_spec) = compute_linear_spectrogram_32k(&ref_audio.wav_32k)?;
+            let spec_704 = slice_spec_704(&spec_1025, n_spec);
+            timings.spec_ms = t_s.elapsed().as_secs_f64() * 1000.0;
+
+            let t_l = Instant::now();
+            let mut acc = PackageTensorAccumulator::new_for_stage(
+                &manifest,
+                GSV_STAGE_SOVITS,
+                device.clone(),
+            )?;
+            stream_stage_shards_from_dir(model_dir, GSV_STAGE_SOVITS, &mut acc)?;
+            let dec = SoVitsDecoder::load_with_codebook(
+                &mut acc,
+                "sovits.",
+                Some(codebook_host.clone()),
+                device,
+            )?;
+            drop(acc);
+            timings.load_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+            max_buf = max_buf.max(dec.max_buffer_bytes());
+
+            let t_r = Instant::now();
+            let ref_spec_t =
+                Tensor::<3>::from_data(TensorData::new(spec_704, [1, 704, n_spec]), device);
+            let sv_t =
+                Tensor::<2>::from_data(TensorData::new(sv_vec.clone(), [1, sv_vec.len()]), device);
+            let wav = dec.decode(
+                &t2s_out.pred_semantic_codes,
+                target_phone_ids,
+                ref_spec_t,
+                sv_t,
+                noise_scale,
+                speed,
+                cfg.seed,
+                device,
+                None,
+            )?;
+            timings.decoder_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+            wav
+        };
+        (prompt_codes, codebook_host, sv_vec, t2s_out, wav_32k)
+    } else {
+        // Folded 4-file safetensors directory: load, execute, and drop each file sequentially.
+        package_dtype = "safetensors-f32".to_string();
+
+        let (prompt_codes, codebook_host) = {
+            let t_l = Instant::now();
+            let hubert = {
+                let bytes = read_file_bytes(&model_dir.join("cnhubert.safetensors"))?;
+                let mut ws = StWeightSource::from_bytes(&bytes)?;
+                CnHubert::load(&mut ws, "", device)?
+            };
+            let quantizer = {
+                let bytes = read_file_bytes(&model_dir.join("sovits_v2proplus.safetensors"))?;
+                let mut ws = StWeightSource::from_bytes(&bytes)?;
+                GsvPromptQuantizer::load(&mut ws, "", device)?
+            };
+            let s2a = GsvStage2Hubert { hubert, quantizer };
+            timings.load_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+            max_buf = max_buf.max(s2a.max_buffer_bytes());
+
+            let t_r = Instant::now();
+            let out = s2a.extract_codes_and_into_codebook(&ref_audio.wav_16k_padded, device)?;
+            timings.hubert_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+            out
+        };
+
+        let sv_vec = {
+            let t_r0 = Instant::now();
+            let (fbank, n_fbank) = compute_kaldi_fbank_80(&ref_audio.wav_16k)?;
+            let fbank_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
+
+            let t_l = Instant::now();
+            let sv = {
+                let bytes = read_file_bytes(&model_dir.join("eres2netv2.safetensors"))?;
+                let mut ws = StWeightSource::from_bytes(&bytes)?;
+                ERes2NetV2::load(&mut ws, "", device)?
+            };
+            timings.load_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+            max_buf = max_buf.max(sv.max_buffer_bytes());
+
+            let t_r = Instant::now();
+            let emb = sv
+                .forward3_from_fbank(&fbank, n_fbank, device)
+                .to_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| VoiceError::Safetensors(format!("sv readout: {e:?}")))?;
+            timings.speaker_encoder_ms = fbank_ms + t_r.elapsed().as_secs_f64() * 1000.0;
+            emb
+        };
+
+        let t2s_out = {
+            let t_l = Instant::now();
+            let t2s = {
+                let bytes = read_file_bytes(&model_dir.join("t2s_s1v3.safetensors"))?;
+                let mut ws = StWeightSource::from_bytes(&bytes)?;
+                T2sDecoder::load(&mut ws, "", device)?
+            };
+            timings.load_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+            max_buf = max_buf.max(t2s.max_buffer_bytes());
+
+            let t_r = Instant::now();
+            let out = t2s.generate_semantic(&all_phone_ids, &prompt_codes, cfg, device, None)?;
+            timings.lm_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+            out
+        };
+
+        let wav_32k = {
+            let t_s = Instant::now();
+            let (spec_1025, n_spec) = compute_linear_spectrogram_32k(&ref_audio.wav_32k)?;
+            let spec_704 = slice_spec_704(&spec_1025, n_spec);
+            timings.spec_ms = t_s.elapsed().as_secs_f64() * 1000.0;
+
+            let t_l = Instant::now();
+            let dec = {
+                let bytes = read_file_bytes(&model_dir.join("sovits_v2proplus.safetensors"))?;
+                let mut ws = StWeightSource::from_bytes(&bytes)?;
+                SoVitsDecoder::load_with_codebook(&mut ws, "", Some(codebook_host.clone()), device)?
+            };
+            timings.load_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+            max_buf = max_buf.max(dec.max_buffer_bytes());
+
+            let t_r = Instant::now();
+            let ref_spec_t =
+                Tensor::<3>::from_data(TensorData::new(spec_704, [1, 704, n_spec]), device);
+            let sv_t =
+                Tensor::<2>::from_data(TensorData::new(sv_vec.clone(), [1, sv_vec.len()]), device);
+            let wav = dec.decode(
+                &t2s_out.pred_semantic_codes,
+                target_phone_ids,
+                ref_spec_t,
+                sv_t,
+                noise_scale,
+                speed,
+                cfg.seed,
+                device,
+                None,
+            )?;
+            timings.decoder_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+            wav
+        };
+        (prompt_codes, codebook_host, sv_vec, t2s_out, wav_32k)
+    };
+
+    drop(codebook_host);
+    drop(sv_vec);
+    timings.encoder_ms = timings.hubert_ms + timings.speaker_encoder_ms + timings.spec_ms;
+    timings.total_infer_ms = timings.encoder_ms + timings.lm_ms + timings.decoder_ms;
+    Ok(GptSovitsStagedOutput {
+        waveform_32k: wav_32k,
+        sample_rate: config.native_sample_rate_hz,
+        package_dtype,
+        max_tensor_buffer_bytes: max_buf,
+        prompt_semantic_len: prompt_codes.len(),
+        gen_semantic_len: t2s_out.pred_semantic_codes.len(),
+        eos_hit: t2s_out.eos_hit,
+        steps_executed: t2s_out.steps_executed,
+        lm_readbacks: t2s_out.lm_readbacks,
+        lm_batch_frames: t2s_out.lm_batch_frames,
+        timings,
+    })
 }
 
 /// Complete 4-module pure-Rust Burn `0.22.1` `GPT-SoVITS v2ProPlus` engine (`32 kHz`).

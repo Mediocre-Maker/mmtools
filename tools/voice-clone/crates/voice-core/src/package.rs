@@ -40,6 +40,32 @@ pub const SHARD_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Byte alignment between packed tensor payloads inside each binary shard.
 const SHARD_ALIGN_BYTES: usize = 64;
 
+/// Ordered execution stages for stage-by-stage low-memory `GPT-SoVITS v2ProPlus` loading.
+pub const GSV_STAGE_CNHUBERT: &str = "cnhubert";
+pub const GSV_STAGE_ERES2NETV2: &str = "eres2netv2";
+pub const GSV_STAGE_T2S: &str = "t2s";
+pub const GSV_STAGE_SOVITS: &str = "sovits";
+pub const GSV_STAGE_ORDER: [&str; 4] = [
+    GSV_STAGE_CNHUBERT,
+    GSV_STAGE_ERES2NETV2,
+    GSV_STAGE_T2S,
+    GSV_STAGE_SOVITS,
+];
+
+/// Per-stage shard grouping recorded in `schema_version = 2` staged manifests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageShardInfo {
+    pub stage: String,
+    pub shard_indices: Vec<usize>,
+    pub shard_count: usize,
+    pub total_tensors: usize,
+    pub total_elements: usize,
+    pub total_shard_bytes: u64,
+    pub min_shard_bytes: u64,
+    pub max_shard_bytes: u64,
+    pub max_tensor_buffer_bytes: usize,
+}
+
 /// Content-addressed identity for the shared 12Hz audio tokenizer reused across
 /// `M5-TTS-50M-VoiceClone` and `Qwen3-TTS-12Hz-0.6B-Base`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +112,8 @@ pub struct ShardMeta {
     pub sha256: String,
     pub bytes: u64,
     pub tensor_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 /// Role determining how an entry inside a shard is materialized during incremental loading.
@@ -138,6 +166,8 @@ pub struct PackageManifest {
     pub shared_codec_12hz: Option<SharedCodecIdentity>,
     pub shards: Vec<ShardMeta>,
     pub tensors: Vec<TensorEntryMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageShardInfo>,
 }
 
 /// Reference from a bundle manifest to its `lm` or `codec` sub-package manifest.
@@ -420,6 +450,8 @@ impl WeightSource for StWeightSource<'_> {
 pub struct PackageTensorAccumulator {
     manifest: PackageManifest,
     device: Device,
+    allowed_shards: Vec<bool>,
+    target_shard_count: usize,
     loaded_shards: Vec<bool>,
     shards_loaded: usize,
     entries_by_shard: Vec<Vec<TensorEntryMeta>>,
@@ -435,6 +467,38 @@ pub struct PackageTensorAccumulator {
 
 impl PackageTensorAccumulator {
     pub fn new(manifest: PackageManifest, device: Device) -> Result<Self> {
+        let num_shards = manifest.shards.len();
+        let allowed = vec![true; num_shards];
+        Self::new_with_allowed(manifest, allowed, device)
+    }
+
+    /// Create an accumulator restricted strictly to the shards belonging to `stage`.
+    pub fn new_for_stage(manifest: &PackageManifest, stage: &str, device: Device) -> Result<Self> {
+        let stage_info = manifest
+            .stages
+            .iter()
+            .find(|s| s.stage == stage)
+            .ok_or_else(|| {
+                VoiceError::InvalidConfig(format!("manifest missing stage `{stage}`"))
+            })?;
+        let num_shards = manifest.shards.len();
+        let mut allowed = vec![false; num_shards];
+        for &idx in &stage_info.shard_indices {
+            if idx >= num_shards {
+                return Err(VoiceError::InvalidConfig(format!(
+                    "stage `{stage}` references shard_index {idx} >= {num_shards}"
+                )));
+            }
+            allowed[idx] = true;
+        }
+        Self::new_with_allowed(manifest.clone(), allowed, device)
+    }
+
+    fn new_with_allowed(
+        manifest: PackageManifest,
+        allowed_shards: Vec<bool>,
+        device: Device,
+    ) -> Result<Self> {
         if manifest.schema_version != PACKAGE_SCHEMA_VERSION {
             return Err(VoiceError::InvalidConfig(format!(
                 "unsupported package schema_version {} (expected {PACKAGE_SCHEMA_VERSION})",
@@ -442,6 +506,12 @@ impl PackageTensorAccumulator {
             )));
         }
         let num_shards = manifest.shards.len();
+        if allowed_shards.len() != num_shards {
+            return Err(VoiceError::InvalidConfig(
+                "allowed_shards length mismatch".to_string(),
+            ));
+        }
+        let target_shard_count = allowed_shards.iter().filter(|&&b| b).count();
         let mut entries_by_shard = vec![Vec::new(); num_shards];
         let mut known_names = std::collections::HashSet::with_capacity(manifest.tensors.len());
         for entry in &manifest.tensors {
@@ -451,12 +521,16 @@ impl PackageTensorAccumulator {
                     entry.name, entry.shard_index
                 )));
             }
-            known_names.insert(entry.name.clone());
-            entries_by_shard[entry.shard_index].push(entry.clone());
+            if allowed_shards[entry.shard_index] {
+                known_names.insert(entry.name.clone());
+                entries_by_shard[entry.shard_index].push(entry.clone());
+            }
         }
         Ok(Self {
             manifest,
             device,
+            allowed_shards,
+            target_shard_count,
             loaded_shards: vec![false; num_shards],
             shards_loaded: 0,
             entries_by_shard,
@@ -476,11 +550,11 @@ impl PackageTensorAccumulator {
     }
 
     pub fn shard_count(&self) -> usize {
-        self.manifest.shards.len()
+        self.target_shard_count
     }
 
     pub fn is_complete(&self) -> bool {
-        self.shards_loaded == self.manifest.shards.len()
+        self.shards_loaded == self.target_shard_count
     }
 
     /// Ingest a single content-addressed shard buffer, verifying its SHA-256 checksum.
@@ -492,6 +566,11 @@ impl PackageTensorAccumulator {
             return Err(VoiceError::InvalidArgument(format!(
                 "shard_index {shard_index} out of range ({} shards)",
                 self.manifest.shards.len()
+            )));
+        }
+        if !self.allowed_shards[shard_index] {
+            return Err(VoiceError::InvalidArgument(format!(
+                "shard_index {shard_index} does not belong to active stage"
             )));
         }
         if self.loaded_shards[shard_index] {
@@ -626,7 +705,7 @@ impl PackageTensorAccumulator {
         Ok(ShardLoadProgress {
             shard_index,
             shards_loaded: self.shards_loaded,
-            total_shards: self.manifest.shards.len(),
+            total_shards: self.target_shard_count,
             shard_bytes: shard_bytes.len(),
             tensors_loaded_in_shard: count,
             complete: self.is_complete(),
@@ -639,7 +718,13 @@ impl PackageTensorAccumulator {
                 .loaded_shards
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &done)| if !done { Some(i) } else { None })
+                .filter_map(|(i, &done)| {
+                    if self.allowed_shards[i] && !done {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             return Err(VoiceError::InvalidConfig(format!(
                 "package incomplete: missing shard indices {missing:?}"
@@ -1037,6 +1122,7 @@ fn pack_entries_into_shards(
             sha256,
             bytes: buf.len() as u64,
             tensor_count: bucket.len(),
+            stage: None,
         });
         shard_bufs.push(buf);
     }
@@ -1132,6 +1218,7 @@ fn write_package_dir(
         shared_codec_12hz,
         shards,
         tensors,
+        stages: Vec::new(),
     };
 
     let manifest_path = out_dir.join("manifest.json");
@@ -2045,6 +2132,8 @@ pub struct ExportedGptSovitsSummary {
     pub min_shard_bytes: u64,
     pub max_shard_bytes: u64,
     pub max_tensor_buffer_bytes: usize,
+    pub roberta_omitted: bool,
+    pub stages: Vec<StageShardInfo>,
 }
 
 fn is_gptsovits_linear_weight_name(name: &str) -> bool {
@@ -2069,8 +2158,52 @@ fn is_gptsovits_linear_weight_name(name: &str) -> bool {
         || name == "sovits.ge_to512.weight"
 }
 
+fn is_gsv_prompt_quantizer_key(full_name: &str) -> bool {
+    matches!(
+        full_name,
+        "sovits.ssl_proj.weight"
+            | "sovits.ssl_proj.bias"
+            | "sovits.quantizer.vq.layers.0._codebook.embed"
+    )
+}
+
+fn build_gsv_entry(
+    full_name: String,
+    shape: Vec<usize>,
+    vals: Vec<f32>,
+    dtype: WeightFormat,
+    effective_group: usize,
+) -> Result<PendingEntry> {
+    let numel = vals.len();
+    let fmt = PrecisionPolicy::select_tensor_format(dtype, &full_name, &shape);
+    let g = if fmt.uses_groups() {
+        effective_group
+    } else {
+        0
+    };
+    let role = if full_name == "sovits.quantizer.vq.layers.0._codebook.embed" {
+        TensorRole::HostFloatVec
+    } else if shape.len() == 2 && is_gptsovits_linear_weight_name(&full_name) {
+        TensorRole::DeviceLinearTransposed
+    } else {
+        TensorRole::DeviceFloat
+    };
+    let data = encode_tensor(&vals, fmt, g)?;
+    Ok(PendingEntry {
+        name: full_name,
+        role,
+        format: fmt,
+        group_size: g,
+        shape,
+        numel,
+        runtime_buffer_bytes: numel * 4,
+        data,
+    })
+}
+
 /// Export a folded 4-file `GPT-SoVITS v2ProPlus` `.safetensors` directory into a single
-/// versioned content-addressed chunked package (`16-32 MiB` shards, zero Python/pickle).
+/// versioned content-addressed chunked package (`schema_version = 2`, `<= 32 MiB` shards,
+/// strictly partitioned per execution stage so WASM32 only materializes one stage at a time).
 pub fn export_gptsovits_chunked_package(
     model_dir: &Path,
     out_dir: &Path,
@@ -2093,64 +2226,298 @@ pub fn export_gptsovits_chunked_package(
         0
     };
 
-    let files = [
-        ("cnhubert.safetensors", "cnhubert."),
-        ("eres2netv2.safetensors", "sv."),
-        ("t2s_s1v3.safetensors", "t2s."),
-        ("sovits_v2proplus.safetensors", "sovits."),
-    ];
-    let mut entries = Vec::new();
-    for (fname, prefix) in files {
-        let bytes = read_file_bytes(&model_dir.join(fname))?;
+    let cfg_bytes = read_file_bytes(&model_dir.join("config.json"))?;
+    let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes)?;
+    if cfg_val.get("model_type").and_then(|v| v.as_str()) != Some("gpt_sovits_v2proplus") {
+        return Err(VoiceError::InvalidConfig(
+            "expected config.json model_type == \"gpt_sovits_v2proplus\"".to_string(),
+        ));
+    }
+    let roberta_omitted = cfg_val
+        .get("roberta_omitted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !roberta_omitted {
+        return Err(VoiceError::InvalidConfig(
+            "GPT-SoVITS config.json must confirm roberta_omitted == true".to_string(),
+        ));
+    }
+
+    let mut stage_hubert: Vec<PendingEntry> = Vec::new();
+    let mut stage_sv: Vec<PendingEntry> = Vec::new();
+    let mut stage_t2s: Vec<PendingEntry> = Vec::new();
+    let mut stage_sovits: Vec<PendingEntry> = Vec::new();
+
+    // 1. CN-HuBERT (Stage 2a)
+    {
+        let bytes = read_file_bytes(&model_dir.join("cnhubert.safetensors"))?;
         let st = SafeTensors::deserialize(&bytes)
-            .map_err(|e| VoiceError::Safetensors(format!("{fname}: {e}")))?;
+            .map_err(|e| VoiceError::Safetensors(format!("cnhubert.safetensors: {e}")))?;
         let mut names: Vec<String> = st.names().into_iter().map(|s| s.to_string()).collect();
         names.sort();
         for name in names {
             let view = st
                 .tensor(&name)
-                .map_err(|e| VoiceError::Safetensors(format!("{fname}:{name}: {e}")))?;
-            let shape = view.shape().to_vec();
-            let full_name = format!("{prefix}{name}");
+                .map_err(|e| VoiceError::Safetensors(format!("cnhubert.safetensors:{name}: {e}")))?;
+            let full_name = format!("cnhubert.{name}");
             let vals = decode_safetensors_slice_to_f32(view.dtype(), view.data(), &full_name)?;
-            let numel = vals.len();
-            let fmt = PrecisionPolicy::select_tensor_format(dtype, &full_name, &shape);
-            let g = if fmt.uses_groups() {
-                effective_group
-            } else {
-                0
-            };
-            let role = if shape.len() == 2 && is_gptsovits_linear_weight_name(&full_name) {
-                TensorRole::DeviceLinearTransposed
-            } else {
-                TensorRole::DeviceFloat
-            };
-            let data = encode_tensor(&vals, fmt, g)?;
-            entries.push(PendingEntry {
-                name: full_name,
-                role,
-                format: fmt,
-                group_size: g,
-                shape,
-                numel,
-                runtime_buffer_bytes: numel * 4,
-                data,
-            });
+            stage_hubert.push(build_gsv_entry(
+                full_name,
+                view.shape().to_vec(),
+                vals,
+                dtype,
+                effective_group,
+            )?);
         }
-        drop(st);
-        drop(bytes);
     }
 
-    let (manifest, manifest_path) = write_package_dir(
-        out_dir,
+    // 2. ERes2NetV2 (Stage 2b)
+    {
+        let bytes = read_file_bytes(&model_dir.join("eres2netv2.safetensors"))?;
+        let st = SafeTensors::deserialize(&bytes)
+            .map_err(|e| VoiceError::Safetensors(format!("eres2netv2.safetensors: {e}")))?;
+        let mut names: Vec<String> = st.names().into_iter().map(|s| s.to_string()).collect();
+        names.sort();
+        for name in names {
+            let view = st
+                .tensor(&name)
+                .map_err(|e| VoiceError::Safetensors(format!("eres2netv2.safetensors:{name}: {e}")))?;
+            let full_name = format!("sv.{name}");
+            let vals = decode_safetensors_slice_to_f32(view.dtype(), view.data(), &full_name)?;
+            stage_sv.push(build_gsv_entry(
+                full_name,
+                view.shape().to_vec(),
+                vals,
+                dtype,
+                effective_group,
+            )?);
+        }
+        for pi in 0..4 {
+            let key = format!("sv.layer3_ds.weight.part{pi}");
+            if !stage_sv.iter().any(|e| e.name == key) {
+                return Err(VoiceError::InvalidConfig(format!(
+                    "missing 4-way split tensor {key}"
+                )));
+            }
+        }
+    }
+
+    // 3. T2S s1v3 (Stage 3)
+    {
+        let bytes = read_file_bytes(&model_dir.join("t2s_s1v3.safetensors"))?;
+        let st = SafeTensors::deserialize(&bytes)
+            .map_err(|e| VoiceError::Safetensors(format!("t2s_s1v3.safetensors: {e}")))?;
+        let mut names: Vec<String> = st.names().into_iter().map(|s| s.to_string()).collect();
+        names.sort();
+        for name in names {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("roberta") || lower.contains("bert_proj.weight") {
+                return Err(VoiceError::InvalidConfig(format!(
+                    "unexpected RoBERTa / bert_proj.weight tensor `{name}` in t2s_s1v3.safetensors"
+                )));
+            }
+            let view = st
+                .tensor(&name)
+                .map_err(|e| VoiceError::Safetensors(format!("t2s_s1v3.safetensors:{name}: {e}")))?;
+            let full_name = format!("t2s.{name}");
+            let vals = decode_safetensors_slice_to_f32(view.dtype(), view.data(), &full_name)?;
+            stage_t2s.push(build_gsv_entry(
+                full_name,
+                view.shape().to_vec(),
+                vals,
+                dtype,
+                effective_group,
+            )?);
+        }
+        if !stage_t2s.iter().any(|e| e.name == "t2s.bert_proj.bias") {
+            return Err(VoiceError::InvalidConfig(
+                "missing required t2s.bert_proj.bias tensor".to_string(),
+            ));
+        }
+    }
+
+    // 4. SoVITS v2ProPlus: route the 3 prompt-semantic quantizer tensors into Stage 2a (`cnhubert`),
+    // and the remaining 544 tensors into Stage 4 (`sovits`).
+    {
+        let bytes = read_file_bytes(&model_dir.join("sovits_v2proplus.safetensors"))?;
+        let st = SafeTensors::deserialize(&bytes)
+            .map_err(|e| VoiceError::Safetensors(format!("sovits_v2proplus.safetensors: {e}")))?;
+        let mut names: Vec<String> = st.names().into_iter().map(|s| s.to_string()).collect();
+        names.sort();
+        for name in names {
+            let view = st.tensor(&name).map_err(|e| {
+                VoiceError::Safetensors(format!("sovits_v2proplus.safetensors:{name}: {e}"))
+            })?;
+            let full_name = format!("sovits.{name}");
+            let vals = decode_safetensors_slice_to_f32(view.dtype(), view.data(), &full_name)?;
+            let entry = build_gsv_entry(
+                full_name.clone(),
+                view.shape().to_vec(),
+                vals,
+                dtype,
+                effective_group,
+            )?;
+            if is_gsv_prompt_quantizer_key(&full_name) {
+                stage_hubert.push(entry);
+            } else {
+                stage_sovits.push(entry);
+            }
+        }
+        for key in [
+            "sovits.ssl_proj.weight",
+            "sovits.ssl_proj.bias",
+            "sovits.quantizer.vq.layers.0._codebook.embed",
+        ] {
+            if !stage_hubert.iter().any(|e| e.name == key) {
+                return Err(VoiceError::InvalidConfig(format!(
+                    "missing Stage 2a prompt quantizer tensor {key}"
+                )));
+            }
+        }
+        for pi in 0..4 {
+            let key = format!("sovits.sv_emb.weight.part{pi}");
+            if !stage_sovits.iter().any(|e| e.name == key) {
+                return Err(VoiceError::InvalidConfig(format!(
+                    "missing 4-way split tensor {key}"
+                )));
+            }
+        }
+    }
+
+    let shards_dir = out_dir.join("shards");
+    std::fs::create_dir_all(&shards_dir).map_err(|source| VoiceError::Io {
+        path: shards_dir.clone(),
+        source,
+    })?;
+
+    let mut all_shards: Vec<ShardMeta> = Vec::new();
+    let mut all_tensors: Vec<TensorEntryMeta> = Vec::new();
+    let mut stage_infos: Vec<StageShardInfo> = Vec::with_capacity(4);
+    let mut total_tensors = 0usize;
+    let mut total_elements = 0usize;
+    let mut max_tensor_buffer_bytes = 0usize;
+    let mut policy = PrecisionPolicy::describe_for_package(
         "gpt-sovits-v2proplus",
-        "lj1995/GPT-SoVITS-v2ProPlus",
         dtype,
         effective_group,
+        0,
+    );
+
+    let stage_groups = [
+        (GSV_STAGE_CNHUBERT, stage_hubert),
+        (GSV_STAGE_ERES2NETV2, stage_sv),
+        (GSV_STAGE_T2S, stage_t2s),
+        (GSV_STAGE_SOVITS, stage_sovits),
+    ];
+
+    for (stage_name, stage_entries) in stage_groups {
+        let stage_tensor_count = stage_entries.len();
+        let stage_elements: usize = stage_entries.iter().map(|e| e.numel).sum();
+        let stage_max_buf = stage_entries
+            .iter()
+            .map(|e| e.runtime_buffer_bytes)
+            .max()
+            .unwrap_or(0);
+        if stage_max_buf > MAX_TENSOR_BUFFER_BYTES {
+            return Err(VoiceError::InvalidConfig(format!(
+                "stage `{stage_name}` tensor runtime buffer {stage_max_buf} exceeds MAX_TENSOR_BUFFER_BYTES ({MAX_TENSOR_BUFFER_BYTES})"
+            )));
+        }
+        for e in &stage_entries {
+            record_format_counts(&mut policy, e.format, e.numel, e.data.len());
+        }
+
+        let (shard_bufs, mut shards, mut tensors) = pack_entries_into_shards(
+            stage_entries,
+            shard_target_bytes,
+            SHARD_MIN_BYTES,
+            SHARD_MAX_BYTES,
+        )?;
+        let global_offset = all_shards.len();
+        let mut stage_indices = Vec::with_capacity(shards.len());
+        let mut stage_total_bytes = 0u64;
+        let mut stage_min_bytes = u64::MAX;
+        let mut stage_max_bytes = 0u64;
+
+        for (meta, buf) in shards.iter_mut().zip(shard_bufs.iter()) {
+            let g_idx = global_offset + meta.index;
+            meta.index = g_idx;
+            meta.stage = Some(stage_name.to_string());
+            if meta.bytes > SHARD_MAX_BYTES as u64 {
+                return Err(VoiceError::InvalidConfig(format!(
+                    "stage `{stage_name}` shard {g_idx} size {} exceeds SHARD_MAX_BYTES ({SHARD_MAX_BYTES})",
+                    meta.bytes
+                )));
+            }
+            let shard_path = out_dir.join(&meta.path);
+            std::fs::write(&shard_path, buf).map_err(|source| VoiceError::Io {
+                path: shard_path,
+                source,
+            })?;
+            stage_indices.push(g_idx);
+            stage_total_bytes += meta.bytes;
+            stage_min_bytes = stage_min_bytes.min(meta.bytes);
+            stage_max_bytes = stage_max_bytes.max(meta.bytes);
+        }
+        for t in &mut tensors {
+            t.shard_index += global_offset;
+        }
+
+        stage_infos.push(StageShardInfo {
+            stage: stage_name.to_string(),
+            shard_count: shards.len(),
+            shard_indices: stage_indices,
+            total_tensors: stage_tensor_count,
+            total_elements: stage_elements,
+            total_shard_bytes: stage_total_bytes,
+            min_shard_bytes: if shards.is_empty() { 0 } else { stage_min_bytes },
+            max_shard_bytes: stage_max_bytes,
+            max_tensor_buffer_bytes: stage_max_buf,
+        });
+
+        total_tensors += stage_tensor_count;
+        total_elements += stage_elements;
+        max_tensor_buffer_bytes = max_tensor_buffer_bytes.max(stage_max_buf);
+        all_shards.append(&mut shards);
+        all_tensors.append(&mut tensors);
+    }
+
+    policy.max_single_tensor_f32_bytes = max_tensor_buffer_bytes;
+    let total_shard_bytes: u64 = all_shards.iter().map(|s| s.bytes).sum();
+    let min_shard_bytes = all_shards.iter().map(|s| s.bytes).min().unwrap_or(0);
+    let max_shard_bytes = all_shards.iter().map(|s| s.bytes).max().unwrap_or(0);
+
+    let manifest = PackageManifest {
+        schema_version: PACKAGE_SCHEMA_VERSION,
+        package_kind: "gpt-sovits-v2proplus".to_string(),
+        model_id: "lj1995/GPT-SoVITS-v2ProPlus".to_string(),
+        dtype: dtype.as_str().to_string(),
+        group_size: if dtype.uses_groups() {
+            effective_group
+        } else {
+            0
+        },
         shard_target_bytes,
-        true,
-        None,
-        entries,
+        total_tensors,
+        total_elements,
+        total_shard_bytes,
+        min_shard_bytes,
+        max_shard_bytes,
+        max_tensor_buffer_bytes,
+        prenormalized_rvq_codebooks: true,
+        precision_policy: policy,
+        shared_codec_12hz: None,
+        shards: all_shards,
+        tensors: all_tensors,
+        stages: stage_infos.clone(),
+    };
+
+    let manifest_path = out_dir.join("manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?).map_err(
+        |source| VoiceError::Io {
+            path: manifest_path.clone(),
+            source,
+        },
     )?;
     copy_if_exists(&model_dir.join("config.json"), &out_dir.join("config.json"))?;
 
@@ -2168,7 +2535,35 @@ pub fn export_gptsovits_chunked_package(
         min_shard_bytes: manifest.min_shard_bytes,
         max_shard_bytes: manifest.max_shard_bytes,
         max_tensor_buffer_bytes: manifest.max_tensor_buffer_bytes,
+        roberta_omitted,
+        stages: stage_infos,
     })
+}
+
+/// Stream only the shards belonging to `stage` from disk one shard buffer at a time.
+pub fn stream_stage_shards_from_dir(
+    pkg_dir: &Path,
+    stage: &str,
+    acc: &mut PackageTensorAccumulator,
+) -> Result<()> {
+    let stage_info = acc
+        .manifest()
+        .stages
+        .iter()
+        .find(|s| s.stage == stage)
+        .ok_or_else(|| VoiceError::InvalidConfig(format!("manifest missing stage `{stage}`")))?;
+    let shard_indices = stage_info.shard_indices.clone();
+    let shards: Vec<ShardMeta> = shard_indices
+        .iter()
+        .map(|&idx| acc.manifest().shards[idx].clone())
+        .collect();
+    for shard in &shards {
+        let shard_path = pkg_dir.join(&shard.path);
+        let bytes = read_file_bytes(&shard_path)?;
+        acc.push_shard(shard.index, &bytes)?;
+        // `bytes` drops here before the next shard is read.
+    }
+    acc.ensure_complete()
 }
 
 /// Stream every shard of a chunked package from disk one shard buffer at a time.
@@ -2268,6 +2663,7 @@ mod tests {
             shared_codec_12hz: None,
             shards,
             tensors,
+            stages: Vec::new(),
         };
 
         let device = resolve_device(BackendChoice::Cpu).unwrap();
@@ -2410,5 +2806,99 @@ mod tests {
         .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stage_scoped_accumulator_isolates_stage_shards() {
+        let a_vals = vec![1.0f32; 16];
+        let b_vals = vec![2.0f32; 16];
+        let entries_a = vec![PendingEntry {
+            name: "cnhubert.bias".to_string(),
+            role: TensorRole::DeviceFloat,
+            format: WeightFormat::F32,
+            group_size: 0,
+            shape: vec![16],
+            numel: 16,
+            runtime_buffer_bytes: 64,
+            data: encode_tensor(&a_vals, WeightFormat::F32, 0).unwrap(),
+        }];
+        let entries_b = vec![PendingEntry {
+            name: "t2s.bert_proj.bias".to_string(),
+            role: TensorRole::DeviceFloat,
+            format: WeightFormat::F32,
+            group_size: 0,
+            shape: vec![16],
+            numel: 16,
+            runtime_buffer_bytes: 64,
+            data: encode_tensor(&b_vals, WeightFormat::F32, 0).unwrap(),
+        }];
+        let (buf_a, mut sh_a, t_a) = pack_entries_into_shards(entries_a, 1024, 1, 2048).unwrap();
+        let (buf_b, mut sh_b, mut t_b) = pack_entries_into_shards(entries_b, 1024, 1, 2048).unwrap();
+        sh_a[0].stage = Some(GSV_STAGE_CNHUBERT.to_string());
+        sh_b[0].index = 1;
+        sh_b[0].stage = Some(GSV_STAGE_T2S.to_string());
+        t_b[0].shard_index = 1;
+        let shards = vec![sh_a[0].clone(), sh_b[0].clone()];
+        let tensors = vec![t_a[0].clone(), t_b[0].clone()];
+        let manifest = PackageManifest {
+            schema_version: PACKAGE_SCHEMA_VERSION,
+            package_kind: "gpt-sovits-v2proplus".to_string(),
+            model_id: "test".to_string(),
+            dtype: "q4".to_string(),
+            group_size: 32,
+            shard_target_bytes: 1024,
+            total_tensors: 2,
+            total_elements: 32,
+            total_shard_bytes: shards.iter().map(|s| s.bytes).sum(),
+            min_shard_bytes: shards.iter().map(|s| s.bytes).min().unwrap(),
+            max_shard_bytes: shards.iter().map(|s| s.bytes).max().unwrap(),
+            max_tensor_buffer_bytes: 64,
+            prenormalized_rvq_codebooks: true,
+            precision_policy: PrecisionPolicy::describe_for_package(
+                "gpt-sovits-v2proplus",
+                WeightFormat::Q4,
+                32,
+                64,
+            ),
+            shared_codec_12hz: None,
+            shards,
+            tensors,
+            stages: vec![
+                StageShardInfo {
+                    stage: GSV_STAGE_CNHUBERT.to_string(),
+                    shard_indices: vec![0],
+                    shard_count: 1,
+                    total_tensors: 1,
+                    total_elements: 16,
+                    total_shard_bytes: sh_a[0].bytes,
+                    min_shard_bytes: sh_a[0].bytes,
+                    max_shard_bytes: sh_a[0].bytes,
+                    max_tensor_buffer_bytes: 64,
+                },
+                StageShardInfo {
+                    stage: GSV_STAGE_T2S.to_string(),
+                    shard_indices: vec![1],
+                    shard_count: 1,
+                    total_tensors: 1,
+                    total_elements: 16,
+                    total_shard_bytes: sh_b[0].bytes,
+                    min_shard_bytes: sh_b[0].bytes,
+                    max_shard_bytes: sh_b[0].bytes,
+                    max_tensor_buffer_bytes: 64,
+                },
+            ],
+        };
+        let device = resolve_device(BackendChoice::Cpu).unwrap();
+        let mut acc = PackageTensorAccumulator::new_for_stage(&manifest, GSV_STAGE_T2S, device.clone()).unwrap();
+        assert_eq!(acc.shard_count(), 1);
+        assert!(acc.push_shard(0, &buf_a[0]).is_err());
+        let p = acc.push_shard(1, &buf_b[0]).unwrap();
+        assert!(p.complete);
+        assert_eq!(p.total_shards, 1);
+        acc.ensure_complete().unwrap();
+        assert!(!acc.contains("cnhubert.bias"));
+        assert!(acc.contains("t2s.bert_proj.bias"));
+        let t = acc.tensor_1d("t2s.bert_proj.bias", 16, &device).unwrap();
+        assert_eq!(t.dims(), [16]);
     }
 }

@@ -1,28 +1,32 @@
 # voice-clone
 
-Clean-room MIT Rust + Burn `0.22.1` workspace for zero-shot TTS voice cloning (`M5-TTS-50M-VoiceClone` and `Qwen3-TTS-12Hz-0.6B-Base` atop the shared 12Hz audio tokenizer). See [DESIGN.md](./DESIGN.md) and [ROADMAP.md](./ROADMAP.md) for the full 3-model architecture and milestone plan.
+Clean-room MIT Rust + Burn `0.22.1` workspace for zero-shot TTS voice cloning (`M5-TTS-50M-VoiceClone` and `Qwen3-TTS-12Hz-0.6B-Base` at 24 kHz atop the shared 12Hz audio tokenizer, plus `GPT-SoVITS v2ProPlus` at 32 kHz with pure-Rust MIT Korean/English G2P). See [DESIGN.md](./DESIGN.md) and [ROADMAP.md](./ROADMAP.md) for the full 3-model architecture and milestone plan.
 
 ## Workspace Layout
 
-- `crates/voice-core/`: Shared inference core (`codec_12hz`, `ecapa_tdnn`, `m5_tts`, `qwen3_tts`, pure-Rust `quant`, content-addressed chunked `package` loader, DSP/STFT/Log-Mel `audio` metrics).
+- `crates/voice-core/`: Shared inference core (`codec_12hz`, `ecapa_tdnn`, `m5_tts`, `qwen3_tts`, staged `gpt_sovits` / `gsv_*`, pure-Rust `quant`, content-addressed chunked `package` loader with optional stage partitioning, DSP/STFT/Log-Mel `audio` metrics including native sample-rate `compare-wav`).
   - Default CPU backend: `burn-flex` (`0.22.1`, SIMD + native Rayon; `wasm32` uses SIMD without threads). Opt-in `ndarray` feature retained for benchmarking.
   - GPU backend: `burn-wgpu` (`DefaultDevice`, Vulkan/Metal/DX12/WebGPU).
+- `crates/voice-ko-g2p/`: Pure-Rust MIT Korean/English G2P for `GPT-SoVITS v2ProPlus` (zero GPL/LGPL or morphological analyzer dependencies; English uses CMUdict-compatible lookup).
 - `crates/voice-cli/`: Agent-friendly CLI (`schema --json`, `inspect`, `prep`, `synthesize`, `verify-golden`, `compare-wav`). Exit codes: `0` success/pass, `1` error, `2` golden gate failure.
-- `crates/voice-wasm/`: Browser `wasm-bindgen` bindings for both `M5-TTS-50M` and `Qwen3-TTS-0.6B` (`x-vector` and `ICL` modes) atop the shared 12Hz codec (`burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, GPU-resident token selection & batched `[B, 16]` `into_data_async()` readbacks, stage progress callbacks, cooperative cancellation, incremental `push_*_shard` loading, clean `unload_lm`/`unload_all` teardown, `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader with R2 -> HF failover and shared 12Hz codec telemetry).
+- `crates/voice-wasm/`: Browser `wasm-bindgen` bindings for all three models (`M5-TTS-50M`, `Qwen3-TTS-0.6B` in `x-vector`/`ICL` modes, and staged `GPT-SoVITS v2ProPlus` at 32 kHz) — `burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, GPU-resident token selection & batched `into_data_async()` readbacks, stage progress callbacks, cooperative cancellation, incremental `push_*_shard` / stage-scoped `gsv_*` loading, clean `unload_lm`/`unload_all` teardown, and `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader with R2 -> HF failover and shared 12Hz codec telemetry.
 - `patches/gemm-f16/`: Clean-room MIT `gemm-f16 0.19.0` shim delegating to `gemm-f32`, avoiding missing `#[target_feature(enable = "fp16")]` annotations in upstream `gemm-common 0.19.0` on aarch64 under Rust 1.99+ without requiring global `+fp16`.
 - `scripts/`: Clean-room MIT Python (`uv`) baseline, Golden Test fixture exporter, and zero-dependency `scripts/wasm-smoke/` browser E2E verification harness.
 - `web/`: Embed-ready Vite + TypeScript + Web Worker interactive browser demo (`M5-TTS-50M` <-> `Qwen3-TTS-0.6B` model switcher, `x-vector` / `ICL` mode toggle with prefilled reference transcript, language selector, `EN`/`KO` UI toggle, 1-click CC-BY-4.0 sample voice for both models, mic recording/upload/URL reference loader, 24 kHz mono resampling & auto/manual waveform trim, prominent Shared 12Hz Codec cache-hit telemetry, live stage progress, cooperative cancel, WAV download, Worker recycling on switch).
 
 ## Quantized Chunked Packaging (`schema_version = 2`)
 
-`voice-cli prep` converts upstream `M5-TTS-50M-VoiceClone` or `Qwen3-TTS-12Hz-0.6B-Base` and the shared 12Hz audio tokenizer into versioned, SHA-256 content-addressed **16–32 MiB binary shards** (`shards/<sha256>.bin`):
+`voice-cli prep` converts upstream `M5-TTS-50M-VoiceClone`, `Qwen3-TTS-12Hz-0.6B-Base`, and `GPT-SoVITS v2ProPlus` checkpoints (plus the shared 12Hz audio tokenizer for M5/Qwen3) into versioned, SHA-256 content-addressed **16–32 MiB binary shards** (`shards/<sha256>.bin`):
 
-- Supported `--dtype` formats: `f32`, `f16` (default), `q8` (symmetric per-group `i8` + `f16` scale), and `q4` (zero-point-aligned affine-MSE `0..=15` packed nibbles + interleaved `f16` scale/min, keeping sensitive modules at `q8` — including Qwen3's ECAPA-TDNN speaker encoder, `text_projection`, `codec_head`, `code_predictor` heads/embeddings/attention, and Talker `k_proj`/`v_proj`).
+- Supported `--dtype` formats: `f32`, `f16` (default), `q8` (symmetric per-group `i8` + `f16` scale), and `q4` (zero-point-aligned affine-MSE `0..=15` packed nibbles + interleaved `f16` scale/min, keeping sensitive modules at `q8` — including Qwen3's ECAPA-TDNN speaker encoder, `text_projection`, `codec_head`, `code_predictor` heads/embeddings/attention, and Talker `k_proj`/`v_proj`, and GPT-SoVITS's `cnhubert` feature extractor/projection/attention, `sv` early/fuse layers, `t2s` embeddings/heads/self-attention, and sensitive `sovits` decoder/flow/RVQ layers while quantizing bulk `sv_emb.weight.part*`, flow conditioner, and low-rate resblocks to `q4`).
 - **WebGPU & WASM32 buffer bounds**:
   - Host-sharded compressed embedding tables (M5 `text_embeddings` / `audio_embeddings` in `8,192`-row parts; Qwen3 `text_embedding` in `2,048`-row parts plus `codec_embedding` tables; `<= 16 MiB` F32 per part, zero persistent GPU storage buffer on CPU/WASM) with on-demand row dequantization.
-  - Large `Conv1d` / `ConvTranspose1d` kernels are tiled along `out_channels` to stay `<= 18 MiB` FP32 per tensor/buffer (well below WebGPU's `128 MiB` `maxStorageBufferBindingSize`).
-  - Incremental loaders (`M5PackageLoader::push_shard`, `Qwen3PackageLoader::push_shard`, `CodecPackageLoader::push_shard`) ingest and SHA-256 verify one shard at a time so callers can drop each shard buffer before fetching the next.
-- **Zero-duplication shared 12Hz codec identity**: Every exported bundle tags the codec package with `codec_id: "qwen3-tts-tokenizer-12hz-v2"`, upstream SHA-256 `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`, and a deterministic `cache_namespace` (`shared-codec-12hz/<sha256>/<dtype>-g<group>-v2`). `Qwen3-TTS-0.6B` `q4` bundles reuse the exact 6-shard `147.34 MiB` `q4` shared 12Hz codec byte-for-byte with `M5-TTS-50M` (`0 B` duplication), and `prep --codec-dir` accepts either a raw `model.safetensors` directory or an already-chunked `shared-codec-12hz` directory.
+  - Large `Conv1d` / `ConvTranspose1d` kernels are tiled along `out_channels` (and GPT-SoVITS `sv.layer3_ds.weight` / `sovits.sv_emb.weight` use 4-way splits) to stay well below WebGPU's `128 MiB` `maxStorageBufferBindingSize` (every GPT-SoVITS shard `<= 32 MiB`, max tensor buffer `<= 22.5 MiB`).
+  - Incremental loaders (`M5PackageLoader::push_shard`, `Qwen3PackageLoader::push_shard`, `CodecPackageLoader::push_shard`, and stage-scoped `PackageTensorAccumulator::new_for_stage`) ingest and SHA-256 verify one shard at a time so callers can drop each shard buffer before fetching the next.
+- **GPT-SoVITS v2ProPlus stage-by-stage `< 4 GiB` runtime**:
+  - RoBERTa weights and `t2s.bert_proj.weight` are omitted (zero BERT feature path; `t2s.bert_proj.bias` is retained).
+  - Manifests partition shards disjointly across four sequential execution stages (`cnhubert` -> `eres2netv2` -> `t2s` -> `sovits`). `sovits.ssl_proj.*` and the RVQ codebook are packed with `cnhubert` (codebook as `HostFloatVec`) so Stage 2a extracts `prompt_semantic` and immediately drops `CN-HuBERT` + `ssl_proj`; Stage 2b extracts `sv_emb` and drops `ERes2NetV2`; Stage 3 runs `T2S` AR decoding (pre-allocated KV cache + GPU-resident sampling / batched `mapAsync`) and drops `T2S` + KV cache; Stage 4 loads `SoVITS v2ProPlus` to synthesize 32 kHz PCM. Only one stage's tensors reside in WASM32 linear memory or WebGPU buffers at a time.
+- **Zero-duplication shared 12Hz codec identity**: Every exported M5/Qwen3 bundle tags the codec package with `codec_id: "qwen3-tts-tokenizer-12hz-v2"`, upstream SHA-256 `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`, and a deterministic `cache_namespace` (`shared-codec-12hz/<sha256>/<dtype>-g<group>-v2`). `Qwen3-TTS-0.6B` `q4` bundles reuse the exact 6-shard `147.34 MiB` `q4` shared 12Hz codec byte-for-byte with `M5-TTS-50M` (`0 B` duplication), and `prep --codec-dir` accepts either a raw `model.safetensors` directory or an already-chunked `shared-codec-12hz` directory.
 
 ## Quickstart
 
@@ -54,6 +58,16 @@ cargo run --release -p voice-cli -- prep \
   --group-size 32 \
   --json
 
+# Export a GPT-SoVITS v2ProPlus Q4 stage-partitioned chunked package (32 kHz, RoBERTa omitted)
+cargo run --release -p voice-cli -- prep \
+  --model gpt-sovits-v2proplus \
+  --model-dir /path/to/gpt-sovits-folded-safetensors \
+  --out-dir /path/to/gptsovits-out-q4 \
+  --dtype q4 \
+  --chunked \
+  --group-size 32 \
+  --json
+
 # Synthesize from raw safetensors OR a chunked bundle directory (Qwen3 supports --mode xvector|icl)
 cargo run --release -p voice-cli -- synthesize \
   --model qwen3-tts-0.6b \
@@ -66,6 +80,19 @@ cargo run --release -p voice-cli -- synthesize \
   --lang en \
   --backend wgpu \
   --out /path/to/output.wav \
+  --json
+
+# Synthesize 32 kHz speech with staged GPT-SoVITS v2ProPlus (loads/unloads 1 stage at a time)
+cargo run --release -p voice-cli -- synthesize \
+  --model gpt-sovits-v2proplus \
+  --model-dir /path/to/gptsovits-out-q4 \
+  --ref-audio /path/to/ref.wav \
+  --ref-text "Exact reference transcript." \
+  --ref-lang ko \
+  --text "안녕하세요. 로컬 음성 합성을 테스트합니다." \
+  --lang ko \
+  --backend wgpu \
+  --out /path/to/output_32k.wav \
   --json
 
 # Compare quantized output against FP32 reference
@@ -96,7 +123,7 @@ python3 ../../scripts/wasm-smoke/server.py \
   --port 8765
 ```
 
-Open `http://127.0.0.1:8765/?backend=auto&storage=auto&lang=en&seed=42&autorun=1` (supports `backend=auto|webgpu|cpu`, `storage=auto|cache-api|indexeddb`, `clearCache=1`, `lang=en|ko`, `batchFrames=8`, `topK=10`, `temperature=0.9`, `maxFrames=400`, `cancelAfterFrames=16`, `saveWav=out.wav`, and `suite=[...]` JSON arrays for same-origin cold-to-warm reload checks). `crates/voice-wasm/js/loader.js` streams one shard at a time into `push_codec_shard` / `push_lm_shard`, wires stage progress (`encoding` -> `generating` -> `decoding`) and cooperative cancellation into `synthesize_wav_with_callbacks`, and keys shared 12Hz codec chunks under `shared_codec_12hz.cache_namespace` (`836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`) for cross-model reuse with zero re-download.
+Open `http://127.0.0.1:8765/?backend=auto&storage=auto&lang=en&seed=42&autorun=1` (supports `backend=auto|webgpu|cpu`, `storage=auto|cache-api|indexeddb`, `clearCache=1`, `lang=en|ko`, `batchFrames=8`, `topK=10`, `temperature=0.9`, `maxFrames=400`, `cancelAfterFrames=16`, `saveWav=out.wav`, and `suite=[...]` JSON arrays for same-origin cold-to-warm reload checks). `crates/voice-wasm/js/loader.js` streams one shard at a time into `push_codec_shard` / `push_lm_shard` (for M5/Qwen3, keying shared 12Hz codec chunks under `shared_codec_12hz.cache_namespace` / `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258` for cross-model `6/6` cache-hit reuse with zero re-download) or pre-caches and streams one execution stage at a time via `gsv_begin_stage` / `gsv_push_stage_shard` / `gsv_run_stage*` (for 32 kHz `gpt-sovits-v2proplus`), wiring stage progress (`encoding` -> `generating` -> `decoding`) and cooperative cancellation across all three models.
 
 ## Interactive Web Demo (`web/`)
 

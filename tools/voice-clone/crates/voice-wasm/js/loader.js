@@ -5,7 +5,8 @@
 export const SHARED_CODEC_12HZ_SHA256 =
   "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258";
 export const SHARED_CODEC_12HZ_ID = "qwen3-tts-tokenizer-12hz-v2";
-export const SUPPORTED_MODELS = ["m5-tts-50m", "qwen3-tts-0.6b"];
+export const SUPPORTED_MODELS = ["m5-tts-50m", "qwen3-tts-0.6b", "gpt-sovits-v2proplus"];
+export const GSV_REQUIRED_STAGES = ["cnhubert", "eres2netv2", "t2s", "sovits"];
 
 export const DEFAULT_PRIMARY_MODEL_URL = "https://models.mediocremaker.org/voice-clone";
 export const DEFAULT_MIRROR_MODEL_URL =
@@ -20,11 +21,26 @@ export function normalizeModelId(raw = "m5-tts-50m") {
   if (norm === "qwen3-tts-0.6b" || norm === "qwen3" || norm === "qwen3-tts") {
     return "qwen3-tts-0.6b";
   }
+  if (
+    norm === "gpt-sovits-v2proplus" ||
+    norm === "gpt-sovits" ||
+    norm === "gptsovits" ||
+    norm === "gsv" ||
+    norm === "v2proplus"
+  ) {
+    return "gpt-sovits-v2proplus";
+  }
   throw new Error(`Unsupported modelId: ${raw}`);
 }
 
 function expectedPackageKindForModel(modelId) {
-  return modelId === "qwen3-tts-0.6b" ? "qwen3-tts-lm" : "m5-tts-lm";
+  if (modelId === "qwen3-tts-0.6b") {
+    return "qwen3-tts-lm";
+  }
+  if (modelId === "gpt-sovits-v2proplus") {
+    return "gpt-sovits-v2proplus";
+  }
+  return "m5-tts-lm";
 }
 
 export function unloadLoadedBundle(loaded) {
@@ -875,6 +891,301 @@ async function resolveLmManifest(endpoints, modelId, explicitLmSubPath, timeoutM
   throw lastErr || new Error(`Failed loading LM manifest for ${modelId}`);
 }
 
+function validateGsvManifest(manifest) {
+  const baseErr = validatePackageManifest(manifest, "gpt-sovits-v2proplus", false, "gpt-sovits-v2proplus");
+  if (baseErr) {
+    return baseErr;
+  }
+  if (manifest.schema_version !== 2) {
+    return `GPT-SoVITS manifest schema_version mismatch: expected 2, got ${manifest.schema_version}`;
+  }
+  if (!Array.isArray(manifest.stages) || manifest.stages.length === 0) {
+    return "GPT-SoVITS manifest is missing staged shard groups";
+  }
+  const stageSet = new Set(manifest.stages.map((s) => s.stage));
+  for (const req of GSV_REQUIRED_STAGES) {
+    if (!stageSet.has(req)) {
+      return `GPT-SoVITS manifest missing required stage: ${req}`;
+    }
+  }
+  return null;
+}
+
+async function resolveGsvManifest(endpoints, explicitSubPath, timeoutMs, stats) {
+  const candidates = explicitSubPath
+    ? [ensureTrailingSlash(explicitSubPath.replace(/^\/+/, ""))]
+    : ["gpt-sovits-v2proplus/", ""];
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const prefix = candidates[i];
+    const snap = {
+      failoverCount: stats.failoverCount,
+      manifestFailovers: stats.manifestFailovers,
+      shardFailovers: stats.shardFailovers,
+      sha256Failures: stats.sha256Failures,
+      evLen: stats.failoverEvents.length,
+    };
+    try {
+      const res = await fetchJsonWithFailover(endpoints, `${prefix}manifest.json`, {
+        fetchTimeoutMs: timeoutMs,
+        kind: "manifest",
+        stats,
+        validateJson: validateGsvManifest,
+      });
+      return { gsvPrefix: prefix, res };
+    } catch (err) {
+      lastErr = err;
+      const isNotFound = err instanceof Error && /HTTP 404\b/.test(err.message);
+      const isKindMismatch = err instanceof Error && /package_kind mismatch/.test(err.message);
+      if (i < candidates.length - 1 && (isNotFound || isKindMismatch)) {
+        stats.failoverCount = snap.failoverCount;
+        stats.manifestFailovers = snap.manifestFailovers;
+        stats.shardFailovers = snap.shardFailovers;
+        stats.sha256Failures = snap.sha256Failures;
+        stats.failoverEvents.length = snap.evLen;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error("Failed loading GPT-SoVITS v2ProPlus manifest");
+}
+
+async function loadGsvBundle({
+  engine,
+  runtimeInfo,
+  endpoints,
+  lmSubPath,
+  store,
+  wasmModule,
+  stats,
+  timeoutMs,
+  onProgress,
+  tStart,
+}) {
+  if (typeof engine.configure_gptsovits !== "function") {
+    throw new Error("WASM build does not expose configure_gptsovits");
+  }
+  const { gsvPrefix, res: gsvManifestRes } = await resolveGsvManifest(
+    endpoints,
+    lmSubPath,
+    timeoutMs,
+    stats
+  );
+  const gsvManifestText = gsvManifestRes.text;
+  const gsvManifest = gsvManifestRes.json;
+  const gsvConfigRes = await fetchJsonWithFailover(endpoints, `${gsvPrefix}config.json`, {
+    fetchTimeoutMs: timeoutMs,
+    kind: "config",
+    stats,
+  });
+  const manifestSource =
+    gsvManifestRes.endpoint.id === "mirror" || gsvConfigRes.endpoint.id === "mirror"
+      ? "Mirror (HF)"
+      : "Primary (R2)";
+
+  const cfgReady = engine.configure_gptsovits(gsvManifestText, gsvConfigRes.text);
+  stats.peakWasmBytes = Math.max(stats.peakWasmBytes, cfgReady.wasmMemoryBytes || 0);
+
+  const shards = gsvManifest.shards;
+  const modelBytesTotal = shards.reduce((sum, s) => sum + s.bytes, 0);
+  const progressState = {
+    overallShardsLoaded: 0,
+    overallTotalShards: shards.length,
+    downloadedBytes: 0,
+    cachedBytes: 0,
+    totalBytes: modelBytesTotal,
+  };
+
+  // Pre-fetch, SHA-256 verify, and cache every shard one at a time WITHOUT keeping
+  // all stages resident in WASM linear memory (each stage loads on demand during synthesis).
+  for (let i = 0; i < shards.length; i += 1) {
+    const shard = shards[i];
+    const expectedSha = shard.sha256.toLowerCase();
+    const cacheKey = deriveLmShardCacheKey(gsvManifest, shard);
+    let shardBytes = await store.get(cacheKey);
+    let fromCache = false;
+    let sourceLabel = "Browser Cache";
+
+    if (shardBytes && shardBytes.byteLength === shard.bytes) {
+      const cachedSha = await sha256HexBytes(shardBytes);
+      if (cachedSha === expectedSha) {
+        fromCache = true;
+        stats.cacheHits += 1;
+        stats.sha256VerifiedShards += 1;
+        stats.modelShardsCached += 1;
+        stats.modelBytesCached += shard.bytes;
+      } else {
+        shardBytes = null;
+      }
+    } else {
+      shardBytes = null;
+    }
+
+    if (!fromCache) {
+      stats.cacheMisses += 1;
+      const relPath = `${gsvPrefix}${shard.path}`;
+      const fetched = await fetchWithFailover({
+        endpoints,
+        relPath,
+        timeoutMs,
+        kind: "shard",
+        stats,
+        validate: async (bytes) => {
+          if (bytes.byteLength !== shard.bytes) {
+            return {
+              ok: false,
+              reason: "size_mismatch",
+              message: `gptsovits shard ${shard.index} size mismatch: expected ${shard.bytes}, got ${bytes.byteLength}`,
+            };
+          }
+          const actualSha = await sha256HexBytes(bytes);
+          if (actualSha !== expectedSha) {
+            return {
+              ok: false,
+              reason: "sha256_mismatch",
+              message: `gptsovits shard ${shard.index} SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`,
+            };
+          }
+          return { ok: true, value: bytes };
+        },
+      });
+      shardBytes = fetched.bytes;
+      sourceLabel = fetched.endpoint.label;
+      stats.sha256VerifiedShards += 1;
+      if (fetched.endpoint.id === "primary") {
+        stats.primaryShardHits += 1;
+      } else {
+        stats.mirrorShardHits += 1;
+      }
+      stats.modelShardsNetwork += 1;
+      stats.modelBytesNetwork += shard.bytes;
+      trackSourceHit(stats.modelSources, fetched.endpoint.id);
+      await store.put(cacheKey, shardBytes);
+    }
+    // Release JS reference immediately; synthesis reads each stage from cache sequentially.
+    shardBytes = null;
+
+    progressState.overallShardsLoaded += 1;
+    if (fromCache) {
+      progressState.cachedBytes += shard.bytes;
+    } else {
+      progressState.downloadedBytes += shard.bytes;
+    }
+    const mem = wasmModule.wasm_memory_bytes();
+    stats.peakWasmBytes = Math.max(stats.peakWasmBytes, mem);
+    if (onProgress) {
+      onProgress({
+        stage: "lm",
+        shardStage: shard.stage || "lm",
+        shardIndex: shard.index,
+        shardsLoaded: progressState.overallShardsLoaded,
+        totalShards: shards.length,
+        overallShardsLoaded: progressState.overallShardsLoaded,
+        overallTotalShards: progressState.overallTotalShards,
+        downloadedBytes: progressState.downloadedBytes,
+        cachedBytes: progressState.cachedBytes,
+        totalBytes: modelBytesTotal,
+        codecShardsCached: 0,
+        codecShardsNetwork: 0,
+        codecBytesRedownloaded: 0,
+        modelShardsCached: stats.modelShardsCached,
+        modelShardsNetwork: stats.modelShardsNetwork,
+        fromCache,
+        source: sourceLabel,
+        failoverCount: stats.failoverCount,
+        wasmMemoryBytes: mem,
+      });
+    }
+  }
+
+  const loadMs = Math.round((nowMs() - tStart) * 100) / 100;
+  const totalShards = stats.cacheHits + stats.cacheMisses;
+  const cacheHit = totalShards > 0 && stats.cacheMisses === 0;
+  const activeSource = resolveShardSourceLabel(stats, totalShards);
+  const sampleRate = (gsvConfigRes.json && gsvConfigRes.json.native_sample_rate_hz) || 32_000;
+
+  return {
+    engine,
+    runtimeInfo,
+    manifestSummary: {
+      modelId: "gpt-sovits-v2proplus",
+      packageKind: "gpt-sovits-v2proplus",
+      dtype: gsvManifest.dtype || "q4",
+      totalBytes: modelBytesTotal,
+      totalShards: shards.length,
+      codecShards: 0,
+      lmShards: shards.length,
+      codecBytesTotal: 0,
+      modelBytesTotal,
+      codecId: "sovits-v2proplus-32khz",
+      sharedCodecSha256: SHARED_CODEC_12HZ_SHA256,
+      sampleRate,
+      stagedExecution: true,
+      stages: gsvManifest.stages,
+    },
+    loadStats: {
+      modelId: "gpt-sovits-v2proplus",
+      backend: runtimeInfo.backend,
+      requestedBackend: runtimeInfo.requestedBackend,
+      fallbackReason: runtimeInfo.fallbackReason || null,
+      adapterInfo: runtimeInfo.adapterInfo || null,
+      loadMs,
+      cacheHit,
+      cacheHits: stats.cacheHits,
+      cacheMisses: stats.cacheMisses,
+      sharedCodecHits: 0,
+      sharedCodecCacheHits: 0,
+      sharedCodecTotal: 0,
+      codecId: "sovits-v2proplus-32khz",
+      codecShardsTotal: 0,
+      codecShardsCached: 0,
+      codecShardsNetwork: 0,
+      codecBytesTotal: 0,
+      codecBytesCached: 0,
+      codecBytesRedownloaded: 0,
+      codecSource: "Integrated (32 kHz)",
+      modelShardsTotal: shards.length,
+      modelShardsCached: stats.modelShardsCached,
+      modelShardsNetwork: stats.modelShardsNetwork,
+      modelBytesTotal,
+      modelBytesCached: stats.modelBytesCached,
+      modelBytesNetwork: stats.modelBytesNetwork,
+      totalShards,
+      storageBackend: stats.storageBackend,
+      peakWasmBytes: stats.peakWasmBytes,
+      codecMaxTensorBufferBytes: 0,
+      lmMaxTensorBufferBytes: gsvManifest.max_tensor_buffer_bytes || 0,
+      lmHostEmbeddingBytes: 0,
+      sampleRate,
+      stagedExecution: true,
+      stages: gsvManifest.stages,
+      shardSource: activeSource,
+      activeSource,
+      manifestSource,
+      primaryShardHits: stats.primaryShardHits,
+      mirrorShardHits: stats.mirrorShardHits,
+      failoverCount: stats.failoverCount,
+      manifestFailovers: stats.manifestFailovers,
+      shardFailovers: stats.shardFailovers,
+      sha256VerifiedShards: stats.sha256VerifiedShards,
+      sha256Failures: stats.sha256Failures,
+      failoverEvents: stats.failoverEvents,
+      configuredEndpoints: endpoints.map((e) => ({ id: e.id, label: e.label, url: e.url })),
+      fetchTimeoutMs: timeoutMs,
+    },
+    _gsvCtx: {
+      endpoints,
+      gsvPrefix,
+      manifest: gsvManifest,
+      store,
+      timeoutMs,
+      wasmModule,
+    },
+  };
+}
+
 export async function loadVoiceCloneBundle(opts) {
   const {
     wasmModule,
@@ -933,6 +1244,21 @@ export async function loadVoiceCloneBundle(opts) {
     peakWasmBytes: wasmModule.wasm_memory_bytes(),
     storageBackend: store.kind,
   };
+
+  if (modelId === "gpt-sovits-v2proplus") {
+    return loadGsvBundle({
+      engine,
+      runtimeInfo,
+      endpoints,
+      lmSubPath: opts.lmSubPath,
+      store,
+      wasmModule,
+      stats,
+      timeoutMs,
+      onProgress,
+      tStart,
+    });
+  }
 
   // Fetch manifests via failover first so progress totals stay exact without duplicate pre-fetches.
   const codecManifestRes = await fetchJsonWithFailover(endpoints, `${codecPrefix}manifest.json`, {
@@ -1167,7 +1493,215 @@ export function isSynthesisCancelled(err) {
   return msg.includes("SYNTHESIS_CANCELLED");
 }
 
+async function synthesizeGsvStagedWithTelemetry(loaded, params) {
+  const {
+    refWavBytes,
+    refText,
+    targetText,
+    options = {},
+    onProgress = null,
+    signal = null,
+    shouldCancel = null,
+  } = params;
+  const { engine, _gsvCtx: ctx } = loaded;
+  const { endpoints, gsvPrefix, manifest, store, timeoutMs, wasmModule } = ctx;
+  const optionsJson = JSON.stringify(options);
+  const maxFrames = typeof options.maxFrames === "number" ? options.maxFrames : 300;
+  const cancelFn =
+    signal || typeof shouldCancel === "function"
+      ? () => Boolean((signal && signal.aborted) || (shouldCancel && shouldCancel()))
+      : null;
+  const checkCancel = () => {
+    if (cancelFn && cancelFn()) {
+      requestEngineCancel(loaded);
+      const err = new Error("SYNTHESIS_CANCELLED: synthesis cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+  };
+  const onAbort = () => requestEngineCancel(loaded);
+  if (signal && typeof signal.addEventListener === "function") {
+    if (signal.aborted) {
+      requestEngineCancel(loaded);
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
+  let peakWasmBytes = loaded.loadStats.peakWasmBytes || 0;
+  const stageLoadMs = {};
+
+  async function streamGsvStage(stageId) {
+    const info = manifest.stages.find((s) => s.stage === stageId);
+    if (!info) {
+      throw new Error(`GPT-SoVITS manifest missing stage ${stageId}`);
+    }
+    const tStage0 = nowMs();
+    engine.gsv_begin_stage(stageId);
+    for (const shardIndex of info.shard_indices) {
+      checkCancel();
+      const shard = manifest.shards[shardIndex];
+      const expectedSha = shard.sha256.toLowerCase();
+      const cacheKey = deriveLmShardCacheKey(manifest, shard);
+      let shardBytes = await store.get(cacheKey);
+      let valid = false;
+      if (shardBytes && shardBytes.byteLength === shard.bytes) {
+        const cachedSha = await sha256HexBytes(shardBytes);
+        valid = cachedSha === expectedSha;
+      }
+      if (!valid) {
+        shardBytes = null;
+        const fetched = await fetchWithFailover({
+          endpoints,
+          relPath: `${gsvPrefix}${shard.path}`,
+          timeoutMs,
+          kind: "shard",
+          stats: null,
+          validate: async (bytes) => {
+            if (bytes.byteLength !== shard.bytes) {
+              return {
+                ok: false,
+                reason: "size_mismatch",
+                message: `gptsovits stage ${stageId} shard ${shardIndex} size mismatch`,
+              };
+            }
+            const actualSha = await sha256HexBytes(bytes);
+            if (actualSha !== expectedSha) {
+              return {
+                ok: false,
+                reason: "sha256_mismatch",
+                message: `gptsovits stage ${stageId} shard ${shardIndex} SHA-256 mismatch`,
+              };
+            }
+            return { ok: true, value: bytes };
+          },
+        });
+        shardBytes = fetched.bytes;
+        await store.put(cacheKey, shardBytes);
+      }
+      const prog = engine.gsv_push_stage_shard(shardIndex, shardBytes);
+      shardBytes = null;
+      const mem = Math.max(
+        typeof prog.wasmMemoryBytes === "number" ? prog.wasmMemoryBytes : 0,
+        wasmModule.wasm_memory_bytes()
+      );
+      peakWasmBytes = Math.max(peakWasmBytes, mem);
+    }
+    stageLoadMs[stageId] = Math.round((nowMs() - tStage0) * 100) / 100;
+  }
+
+  let out;
+  try {
+    checkCancel();
+    engine.gsv_prepare_synthesis(refWavBytes, refText, targetText, optionsJson);
+
+    if (onProgress) {
+      onProgress({
+        stage: "encoding",
+        subStage: "cnhubert",
+        framesGenerated: 0,
+        maxFrames,
+        wasmMemoryBytes: wasmModule.wasm_memory_bytes(),
+      });
+    }
+    await streamGsvStage("cnhubert");
+    checkCancel();
+    const s2a = await engine.gsv_run_stage2_hubert();
+    peakWasmBytes = Math.max(peakWasmBytes, s2a.wasmMemoryBytes || 0);
+
+    if (onProgress) {
+      onProgress({
+        stage: "encoding",
+        subStage: "eres2netv2",
+        framesGenerated: 0,
+        maxFrames,
+        wasmMemoryBytes: wasmModule.wasm_memory_bytes(),
+      });
+    }
+    await streamGsvStage("eres2netv2");
+    checkCancel();
+    const s2b = await engine.gsv_run_stage2_sv();
+    peakWasmBytes = Math.max(peakWasmBytes, s2b.wasmMemoryBytes || 0);
+
+    await streamGsvStage("t2s");
+    checkCancel();
+    const s3 = await engine.gsv_run_stage3_t2s(onProgress || null, cancelFn);
+    peakWasmBytes = Math.max(peakWasmBytes, s3.wasmMemoryBytes || 0);
+
+    if (onProgress) {
+      onProgress({
+        stage: "decoding",
+        subStage: "sovits",
+        framesGenerated: s3.framesGenerated,
+        maxFrames,
+        eosHit: s3.eosHit,
+        wasmMemoryBytes: wasmModule.wasm_memory_bytes(),
+      });
+    }
+    await streamGsvStage("sovits");
+    checkCancel();
+    out = await engine.gsv_run_stage4_sovits();
+  } catch (err) {
+    if (typeof engine.gsv_abort_session === "function") {
+      engine.gsv_abort_session();
+    }
+    throw err;
+  } finally {
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  const m = out.metrics;
+  peakWasmBytes = Math.max(peakWasmBytes, m.peakWasmBytes || 0);
+  const telemetry = {
+    ...loaded.loadStats,
+    model: m.model || "gpt-sovits-v2proplus",
+    mode: m.mode ?? null,
+    encodeMs: m.encodeMs,
+    speakerEncoderMs: typeof m.speakerEncoderMs === "number" ? m.speakerEncoderMs : null,
+    codecEncodeMs: typeof m.codecEncodeMs === "number" ? m.codecEncodeMs : null,
+    lmMs: m.lmMs,
+    decodeMs: m.decodeMs,
+    totalInferMs: m.totalInferMs,
+    rtf: m.rtf,
+    audioDurationSec: m.audioDurationSec,
+    frames: m.frames,
+    framesGenerated: typeof m.framesGenerated === "number" ? m.framesGenerated : m.frames,
+    refFrames: m.refFrames,
+    eosHit: m.eosHit,
+    silenceGuardTriggered: false,
+    lmReadbacks: typeof m.lmReadbacks === "number" ? m.lmReadbacks : null,
+    lmBatchFrames: typeof m.lmBatchFrames === "number" ? m.lmBatchFrames : null,
+    greedy: Boolean(m.greedy),
+    temperature: m.temperature,
+    topK: m.topK,
+    repetitionPenalty: typeof m.repetitionPenalty === "number" ? m.repetitionPenalty : null,
+    seed: m.seed,
+    maxFrames: m.maxFrames,
+    sampleRate: m.sampleRate || 32_000,
+    numSamples: m.numSamples,
+    rmsDbfs: m.rmsDbfs,
+    peakDbfs: m.peakDbfs,
+    clippingSamples: m.clippingSamples,
+    wavSha256: m.wavSha256,
+    wasmMemoryBytes: m.wasmMemoryBytes,
+    peakWasmBytes,
+    maxTensorBufferBytes: Math.max(
+      loaded.loadStats.lmMaxTensorBufferBytes || 0,
+      m.maxTensorBufferBytes || 0
+    ),
+    hostEmbeddingBytes: 0,
+    stagedExecution: true,
+    stageLoadMs,
+  };
+  return { wavBytes: out.wavBytes, telemetry };
+}
+
 export async function synthesizeWithTelemetry(loaded, params) {
+  if (loaded && loaded._gsvCtx) {
+    return synthesizeGsvStagedWithTelemetry(loaded, params);
+  }
   const {
     refWavBytes,
     refText,

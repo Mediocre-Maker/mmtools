@@ -509,6 +509,21 @@ impl ERes2NetV2 {
         self.forward3(x)
     }
 
+    /// Async WebGPU-safe `[1, 20480]` speaker verification embedding readout.
+    pub async fn forward3_from_fbank_async(
+        &self,
+        fbank: &[f32],
+        num_frames: usize,
+        device: &Device,
+    ) -> Result<Vec<f32>> {
+        self.forward3_from_fbank(fbank, num_frames, device)
+            .into_data_async()
+            .await
+            .map_err(|e| VoiceError::Safetensors(format!("sv_emb async readout: {e:?}")))?
+            .try_to_vec::<f32>()
+            .map_err(|e| VoiceError::Safetensors(format!("sv_emb async vec: {e:?}")))
+    }
+
     /// Forward `[B, M, 80]` -> `[B, 20480]`.
     pub fn forward3(&self, fbank_b_m_80: Tensor<3>) -> Tensor<2> {
         // [B, M, 80] -> [B, 1, 80, M]

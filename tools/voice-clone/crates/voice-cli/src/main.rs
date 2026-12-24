@@ -10,13 +10,13 @@ use serde::Serialize;
 use serde_json::json;
 use voice_core::audio::{
     compare_waveforms, compute_audio_metrics, read_wav_gsv_reference, read_wav_mono_24k,
-    write_wav_pcm16, AudioMetrics, TrimInfo, WaveformComparisonReport, GSV_SAMPLE_RATE_32K,
-    SAMPLE_RATE,
+    read_wav_mono_native, resample_windowed_sinc, write_wav_pcm16, AudioMetrics, TrimInfo,
+    WaveformComparisonReport, GSV_SAMPLE_RATE_32K, SAMPLE_RATE,
 };
 use voice_core::backend::{device_summary, resolve_device, BackendChoice};
 use voice_core::codec_12hz::{Codec12Hz, CODEC_EMA_EPS, SHARED_CODEC_12HZ_SHA256};
 use voice_core::error::{Result, VoiceError};
-use voice_core::gpt_sovits::{gsv_preprocess_text, GptSovitsModel};
+use voice_core::gpt_sovits::{gsv_preprocess_text, synthesize_gptsovits_staged};
 use voice_core::gsv_t2s::GptSovitsSamplingConfig;
 use voice_core::m5_tts::{resolve_lang_tag, M5Tts};
 use voice_core::package::{
@@ -1078,22 +1078,8 @@ fn run_synthesize(
             let prompt_ids: Vec<i64> = p_g2p.phoneme_ids.iter().map(|&v| v as i64).collect();
             let target_ids: Vec<i64> = t_g2p.phoneme_ids.iter().map(|&v| v as i64).collect();
 
-            let t_load0 = Instant::now();
-            let model = GptSovitsModel::load(model_dir, &device)?;
-            let load_ms = t_load0.elapsed().as_secs_f64() * 1000.0;
-
             let ref_audio_bundle = read_wav_gsv_reference(ref_audio, trim_silence, 0.01, 80)?;
             let ref_info = ref_audio_bundle.trim_info.clone();
-
-            let t_enc0 = Instant::now();
-            let cond = model.prepare_conditioning(&ref_audio_bundle)?;
-            let encoder_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
-            let ref_frames = cond.prompt_semantic_codes.len();
-
-            let mut all_ids = Vec::with_capacity(prompt_ids.len() + target_ids.len());
-            all_ids.extend_from_slice(&prompt_ids);
-            all_ids.extend_from_slice(&target_ids);
-
             let cfg = GptSovitsSamplingConfig {
                 greedy,
                 top_k: topk,
@@ -1102,31 +1088,24 @@ fn run_synthesize(
                 repetition_penalty,
                 max_steps: max_frames.clamp(1, 1500),
                 seed,
+                readback_batch_frames: batch_frames.max(1),
             };
-            let t_lm0 = Instant::now();
-            let t2s_out =
-                model.generate_semantic(&all_ids, &cond.prompt_semantic_codes, &cfg, None)?;
-            let lm_ms = t_lm0.elapsed().as_secs_f64() * 1000.0;
-
-            let t_dec0 = Instant::now();
             let eff_noise = if greedy { 0.0 } else { noise_scale };
-            let out_wav = model.decode_waveform(
-                &t2s_out.pred_semantic_codes,
+            let staged = synthesize_gptsovits_staged(
+                model_dir,
+                &prompt_ids,
                 &target_ids,
-                cond.ref_spec_704,
-                cond.sv_embedding,
+                &ref_audio_bundle,
+                &cfg,
                 eff_noise,
                 1.0,
-                seed,
-                None,
+                &device,
             )?;
-            let decoder_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
 
-            write_wav_pcm16(out, &out_wav, GSV_SAMPLE_RATE_32K)?;
-            let wav_metrics = compute_audio_metrics(&out_wav, GSV_SAMPLE_RATE_32K);
-            let total_infer_ms = encoder_ms + lm_ms + decoder_ms;
+            write_wav_pcm16(out, &staged.waveform_32k, GSV_SAMPLE_RATE_32K)?;
+            let wav_metrics = compute_audio_metrics(&staged.waveform_32k, GSV_SAMPLE_RATE_32K);
             let rtf = if wav_metrics.duration_s > 0.0 {
-                (total_infer_ms / 1000.0) / wav_metrics.duration_s
+                (staged.timings.total_infer_ms / 1000.0) / wav_metrics.duration_s
             } else {
                 f64::INFINITY
             };
@@ -1136,9 +1115,9 @@ fn run_synthesize(
                 model: model_kind.as_str().to_string(),
                 mode: None,
                 backend: backend_str,
-                lm_package_dtype: model.package_dtype().to_string(),
+                lm_package_dtype: staged.package_dtype,
                 codec_package_dtype: "integrated-32khz".to_string(),
-                max_tensor_buffer_bytes: model.max_tensor_buffer_bytes(),
+                max_tensor_buffer_bytes: staged.max_tensor_buffer_bytes,
                 host_embedding_bytes: 0,
                 lang: lang.to_string(),
                 out_wav: out.display().to_string(),
@@ -1148,19 +1127,19 @@ fn run_synthesize(
                 repetition_penalty: Some(repetition_penalty),
                 seed,
                 ref_info,
-                ref_frames,
-                gen_frames: t2s_out.pred_semantic_codes.len(),
-                eos_hit: t2s_out.eos_hit,
+                ref_frames: staged.prompt_semantic_len,
+                gen_frames: staged.gen_semantic_len,
+                eos_hit: staged.eos_hit,
                 silence_guard_triggered: false,
-                lm_readbacks: t2s_out.steps_executed,
-                lm_batch_frames: 1,
+                lm_readbacks: staged.lm_readbacks,
+                lm_batch_frames: staged.lm_batch_frames,
                 timings_ms: TimingsMs {
-                    load_ms: round2(load_ms),
-                    speaker_encoder_ms: None,
-                    encoder_ms: round2(encoder_ms),
-                    lm_ms: round2(lm_ms),
-                    decoder_ms: round2(decoder_ms),
-                    total_infer_ms: round2(total_infer_ms),
+                    load_ms: round2(staged.timings.load_ms),
+                    speaker_encoder_ms: Some(round2(staged.timings.speaker_encoder_ms)),
+                    encoder_ms: round2(staged.timings.encoder_ms),
+                    lm_ms: round2(staged.timings.lm_ms),
+                    decoder_ms: round2(staged.timings.decoder_ms),
+                    total_infer_ms: round2(staged.timings.total_infer_ms),
                 },
                 rtf: round4(rtf),
                 peak_rss_mb: read_peak_rss_mb(),
@@ -1171,9 +1150,12 @@ fn run_synthesize(
 }
 
 fn run_compare_wav(ref_wav: &Path, cand_wav: &Path) -> Result<CompareWavReport> {
-    let (r_samples, _) = read_wav_mono_24k(ref_wav, false, 0.0, 0)?;
-    let (c_samples, _) = read_wav_mono_24k(cand_wav, false, 0.0, 0)?;
-    let metrics = compare_waveforms(&r_samples, &c_samples, SAMPLE_RATE)?;
+    let (r_samples, r_sr) = read_wav_mono_native(ref_wav)?;
+    let (mut c_samples, c_sr) = read_wav_mono_native(cand_wav)?;
+    if c_sr != r_sr {
+        c_samples = resample_windowed_sinc(&c_samples, c_sr, r_sr);
+    }
+    let metrics = compare_waveforms(&r_samples, &c_samples, r_sr)?;
     Ok(CompareWavReport {
         ok: true,
         ref_wav: ref_wav.display().to_string(),

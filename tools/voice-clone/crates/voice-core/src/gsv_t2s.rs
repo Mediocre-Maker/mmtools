@@ -2,18 +2,24 @@
 //! `Text2SemanticDecoder` (24-layer Post-LN Transformer with pre-allocated KV cache,
 //! preserved `bert_proj.bias`, deduplicated repetition penalty, and EOS `1024`).
 
+use std::future::Future;
+
 use burn::module::Param;
 use burn::nn::{Embedding, LayerNorm, Linear, LinearConfig};
 use burn::tensor::activation::{relu, softmax};
-use burn::tensor::{Bool, Device, Tensor, TensorData};
+use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::backend::is_cpu_device;
+use crate::error::{Result, VoiceError};
 use crate::nn_layers::{
     int_tensor_2d, linear_weight_bytes, load_embedding, load_layer_norm, load_linear, KvCache,
 };
 use crate::package::WeightSource;
-use crate::sampling::{argmax, Xoshiro256StarStar};
+use crate::sampling::{
+    argmax, sample_logits_topk_topp_gpu, tensor_data_to_i64_vec, Xoshiro256StarStar,
+    DEFAULT_READBACK_BATCH_FRAMES,
+};
 
 pub const GSV_T2S_DIM: usize = 512;
 pub const GSV_T2S_HEADS: usize = 16;
@@ -27,6 +33,10 @@ pub const GSV_MIN_EOS_STEP: usize = 11;
 pub const GSV_MAX_PE_LEN: usize = 4000;
 const T2S_NORM_EPS: f64 = 1e-5;
 
+fn default_gsv_batch_frames() -> usize {
+    DEFAULT_READBACK_BATCH_FRAMES
+}
+
 /// Decoding parameters for `GPT-SoVITS v2ProPlus` Stage 3 semantic token generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GptSovitsSamplingConfig {
@@ -37,6 +47,8 @@ pub struct GptSovitsSamplingConfig {
     pub repetition_penalty: f32,
     pub max_steps: usize,
     pub seed: u64,
+    #[serde(default = "default_gsv_batch_frames")]
+    pub readback_batch_frames: usize,
 }
 
 impl Default for GptSovitsSamplingConfig {
@@ -49,8 +61,19 @@ impl Default for GptSovitsSamplingConfig {
             repetition_penalty: 1.35,
             max_steps: 300,
             seed: 42,
+            readback_batch_frames: DEFAULT_READBACK_BATCH_FRAMES,
         }
     }
+}
+
+/// Progress snapshot emitted after each T2S readback batch.
+#[derive(Debug, Clone, Serialize)]
+pub struct T2sProgress {
+    pub frames_generated: usize,
+    pub max_frames: usize,
+    pub batch_frames: usize,
+    pub lm_readbacks: usize,
+    pub eos_hit: bool,
 }
 
 /// Optional numerical trace captured during Stage 3 greedy Golden verification.
@@ -67,6 +90,8 @@ pub struct T2sOutput {
     pub pred_semantic_codes: Vec<i64>,
     pub eos_hit: bool,
     pub steps_executed: usize,
+    pub lm_readbacks: usize,
+    pub lm_batch_frames: usize,
 }
 
 fn build_sine_pe_table(max_len: usize, dim: usize) -> Vec<f32> {
@@ -363,16 +388,30 @@ impl T2sDecoder {
             GSV_T2S_DIM,
             device,
         )?;
+        let text_alpha_key = format!("{prefix}ar_text_position.alpha");
         let text_pos_alpha = ws
-            .tensor_1d(&format!("{prefix}ar_text_position.alpha"), 1, device)?
-            .to_data()
-            .try_to_vec::<f32>()
-            .map_err(|e| crate::error::VoiceError::Safetensors(format!("text_pos_alpha: {e:?}")))?[0];
+            .host_f32_vec(&text_alpha_key, &[1])
+            .map(|v| v[0])
+            .or_else(|_| {
+                Ok::<f32, VoiceError>(
+                    ws.tensor_1d(&text_alpha_key, 1, device)?
+                        .to_data()
+                        .try_to_vec::<f32>()
+                        .map_err(|e| VoiceError::Safetensors(format!("text_pos_alpha: {e:?}")))?[0],
+                )
+            })?;
+        let audio_alpha_key = format!("{prefix}ar_audio_position.alpha");
         let audio_pos_alpha = ws
-            .tensor_1d(&format!("{prefix}ar_audio_position.alpha"), 1, device)?
-            .to_data()
-            .try_to_vec::<f32>()
-            .map_err(|e| crate::error::VoiceError::Safetensors(format!("audio_pos_alpha: {e:?}")))?[0];
+            .host_f32_vec(&audio_alpha_key, &[1])
+            .map(|v| v[0])
+            .or_else(|_| {
+                Ok::<f32, VoiceError>(
+                    ws.tensor_1d(&audio_alpha_key, 1, device)?
+                        .to_data()
+                        .try_to_vec::<f32>()
+                        .map_err(|e| VoiceError::Safetensors(format!("audio_pos_alpha: {e:?}")))?[0],
+                )
+            })?;
 
         let mut layers = Vec::with_capacity(GSV_T2S_LAYERS);
         for i in 0..GSV_T2S_LAYERS {
@@ -424,19 +463,30 @@ impl T2sDecoder {
         Tensor::from_data(TensorData::new(vals, [1, len, GSV_T2S_DIM]), device)
     }
 
-    /// Generate 25 Hz semantic codes given concatenated prompt+target phoneme IDs and prompt codes.
-    pub fn generate_semantic(
+    fn apply_dedup_rep_penalty_gpu(
+        logits: Tensor<2>,
+        seen_mask: &Tensor<2, Bool>,
+        penalty: f32,
+    ) -> Tensor<2> {
+        if (penalty - 1.0).abs() < 1e-7 {
+            return logits;
+        }
+        let neg = logits.clone().lower_elem(0.0);
+        let pen = (logits.clone() / penalty).mask_where(neg, logits.clone() * penalty);
+        logits.mask_where(seen_mask.clone(), pen)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_prefill_and_state(
         &self,
         all_phone_ids: &[i64],
         prompt_semantic: &[i64],
-        cfg: &GptSovitsSamplingConfig,
+        max_steps: usize,
         device: &Device,
-        mut trace: Option<&mut GptSovitsStage3Trace>,
-    ) -> Result<T2sOutput> {
+    ) -> (Tensor<3>, Tensor<4, Bool>, KvCache) {
         let x_len = all_phone_ids.len();
         let y_len = prompt_semantic.len();
         let src_len = x_len + y_len;
-        let max_steps = cfg.max_steps.clamp(1, 1500);
 
         let x_ids = int_tensor_2d(all_phone_ids, [1, x_len], device);
         let x_emb = self.ar_text_embedding.forward(x_ids) + self.bert_proj_bias.clone();
@@ -446,16 +496,9 @@ impl T2sDecoder {
         let y_emb = self.ar_audio_embedding.forward(y_ids);
         let y_pos = y_emb + self.pe_slice(0, y_len, self.audio_pos_alpha, device);
 
-        let mut xy_pos = Tensor::cat(vec![x_pos, y_pos], 1);
-        if let Some(tr) = trace.as_deref_mut() {
-            tr.xy_prefill_pos = xy_pos
-                .to_data()
-                .try_to_vec::<f32>()
-                .map_err(|e| crate::error::VoiceError::Safetensors(format!("xy_prefill_pos: {e:?}")))?;
-        }
-
+        let xy_pos = Tensor::cat(vec![x_pos, y_pos], 1);
         let prefill_mask = build_t2s_prefill_mask(x_len, y_len, device);
-        let mut cache = KvCache::with_capacity(
+        let cache = KvCache::with_capacity(
             GSV_T2S_LAYERS,
             1,
             GSV_T2S_HEADS,
@@ -463,6 +506,182 @@ impl T2sDecoder {
             GSV_T2S_HEAD_DIM,
             device,
         );
+        (xy_pos, prefill_mask, cache)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_gpu_batch_step(
+        &self,
+        start_idx: usize,
+        batch_len: usize,
+        max_steps: usize,
+        xy_pos: &mut Tensor<3>,
+        prefill_mask: &Tensor<4, Bool>,
+        cache: &mut KvCache,
+        pe_audio_full: &Tensor<3>,
+        seen_mask: &mut Tensor<2, Bool>,
+        vocab_arange: &Tensor<2, Int>,
+        eos_mask_1024: &Tensor<2, Bool>,
+        cfg: &GptSovitsSamplingConfig,
+        rng: &mut Xoshiro256StarStar,
+        device: &Device,
+    ) -> Tensor<2, Int> {
+        let mut pairs = Vec::with_capacity(batch_len);
+        for offset in 0..batch_len {
+            let idx = start_idx + offset;
+            let mut cur = xy_pos.clone();
+            let mask_arg = if idx == 0 { Some(prefill_mask) } else { None };
+            for (li, layer) in self.layers.iter().enumerate() {
+                cur = layer.forward(cur, li, mask_arg, cache);
+            }
+            let seq_cur = cur.dims()[1];
+            let last_h = cur.narrow(1, seq_cur - 1, 1);
+            let logits = self
+                .ar_predict_layer
+                .forward(last_h)
+                .reshape([1, GSV_T2S_VOCAB]);
+            let mut work =
+                Self::apply_dedup_rep_penalty_gpu(logits, seen_mask, cfg.repetition_penalty);
+            if idx < GSV_MIN_EOS_STEP {
+                work = work.mask_fill(eos_mask_1024.clone(), f32::NEG_INFINITY);
+            }
+            let argmax_tok = work.clone().argmax(1).reshape([1]);
+            let next_tok = sample_logits_topk_topp_gpu(
+                &work,
+                !cfg.greedy,
+                cfg.temperature,
+                cfg.top_k,
+                cfg.top_p,
+                rng,
+                device,
+            );
+            let next_clamped = next_tok.clone().clamp(0, (GSV_T2S_VOCAB - 1) as i64);
+            let hit = vocab_arange
+                .clone()
+                .equal(next_clamped.clone().reshape([1, 1]).expand([1, GSV_T2S_VOCAB]));
+            *seen_mask = seen_mask.clone().mask_fill(hit, true);
+
+            pairs.push(Tensor::cat(vec![next_tok, argmax_tok], 0).reshape([1, 2]));
+            if idx + 1 < max_steps {
+                let emb = self
+                    .ar_audio_embedding
+                    .forward(next_clamped.reshape([1, 1]));
+                *xy_pos = emb + pe_audio_full.clone().narrow(1, idx, 1);
+            }
+        }
+        Tensor::cat(pairs, 0)
+    }
+
+    fn init_gpu_sampling_state(
+        &self,
+        prompt_semantic: &[i64],
+        y_len: usize,
+        max_steps: usize,
+        device: &Device,
+    ) -> (Tensor<3>, Tensor<2, Bool>, Tensor<2, Int>, Tensor<2, Bool>) {
+        let pe_audio_full = self.pe_slice(y_len, max_steps, self.audio_pos_alpha, device);
+        let mut seen_vec = vec![false; GSV_T2S_VOCAB];
+        for &tok in prompt_semantic {
+            if (0..GSV_T2S_VOCAB as i64).contains(&tok) {
+                seen_vec[tok as usize] = true;
+            }
+        }
+        let seen_mask = Tensor::<2, Bool>::from_data(
+            TensorData::new(seen_vec, [1, GSV_T2S_VOCAB]),
+            device,
+        );
+        let vocab_arange =
+            Tensor::<1, Int>::arange(0..GSV_T2S_VOCAB as i64, device).reshape([1, GSV_T2S_VOCAB]);
+        let mut eos_vec = vec![false; GSV_T2S_VOCAB];
+        eos_vec[GSV_EOS_TOKEN as usize] = true;
+        let eos_mask_1024 = Tensor::<2, Bool>::from_data(
+            TensorData::new(eos_vec, [1, GSV_T2S_VOCAB]),
+            device,
+        );
+        (pe_audio_full, seen_mask, vocab_arange, eos_mask_1024)
+    }
+
+    /// Generate 25 Hz semantic codes given concatenated prompt+target phoneme IDs and prompt codes.
+    pub fn generate_semantic(
+        &self,
+        all_phone_ids: &[i64],
+        prompt_semantic: &[i64],
+        cfg: &GptSovitsSamplingConfig,
+        device: &Device,
+        mut trace: Option<&mut GptSovitsStage3Trace>,
+    ) -> Result<T2sOutput> {
+        let y_len = prompt_semantic.len();
+        let max_steps = cfg.max_steps.clamp(1, 1500);
+        let (mut xy_pos, prefill_mask, mut cache) =
+            self.build_prefill_and_state(all_phone_ids, prompt_semantic, max_steps, device);
+
+        if let Some(tr) = trace.as_deref_mut() {
+            tr.xy_prefill_pos = xy_pos
+                .to_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| VoiceError::Safetensors(format!("xy_prefill_pos: {e:?}")))?;
+        }
+
+        // Fast GPU-resident batched path for native WGPU when no Golden trace is requested.
+        if trace.is_none() && !is_cpu_device(device) {
+            let batch_frames = cfg.readback_batch_frames.max(1);
+            let (pe_audio_full, mut seen_mask, vocab_arange, eos_mask_1024) =
+                self.init_gpu_sampling_state(prompt_semantic, y_len, max_steps, device);
+            let mut rng = Xoshiro256StarStar::from_seed(cfg.seed);
+            let mut pred_codes: Vec<i64> = Vec::with_capacity(max_steps.min(256));
+            let mut eos_hit = false;
+            let mut steps_executed = 0usize;
+            let mut lm_readbacks = 0usize;
+            let mut idx = 0usize;
+
+            while idx < max_steps {
+                let batch_len = batch_frames.min(max_steps - idx);
+                let batch_t = self.run_gpu_batch_step(
+                    idx,
+                    batch_len,
+                    max_steps,
+                    &mut xy_pos,
+                    &prefill_mask,
+                    &mut cache,
+                    &pe_audio_full,
+                    &mut seen_mask,
+                    &vocab_arange,
+                    &eos_mask_1024,
+                    cfg,
+                    &mut rng,
+                    device,
+                );
+                let pairs = tensor_data_to_i64_vec(batch_t.to_data())?;
+                lm_readbacks += 1;
+                for offset in 0..batch_len {
+                    let step_idx = idx + offset;
+                    steps_executed += 1;
+                    let next_tok = pairs[offset * 2];
+                    let argmax_tok = pairs[offset * 2 + 1];
+                    if step_idx >= GSV_MIN_EOS_STEP
+                        && (argmax_tok == GSV_EOS_TOKEN || next_tok == GSV_EOS_TOKEN)
+                    {
+                        eos_hit = true;
+                        break;
+                    }
+                    pred_codes.push(next_tok);
+                }
+                idx += batch_len;
+                if eos_hit {
+                    break;
+                }
+            }
+            if pred_codes.is_empty() {
+                pred_codes.push(0);
+            }
+            return Ok(T2sOutput {
+                pred_semantic_codes: pred_codes,
+                eos_hit,
+                steps_executed,
+                lm_readbacks,
+                lm_batch_frames: batch_frames,
+            });
+        }
 
         let mut seen = [false; GSV_T2S_VOCAB];
         for &tok in prompt_semantic {
@@ -491,7 +710,7 @@ impl T2sDecoder {
                 .reshape([GSV_T2S_VOCAB])
                 .to_data()
                 .try_to_vec::<f32>()
-                .map_err(|e| crate::error::VoiceError::Safetensors(format!("t2s logits: {e:?}")))?;
+                .map_err(|e| VoiceError::Safetensors(format!("t2s logits: {e:?}")))?;
 
             if idx < 3 {
                 if let Some(tr) = trace.as_deref_mut() {
@@ -542,6 +761,195 @@ impl T2sDecoder {
             pred_semantic_codes: pred_codes,
             eos_hit,
             steps_executed,
+            lm_readbacks: steps_executed,
+            lm_batch_frames: 1,
+        })
+    }
+
+    /// Async WebGPU-safe semantic generation with batched `into_data_async().await` readbacks,
+    /// progress callbacks, and cooperative cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_semantic_with_callbacks_async<FProg, FCancel, Fut>(
+        &self,
+        all_phone_ids: &[i64],
+        prompt_semantic: &[i64],
+        cfg: &GptSovitsSamplingConfig,
+        device: &Device,
+        mut on_progress: FProg,
+        mut check_cancel: FCancel,
+    ) -> Result<T2sOutput>
+    where
+        FProg: FnMut(T2sProgress),
+        FCancel: FnMut() -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        check_cancel().await?;
+        let y_len = prompt_semantic.len();
+        let max_steps = cfg.max_steps.clamp(1, 1500);
+        let batch_frames = cfg.readback_batch_frames.max(1);
+        let (mut xy_pos, prefill_mask, mut cache) =
+            self.build_prefill_and_state(all_phone_ids, prompt_semantic, max_steps, device);
+
+        let mut rng = Xoshiro256StarStar::from_seed(cfg.seed);
+        let mut pred_codes: Vec<i64> = Vec::with_capacity(max_steps.min(256));
+        let mut eos_hit = false;
+        let mut steps_executed = 0usize;
+        let mut lm_readbacks = 0usize;
+
+        on_progress(T2sProgress {
+            frames_generated: 0,
+            max_frames: max_steps,
+            batch_frames,
+            lm_readbacks: 0,
+            eos_hit: false,
+        });
+
+        if !is_cpu_device(device) {
+            let (pe_audio_full, mut seen_mask, vocab_arange, eos_mask_1024) =
+                self.init_gpu_sampling_state(prompt_semantic, y_len, max_steps, device);
+            let mut idx = 0usize;
+            while idx < max_steps {
+                check_cancel().await?;
+                let batch_len = batch_frames.min(max_steps - idx);
+                let batch_t = self.run_gpu_batch_step(
+                    idx,
+                    batch_len,
+                    max_steps,
+                    &mut xy_pos,
+                    &prefill_mask,
+                    &mut cache,
+                    &pe_audio_full,
+                    &mut seen_mask,
+                    &vocab_arange,
+                    &eos_mask_1024,
+                    cfg,
+                    &mut rng,
+                    device,
+                );
+                let raw_data = batch_t
+                    .into_data_async()
+                    .await
+                    .map_err(|e| VoiceError::Safetensors(format!("t2s batch async: {e:?}")))?;
+                let pairs = tensor_data_to_i64_vec(raw_data)?;
+                lm_readbacks += 1;
+                for offset in 0..batch_len {
+                    let step_idx = idx + offset;
+                    steps_executed += 1;
+                    let next_tok = pairs[offset * 2];
+                    let argmax_tok = pairs[offset * 2 + 1];
+                    if step_idx >= GSV_MIN_EOS_STEP
+                        && (argmax_tok == GSV_EOS_TOKEN || next_tok == GSV_EOS_TOKEN)
+                    {
+                        eos_hit = true;
+                        break;
+                    }
+                    pred_codes.push(next_tok);
+                }
+                idx += batch_len;
+                on_progress(T2sProgress {
+                    frames_generated: pred_codes.len(),
+                    max_frames: max_steps,
+                    batch_frames,
+                    lm_readbacks,
+                    eos_hit,
+                });
+                if eos_hit {
+                    break;
+                }
+            }
+            if pred_codes.is_empty() {
+                pred_codes.push(0);
+            }
+            return Ok(T2sOutput {
+                pred_semantic_codes: pred_codes,
+                eos_hit,
+                steps_executed,
+                lm_readbacks,
+                lm_batch_frames: batch_frames,
+            });
+        }
+
+        // CPU `burn-flex` path (async wrapper keeps wasm32 single-threaded event loop responsive).
+        let mut seen = [false; GSV_T2S_VOCAB];
+        for &tok in prompt_semantic {
+            if (0..GSV_T2S_VOCAB as i64).contains(&tok) {
+                seen[tok as usize] = true;
+            }
+        }
+        for idx in 0..max_steps {
+            if idx.is_multiple_of(batch_frames) {
+                check_cancel().await?;
+            }
+            steps_executed += 1;
+            let mut cur = xy_pos;
+            let mask_arg = if idx == 0 { Some(&prefill_mask) } else { None };
+            for (li, layer) in self.layers.iter().enumerate() {
+                cur = layer.forward(cur, li, mask_arg, &mut cache);
+            }
+            let seq_cur = cur.dims()[1];
+            let last_h = cur.narrow(1, seq_cur - 1, 1);
+            let logits_raw = self
+                .ar_predict_layer
+                .forward(last_h)
+                .reshape([GSV_T2S_VOCAB])
+                .into_data_async()
+                .await
+                .map_err(|e| VoiceError::Safetensors(format!("t2s logits async: {e:?}")))?
+                .try_to_vec::<f32>()
+                .map_err(|e| VoiceError::Safetensors(format!("t2s logits vec: {e:?}")))?;
+            lm_readbacks += 1;
+
+            let active_len = if idx < GSV_MIN_EOS_STEP {
+                GSV_T2S_VOCAB - 1
+            } else {
+                GSV_T2S_VOCAB
+            };
+            let mut work = logits_raw[..active_len].to_vec();
+            apply_dedup_repetition_penalty(&mut work, &seen, cfg.repetition_penalty);
+            let argmax_tok = argmax(&work) as i64;
+            let next_tok = sample_t2s_token(&work, cfg, &mut rng) as i64;
+            if idx >= GSV_MIN_EOS_STEP && (argmax_tok == GSV_EOS_TOKEN || next_tok == GSV_EOS_TOKEN)
+            {
+                eos_hit = true;
+                on_progress(T2sProgress {
+                    frames_generated: pred_codes.len(),
+                    max_frames: max_steps,
+                    batch_frames: 1,
+                    lm_readbacks,
+                    eos_hit: true,
+                });
+                break;
+            }
+            pred_codes.push(next_tok);
+            if (0..GSV_T2S_VOCAB as i64).contains(&next_tok) {
+                seen[next_tok as usize] = true;
+            }
+            if (idx + 1).is_multiple_of(batch_frames) || idx + 1 == max_steps {
+                on_progress(T2sProgress {
+                    frames_generated: pred_codes.len(),
+                    max_frames: max_steps,
+                    batch_frames: 1,
+                    lm_readbacks,
+                    eos_hit: false,
+                });
+            }
+            if idx + 1 >= max_steps {
+                break;
+            }
+            let tok_t = int_tensor_2d(&[next_tok], [1, 1], device);
+            let emb = self.ar_audio_embedding.forward(tok_t);
+            xy_pos = emb + self.pe_slice(y_len + idx, 1, self.audio_pos_alpha, device);
+        }
+
+        if pred_codes.is_empty() {
+            pred_codes.push(0);
+        }
+        Ok(T2sOutput {
+            pred_semantic_codes: pred_codes,
+            eos_hit,
+            steps_executed,
+            lm_readbacks,
+            lm_batch_frames: 1,
         })
     }
 }

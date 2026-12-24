@@ -85,6 +85,64 @@ pub fn read_wav_mono_24k_from_bytes(
     read_wav_mono_24k_from_reader(reader, trim_silence, rms_thresh, pad_ms)
 }
 
+/// Load a WAV file as mono `f32` preserving its native header sample rate (no resampling).
+pub fn read_wav_mono_native(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let mut reader = WavReader::open(path)
+        .map_err(|e| VoiceError::Audio(format!("failed to open {}: {e}", path.display())))?;
+    let spec = reader.spec();
+    if spec.channels == 0 {
+        return Err(VoiceError::Audio("WAV has 0 channels".to_string()));
+    }
+    if spec.sample_rate == 0 {
+        return Err(VoiceError::Audio("WAV has 0 Hz sample rate".to_string()));
+    }
+    let interleaved: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .map(|s| s.map_err(|e| VoiceError::Audio(e.to_string())))
+            .collect::<Result<Vec<_>>>()?,
+        (SampleFormat::Int, bits) if bits <= 8 => reader
+            .samples::<i8>()
+            .map(|s| {
+                s.map(|v| v as f32 / 128.0)
+                    .map_err(|e| VoiceError::Audio(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        (SampleFormat::Int, bits) if bits <= 16 => reader
+            .samples::<i16>()
+            .map(|s| {
+                s.map(|v| v as f32 / 32768.0)
+                    .map_err(|e| VoiceError::Audio(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        (SampleFormat::Int, bits) if bits <= 32 => {
+            let scale = (1u64 << (bits - 1)) as f64;
+            reader
+                .samples::<i32>()
+                .map(|s| {
+                    s.map(|v| (v as f64 / scale) as f32)
+                        .map_err(|e| VoiceError::Audio(e.to_string()))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        (fmt, bits) => {
+            return Err(VoiceError::Audio(format!(
+                "unsupported WAV format {fmt:?} ({bits} bits)"
+            )));
+        }
+    };
+    let ch = spec.channels as usize;
+    let mono = if ch == 1 {
+        interleaved
+    } else {
+        interleaved
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().copied().sum::<f32>() / ch as f32)
+            .collect()
+    };
+    Ok((mono, spec.sample_rate))
+}
+
 /// Load a WAV file and prepare `GPT-SoVITS v2ProPlus` reference streams (32 kHz, 16 kHz, 16 kHz + 9,600 zeros).
 pub fn read_wav_gsv_reference(
     path: &Path,

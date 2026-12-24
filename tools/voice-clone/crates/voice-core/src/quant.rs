@@ -145,21 +145,37 @@ impl PrecisionPolicy {
     /// Returns true if `name` is a sensitive layer kept at `Q8` inside `Q4` packages.
     pub fn is_q4_sensitive_layer(name: &str) -> bool {
         // GPT-SoVITS v2ProPlus explicit mixed-precision policy (checked before generic rules).
-        if name.starts_with("t2s.")
-            || name.starts_with("sovits.")
-            || name.starts_with("cnhubert.")
-            || name.starts_with("sv.")
-        {
-            return name == "t2s.ar_predict_layer.weight"
-                || (name.starts_with("t2s.h.layers.")
-                    && name.contains(".self_attn.")
-                    && name.contains("weight"))
-                || name.starts_with("sovits.sv_emb.")
-                || name.starts_with("sovits.ge_to512.")
-                || name.starts_with("sovits.ref_enc.")
+        // 1D tensors and small tensors (numel < SMALL_TENSOR_F32_THRESHOLD) stay F32.
+        if name.starts_with("cnhubert.") {
+            return name.starts_with("cnhubert.feature_extractor.")
+                || name.starts_with("cnhubert.feature_projection.")
                 || (name.starts_with("cnhubert.encoder.layers.")
                     && name.contains(".attention.")
                     && name.ends_with(".weight"));
+        }
+        if name.starts_with("sv.") {
+            return name.starts_with("sv.layer1.")
+                || name.starts_with("sv.fuse34.")
+                || name.contains(".fuse_models.");
+        }
+        if name.starts_with("t2s.") {
+            return name == "t2s.ar_predict_layer.weight"
+                || name.starts_with("t2s.ar_text_embedding.")
+                || name.starts_with("t2s.ar_audio_embedding.")
+                || (name.starts_with("t2s.h.layers.")
+                    && name.contains(".self_attn.")
+                    && name.contains("weight"));
+        }
+        if name.starts_with("sovits.") {
+            if name.starts_with("sovits.sv_emb.weight.part")
+                || (name.starts_with("sovits.flow.flows.") && name.ends_with(".enc.cond_layer.weight"))
+                || name.starts_with("sovits.dec.resblocks.0.")
+                || name.starts_with("sovits.dec.resblocks.1.")
+                || name.starts_with("sovits.dec.resblocks.2.")
+            {
+                return false;
+            }
+            return true;
         }
         // Qwen3-TTS explicit mixed-precision policy (checked before generic `.self_attn.`).
         if name.starts_with("speaker_encoder.") {
@@ -347,6 +363,21 @@ impl PrecisionPolicy {
                     ),
                     format!(
                         "Bulk Qwen3 layers quantized to group-{group_size} Affine-MSE Q4 (f16 scale + f16 min + unsigned 0..=15 packed nibbles): talker.model.text_embedding (host-sharded in 2,048-row parts), talker.model.layers.*.mlp.{{gate_proj,up_proj,down_proj}}, talker.model.layers.*.self_attn.{{q_proj,o_proj}}, talker.code_predictor.model.layers.*.mlp.{{gate_proj,up_proj,down_proj}}, plus shared 12Hz codec bulk layers (encoder_transformer MLPs, encoder.encoder.layers.12, decoder.upsample.*.1.pwconv*, decoder.decoder.1.block.1)."
+                    ),
+                ];
+            }
+        } else if package_kind == "gpt-sovits-v2proplus" {
+            doc.host_embedding_rows_per_part = 0;
+            if target_dtype == WeightFormat::Q4 {
+                doc.rules = vec![
+                    format!(
+                        "1D tensors and small tensors (numel < {SMALL_TENSOR_F32_THRESHOLD}) kept in F32 (norms, biases, t2s.bert_proj.bias, positional alphas, PReLU)."
+                    ),
+                    format!(
+                        "Sensitive GPT-SoVITS v2ProPlus layers kept in group-{group_size} Q8: cnhubert.feature_extractor.*, cnhubert.feature_projection.*, cnhubert.encoder.layers.*.attention.*.weight, sv.layer1.*, sv.fuse34.*, sv.*.fuse_models.*, t2s.ar_predict_layer.weight, t2s.ar_text_embedding.*, t2s.ar_audio_embedding.*, t2s.h.layers.*.self_attn.*weight*, and all sovits.* except bulk sv_emb/flow cond_layer/low-rate dec.resblocks.0..2 (preserving ssl_proj, RVQ codebook, ref_enc, ge_to512, enc_p/MRTE, flow WaveNet layers, dec.conv_pre/cond/ups.0..4/resblocks.3..14/conv_post at Q8)."
+                    ),
+                    format!(
+                        "Bulk layers quantized to group-{group_size} Affine-MSE Q4 (f16 scale + f16 min + unsigned 0..=15 packed nibbles): cnhubert.encoder.layers.*.feed_forward.*, cnhubert.encoder.pos_conv_embed.conv.weight, sv.layer2.*, sv.layer3.*, sv.layer3_ds.weight.part{{0..3}}, sv.layer4.*, t2s.h.layers.*.{{linear1,linear2}}.weight, sovits.sv_emb.weight.part{{0..3}}, sovits.flow.flows.*.enc.cond_layer.weight, and sovits.dec.resblocks.{{0..2}}.*."
                     ),
                 ];
             }
