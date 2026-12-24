@@ -144,6 +144,23 @@ pub struct PrecisionPolicy;
 impl PrecisionPolicy {
     /// Returns true if `name` is a sensitive layer kept at `Q8` inside `Q4` packages.
     pub fn is_q4_sensitive_layer(name: &str) -> bool {
+        // GPT-SoVITS v2ProPlus explicit mixed-precision policy (checked before generic rules).
+        if name.starts_with("t2s.")
+            || name.starts_with("sovits.")
+            || name.starts_with("cnhubert.")
+            || name.starts_with("sv.")
+        {
+            return name == "t2s.ar_predict_layer.weight"
+                || (name.starts_with("t2s.h.layers.")
+                    && name.contains(".self_attn.")
+                    && name.contains("weight"))
+                || name.starts_with("sovits.sv_emb.")
+                || name.starts_with("sovits.ge_to512.")
+                || name.starts_with("sovits.ref_enc.")
+                || (name.starts_with("cnhubert.encoder.layers.")
+                    && name.contains(".attention.")
+                    && name.ends_with(".weight"));
+        }
         // Qwen3-TTS explicit mixed-precision policy (checked before generic `.self_attn.`).
         if name.starts_with("speaker_encoder.") {
             return name.ends_with(".weight");

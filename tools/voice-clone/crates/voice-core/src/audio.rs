@@ -12,6 +12,24 @@ pub const SAMPLE_RATE: u32 = 24_000;
 /// Shared 12Hz codec hop length (samples per 12.5 Hz frame).
 pub const HOP_LENGTH: usize = 1_920;
 
+/// Native output sample rate for `GPT-SoVITS v2ProPlus` (Hz).
+pub const GSV_SAMPLE_RATE_32K: u32 = 32_000;
+
+/// SSL / Speaker-Encoder sample rate for `GPT-SoVITS v2ProPlus` (Hz).
+pub const GSV_SSL_SAMPLE_RATE_16K: u32 = 16_000;
+
+/// Trailing zero-padding appended to 16 kHz audio fed to `CN-HuBERT` (`0.3 s` at `32 kHz` = `9,600` samples, matching `TTS.py`).
+pub const GSV_HUBERT_ZERO_PAD_SAMPLES: usize = 9_600;
+
+/// Resampled reference audio bundle for `GPT-SoVITS v2ProPlus`.
+#[derive(Debug, Clone)]
+pub struct GsvReferenceAudio {
+    pub wav_32k: Vec<f32>,
+    pub wav_16k: Vec<f32>,
+    pub wav_16k_padded: Vec<f32>,
+    pub trim_info: TrimInfo,
+}
+
 /// Objective health and level metrics for a mono waveform.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioMetrics {
@@ -65,6 +83,158 @@ pub fn read_wav_mono_24k_from_bytes(
     let reader = WavReader::new(std::io::Cursor::new(wav_bytes))
         .map_err(|e| VoiceError::Audio(format!("failed to decode WAV bytes: {e}")))?;
     read_wav_mono_24k_from_reader(reader, trim_silence, rms_thresh, pad_ms)
+}
+
+/// Load a WAV file and prepare `GPT-SoVITS v2ProPlus` reference streams (32 kHz, 16 kHz, 16 kHz + 9,600 zeros).
+pub fn read_wav_gsv_reference(
+    path: &Path,
+    trim_silence: bool,
+    rms_thresh: f32,
+    pad_ms: usize,
+) -> Result<GsvReferenceAudio> {
+    let reader = WavReader::open(path)
+        .map_err(|e| VoiceError::Audio(format!("failed to open {}: {e}", path.display())))?;
+    read_wav_gsv_reference_from_reader(reader, trim_silence, rms_thresh, pad_ms)
+}
+
+/// Decode in-memory WAV bytes and prepare `GPT-SoVITS v2ProPlus` reference streams.
+pub fn read_wav_gsv_reference_from_bytes(
+    wav_bytes: &[u8],
+    trim_silence: bool,
+    rms_thresh: f32,
+    pad_ms: usize,
+) -> Result<GsvReferenceAudio> {
+    let reader = WavReader::new(std::io::Cursor::new(wav_bytes))
+        .map_err(|e| VoiceError::Audio(format!("failed to decode WAV bytes: {e}")))?;
+    read_wav_gsv_reference_from_reader(reader, trim_silence, rms_thresh, pad_ms)
+}
+
+fn read_wav_gsv_reference_from_reader<R: std::io::Read>(
+    mut reader: WavReader<R>,
+    trim_silence: bool,
+    rms_thresh: f32,
+    pad_ms: usize,
+) -> Result<GsvReferenceAudio> {
+    let spec = reader.spec();
+    if spec.channels == 0 {
+        return Err(VoiceError::Audio("WAV has 0 channels".to_string()));
+    }
+    if spec.sample_rate == 0 {
+        return Err(VoiceError::Audio("WAV has 0 Hz sample rate".to_string()));
+    }
+
+    let interleaved: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .map(|s| s.map_err(|e| VoiceError::Audio(e.to_string())))
+            .collect::<Result<Vec<_>>>()?,
+        (SampleFormat::Int, bits) if bits <= 8 => reader
+            .samples::<i8>()
+            .map(|s| s.map(|v| v as f32 / 128.0).map_err(|e| VoiceError::Audio(e.to_string())))
+            .collect::<Result<Vec<_>>>()?,
+        (SampleFormat::Int, bits) if bits <= 16 => reader
+            .samples::<i16>()
+            .map(|s| {
+                s.map(|v| v as f32 / 32768.0)
+                    .map_err(|e| VoiceError::Audio(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        (SampleFormat::Int, bits) if bits <= 32 => {
+            let scale = (1u64 << (bits - 1)) as f64;
+            reader
+                .samples::<i32>()
+                .map(|s| {
+                    s.map(|v| (v as f64 / scale) as f32)
+                        .map_err(|e| VoiceError::Audio(e.to_string()))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        (fmt, bits) => {
+            return Err(VoiceError::Audio(format!(
+                "unsupported WAV format {fmt:?} ({bits} bits)"
+            )));
+        }
+    };
+
+    let ch = spec.channels as usize;
+    let mut mono = if ch == 1 {
+        interleaved
+    } else {
+        interleaved
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().copied().sum::<f32>() / ch as f32)
+            .collect()
+    };
+
+    let sr = spec.sample_rate;
+    let raw_duration_s = mono.len() as f64 / sr as f64;
+    let mut trimmed = false;
+    let mut start_s = 0.0;
+    let mut end_s = raw_duration_s;
+
+    // Match `prepare_reference_waveforms`: trim silence at source sample rate before resampling.
+    if trim_silence && mono.len() > (sr as usize / 5) {
+        let win = ((sr as usize * 20) / 1000).max(1);
+        let n_frames = mono.len() / win;
+        if n_frames > 0 {
+            let mut first_active = None;
+            let mut last_active = 0usize;
+            for i in 0..n_frames {
+                let slice = &mono[i * win..(i + 1) * win];
+                let rms = (slice.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+                    / win as f64)
+                    .sqrt();
+                if rms > rms_thresh as f64 {
+                    if first_active.is_none() {
+                        first_active = Some(i);
+                    }
+                    last_active = i;
+                }
+            }
+            if let Some(first) = first_active {
+                let pad = (sr as usize * pad_ms) / 1000;
+                let s0 = (first * win).saturating_sub(pad);
+                let s1 = ((last_active + 1) * win + pad).min(mono.len());
+                mono = mono[s0..s1].to_vec();
+                trimmed = true;
+                start_s = round_digits(s0 as f64 / sr as f64, 4);
+                end_s = round_digits(s1 as f64 / sr as f64, 4);
+            }
+        }
+    }
+
+    let mut wav_32k = resample_windowed_sinc(&mono, sr, GSV_SAMPLE_RATE_32K);
+    let max_abs = wav_32k
+        .iter()
+        .fold(0.0f32, |acc, &v| if v.abs() > acc { v.abs() } else { acc });
+    if max_abs > 1.0 {
+        let denom = max_abs.min(2.0);
+        for v in &mut wav_32k {
+            *v /= denom;
+        }
+    }
+    let wav_16k = resample_windowed_sinc(&wav_32k, GSV_SAMPLE_RATE_32K, GSV_SSL_SAMPLE_RATE_16K);
+    let mut wav_16k_padded = Vec::with_capacity(wav_16k.len() + GSV_HUBERT_ZERO_PAD_SAMPLES);
+    wav_16k_padded.extend_from_slice(&wav_16k);
+    wav_16k_padded.resize(wav_16k.len() + GSV_HUBERT_ZERO_PAD_SAMPLES, 0.0f32);
+
+    let final_duration_s = round_digits(wav_32k.len() as f64 / GSV_SAMPLE_RATE_32K as f64, 4);
+    let trim_info = TrimInfo {
+        source_sample_rate: sr,
+        source_channels: spec.channels,
+        raw_duration_s: round_digits(raw_duration_s, 4),
+        final_duration_s,
+        num_samples_24k: wav_32k.len(),
+        trimmed,
+        start_s,
+        end_s,
+    };
+    Ok(GsvReferenceAudio {
+        wav_32k,
+        wav_16k,
+        wav_16k_padded,
+        trim_info,
+    })
 }
 
 fn read_wav_mono_24k_from_reader<R: std::io::Read>(

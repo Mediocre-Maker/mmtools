@@ -227,6 +227,12 @@ pub trait WeightSource {
         expected: [usize; 3],
         device: &Device,
     ) -> Result<Tensor<3>>;
+    fn tensor_4d(
+        &mut self,
+        name: &str,
+        expected: [usize; 4],
+        device: &Device,
+    ) -> Result<Tensor<4>>;
     fn host_f32_vec(&mut self, name: &str, expected_shape: &[usize]) -> Result<Vec<f32>>;
     fn quant_embedding(
         &mut self,
@@ -343,6 +349,26 @@ impl WeightSource for StWeightSource<'_> {
         Ok(Tensor::from_data(TensorData::new(vals, expected), device))
     }
 
+    fn tensor_4d(
+        &mut self,
+        name: &str,
+        expected: [usize; 4],
+        device: &Device,
+    ) -> Result<Tensor<4>> {
+        let (vals, shape) = self.read_f32(name)?;
+        if shape != expected {
+            return Err(VoiceError::ShapeMismatch {
+                name: name.to_string(),
+                expected: expected.to_vec(),
+                actual: shape,
+            });
+        }
+        self.max_buf_seen = self
+            .max_buf_seen
+            .max(expected[0] * expected[1] * expected[2] * expected[3] * 4);
+        Ok(Tensor::from_data(TensorData::new(vals, expected), device))
+    }
+
     fn host_f32_vec(&mut self, name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {
         let (vals, shape) = self.read_f32(name)?;
         if shape != expected_shape {
@@ -401,6 +427,7 @@ pub struct PackageTensorAccumulator {
     tensors_1d: HashMap<String, Tensor<1>>,
     tensors_2d: HashMap<String, Tensor<2>>,
     tensors_3d: HashMap<String, Tensor<3>>,
+    tensors_4d: HashMap<String, Tensor<4>>,
     host_floats: HashMap<String, Vec<f32>>,
     embedding_parts: HashMap<String, Vec<QuantEmbeddingPart>>,
     embedding_meta: HashMap<String, (usize, usize)>,
@@ -437,6 +464,7 @@ impl PackageTensorAccumulator {
             tensors_1d: HashMap::new(),
             tensors_2d: HashMap::new(),
             tensors_3d: HashMap::new(),
+            tensors_4d: HashMap::new(),
             host_floats: HashMap::new(),
             embedding_parts: HashMap::new(),
             embedding_meta: HashMap::new(),
@@ -557,6 +585,13 @@ impl PackageTensorAccumulator {
                                 &self.device,
                             );
                             self.tensors_3d.insert(entry.name, t);
+                        }
+                        &[d0, d1, d2, d3] => {
+                            let t = Tensor::from_data(
+                                TensorData::new(vals, [d0, d1, d2, d3]),
+                                &self.device,
+                            );
+                            self.tensors_4d.insert(entry.name, t);
                         }
                         other => {
                             return Err(VoiceError::InvalidConfig(format!(
@@ -683,6 +718,26 @@ impl WeightSource for PackageTensorAccumulator {
     ) -> Result<Tensor<3>> {
         let t = self
             .tensors_3d
+            .remove(name)
+            .ok_or_else(|| VoiceError::MissingTensor(name.to_string()))?;
+        if t.dims() != expected {
+            return Err(VoiceError::ShapeMismatch {
+                name: name.to_string(),
+                expected: expected.to_vec(),
+                actual: t.dims().to_vec(),
+            });
+        }
+        Ok(t)
+    }
+
+    fn tensor_4d(
+        &mut self,
+        name: &str,
+        expected: [usize; 4],
+        _device: &Device,
+    ) -> Result<Tensor<4>> {
+        let t = self
+            .tensors_4d
             .remove(name)
             .ok_or_else(|| VoiceError::MissingTensor(name.to_string()))?;
         if t.dims() != expected {
@@ -1971,6 +2026,148 @@ pub fn export_chunked_bundle(
         codec_max_shard_bytes: codec_manifest.max_shard_bytes,
         codec_max_tensor_buffer_bytes: codec_manifest.max_tensor_buffer_bytes,
         shared_codec_12hz: shared_identity,
+    })
+}
+
+/// Export summary returned by [`export_gptsovits_chunked_package`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportedGptSovitsSummary {
+    pub out_dir: String,
+    pub manifest_path: String,
+    pub package_kind: String,
+    pub dtype: String,
+    pub group_size: usize,
+    pub shard_target_bytes: usize,
+    pub shard_count: usize,
+    pub total_tensors: usize,
+    pub total_elements: usize,
+    pub total_shard_bytes: u64,
+    pub min_shard_bytes: u64,
+    pub max_shard_bytes: u64,
+    pub max_tensor_buffer_bytes: usize,
+}
+
+fn is_gptsovits_linear_weight_name(name: &str) -> bool {
+    name == "cnhubert.feature_projection.projection.weight"
+        || (name.starts_with("cnhubert.encoder.layers.")
+            && (name.ends_with(".q_proj.weight")
+                || name.ends_with(".k_proj.weight")
+                || name.ends_with(".v_proj.weight")
+                || name.ends_with(".out_proj.weight")
+                || name.ends_with(".intermediate_dense.weight")
+                || name.ends_with(".output_dense.weight")))
+        || (name.starts_with("t2s.h.layers.")
+            && (name.ends_with(".self_attn.in_proj_weight")
+                || name.ends_with(".self_attn.out_proj.weight")
+                || name.ends_with(".linear1.weight")
+                || name.ends_with(".linear2.weight")))
+        || name == "t2s.ar_predict_layer.weight"
+        || (name.starts_with("sovits.ref_enc.spectral.") && name.ends_with(".fc.weight"))
+        || (name.starts_with("sovits.ref_enc.slf_attn.") && name.ends_with(".weight"))
+        || name == "sovits.ref_enc.fc.fc.weight"
+        || name.starts_with("sovits.sv_emb.weight.part")
+        || name == "sovits.ge_to512.weight"
+}
+
+/// Export a folded 4-file `GPT-SoVITS v2ProPlus` `.safetensors` directory into a single
+/// versioned content-addressed chunked package (`16-32 MiB` shards, zero Python/pickle).
+pub fn export_gptsovits_chunked_package(
+    model_dir: &Path,
+    out_dir: &Path,
+    dtype: WeightFormat,
+    group_size: usize,
+    shard_target_bytes: usize,
+) -> Result<ExportedGptSovitsSummary> {
+    if !(SHARD_MIN_BYTES..=SHARD_MAX_BYTES).contains(&shard_target_bytes) {
+        return Err(VoiceError::InvalidArgument(format!(
+            "shard target bytes {shard_target_bytes} must be within [{SHARD_MIN_BYTES}, {SHARD_MAX_BYTES}]"
+        )));
+    }
+    let effective_group = if dtype.uses_groups() {
+        if group_size == 0 {
+            DEFAULT_QUANT_GROUP_SIZE
+        } else {
+            group_size
+        }
+    } else {
+        0
+    };
+
+    let files = [
+        ("cnhubert.safetensors", "cnhubert."),
+        ("eres2netv2.safetensors", "sv."),
+        ("t2s_s1v3.safetensors", "t2s."),
+        ("sovits_v2proplus.safetensors", "sovits."),
+    ];
+    let mut entries = Vec::new();
+    for (fname, prefix) in files {
+        let bytes = read_file_bytes(&model_dir.join(fname))?;
+        let st = SafeTensors::deserialize(&bytes)
+            .map_err(|e| VoiceError::Safetensors(format!("{fname}: {e}")))?;
+        let mut names: Vec<String> = st.names().into_iter().map(|s| s.to_string()).collect();
+        names.sort();
+        for name in names {
+            let view = st
+                .tensor(&name)
+                .map_err(|e| VoiceError::Safetensors(format!("{fname}:{name}: {e}")))?;
+            let shape = view.shape().to_vec();
+            let full_name = format!("{prefix}{name}");
+            let vals = decode_safetensors_slice_to_f32(view.dtype(), view.data(), &full_name)?;
+            let numel = vals.len();
+            let fmt = PrecisionPolicy::select_tensor_format(dtype, &full_name, &shape);
+            let g = if fmt.uses_groups() {
+                effective_group
+            } else {
+                0
+            };
+            let role = if shape.len() == 2 && is_gptsovits_linear_weight_name(&full_name) {
+                TensorRole::DeviceLinearTransposed
+            } else {
+                TensorRole::DeviceFloat
+            };
+            let data = encode_tensor(&vals, fmt, g)?;
+            entries.push(PendingEntry {
+                name: full_name,
+                role,
+                format: fmt,
+                group_size: g,
+                shape,
+                numel,
+                runtime_buffer_bytes: numel * 4,
+                data,
+            });
+        }
+        drop(st);
+        drop(bytes);
+    }
+
+    let (manifest, manifest_path) = write_package_dir(
+        out_dir,
+        "gpt-sovits-v2proplus",
+        "lj1995/GPT-SoVITS-v2ProPlus",
+        dtype,
+        effective_group,
+        shard_target_bytes,
+        true,
+        None,
+        entries,
+    )?;
+    copy_if_exists(&model_dir.join("config.json"), &out_dir.join("config.json"))?;
+
+    Ok(ExportedGptSovitsSummary {
+        out_dir: out_dir.display().to_string(),
+        manifest_path: manifest_path.display().to_string(),
+        package_kind: manifest.package_kind,
+        dtype: manifest.dtype,
+        group_size: manifest.group_size,
+        shard_target_bytes: manifest.shard_target_bytes,
+        shard_count: manifest.shards.len(),
+        total_tensors: manifest.total_tensors,
+        total_elements: manifest.total_elements,
+        total_shard_bytes: manifest.total_shard_bytes,
+        min_shard_bytes: manifest.min_shard_bytes,
+        max_shard_bytes: manifest.max_shard_bytes,
+        max_tensor_buffer_bytes: manifest.max_tensor_buffer_bytes,
     })
 }
 

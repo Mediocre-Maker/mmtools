@@ -4,6 +4,12 @@ use serde::Serialize;
 use voice_core::backend::{device_summary, resolve_device, BackendChoice};
 use voice_core::codec_12hz::{Codec12Hz, CODEC_NUM_QUANTIZERS};
 use voice_core::error::{Result, VoiceError};
+use voice_core::gpt_sovits::{gsv_preprocess_text, gsv_zero_bert_shape, GptSovitsModel};
+use voice_core::gsv_sovits::GptSovitsStage4Trace;
+use voice_core::gsv_sv::{
+    compute_kaldi_fbank_80, compute_linear_spectrogram_32k, slice_spec_704,
+};
+use voice_core::gsv_t2s::{GptSovitsSamplingConfig, GptSovitsStage3Trace};
 use voice_core::m5_tts::{M5Tts, Stage3Trace, M5_AUDIO_NUM_CODEBOOKS, M5_AUDIO_VOCAB_SIZE};
 use voice_core::qwen3_tts::{
     compute_icl_cut_samples, resolve_qwen3_language, Qwen3CloneMode, Qwen3SamplingConfig,
@@ -1074,6 +1080,477 @@ pub fn run_verify_golden_qwen3(
     let all_passed = reports.iter().all(|c| c.passed);
     Ok(Qwen3GoldenReport {
         model: "qwen3-tts-0.6b".to_string(),
+        backend: backend_str,
+        strict,
+        fixtures_dir: fixtures_dir.display().to_string(),
+        passed: all_passed,
+        cases: reports,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GptSovitsCaseGoldenReport {
+    pub case_id: String,
+    pub ref_lang: String,
+    pub target_lang: String,
+    pub stage1_prompt_phone_ids: TokenMetrics,
+    pub stage1_target_phone_ids: TokenMetrics,
+    pub stage1_all_phone_ids: TokenMetrics,
+    pub stage1_zero_bert_shape: [usize; 2],
+    pub stage1_zero_bert_all_zero: bool,
+    pub stage2_cnhubert_ssl_last_hidden: FloatMetrics,
+    pub stage2_ssl_proj_out: FloatMetrics,
+    pub stage2_prompt_semantic_codes: TokenMetrics,
+    pub stage2_kaldi_fbank_80: FloatMetrics,
+    pub stage2_sv_embedding: FloatMetrics,
+    pub stage2_ref_linear_spec: FloatMetrics,
+    pub stage2_ref_linear_spec_704: FloatMetrics,
+    pub stage3_xy_prefill_pos: FloatMetrics,
+    pub stage3_step0_raw_logits: FloatMetrics,
+    pub stage3_step0_penalized_logits: FloatMetrics,
+    pub stage3_step0_argmax_ref: i64,
+    pub stage3_step0_argmax_got: i64,
+    pub stage3_step0_argmax_match: bool,
+    pub stage3_step1_raw_logits: Option<FloatMetrics>,
+    pub stage3_step1_penalized_logits: Option<FloatMetrics>,
+    pub stage3_step2_raw_logits: Option<FloatMetrics>,
+    pub stage3_step2_penalized_logits: Option<FloatMetrics>,
+    pub stage3_ref_gen_tokens: usize,
+    pub stage3_got_gen_tokens: usize,
+    pub stage3_ref_eos_hit: bool,
+    pub stage3_got_eos_hit: bool,
+    pub stage3_pred_semantic_codes: TokenMetrics,
+    pub stage4_ge: FloatMetrics,
+    pub stage4_ge512: FloatMetrics,
+    pub stage4_vq_decoded_50hz: FloatMetrics,
+    pub stage4_enc_p_m_p: FloatMetrics,
+    pub stage4_enc_p_logs_p: FloatMetrics,
+    pub stage4_flow_z_det: FloatMetrics,
+    pub stage4_waveform_exact_len: bool,
+    pub stage4_waveform_32k_det: FloatMetrics,
+    pub stage4_wav_clipping_samples: usize,
+    pub stage4_wav_non_finite: usize,
+    pub failed_gates: Vec<String>,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GptSovitsGoldenReport {
+    pub model: String,
+    pub backend: String,
+    pub strict: bool,
+    pub fixtures_dir: String,
+    pub passed: bool,
+    pub cases: Vec<GptSovitsCaseGoldenReport>,
+}
+
+pub fn run_verify_golden_gptsovits(
+    model_dir: &Path,
+    fixtures_dir: &Path,
+    backend: BackendChoice,
+    lang_filter: &str,
+    strict: bool,
+) -> Result<GptSovitsGoldenReport> {
+    let device = resolve_device(backend)?;
+    let backend_str = device_summary(backend, &device);
+    eprintln!("[verify-golden-gptsovits] backend={backend_str} strict={strict}");
+
+    let all_cases = ["ko", "en", "cross_ko_to_en", "cross_en_to_ko"];
+    let lf = lang_filter.trim().to_ascii_lowercase();
+    let selected: Vec<&str> = match lf.as_str() {
+        "both" => vec!["ko", "en"],
+        "all" => all_cases.to_vec(),
+        "ko" | "korean" => vec!["ko"],
+        "en" | "english" => vec!["en"],
+        exact => all_cases
+            .into_iter()
+            .filter(|&c| c == exact)
+            .collect(),
+    };
+    if selected.is_empty() {
+        return Err(VoiceError::InvalidArgument(format!(
+            "no GPT-SoVITS Golden cases matched --lang={lang_filter} (expected ko|en|both|all|cross_ko_to_en|cross_en_to_ko)"
+        )));
+    }
+
+    eprintln!(
+        "[verify-golden-gptsovits] loading model from {}",
+        model_dir.display()
+    );
+    let model = GptSovitsModel::load(model_dir, &device)?;
+
+    let mut reports = Vec::with_capacity(selected.len());
+    for cid in selected {
+        eprintln!("[verify-golden-gptsovits] running case `{cid}`...");
+        let case_dir = fixtures_dir.join(cid);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&read_file_bytes(&case_dir.join("manifest.json"))?)?;
+        let s1_bytes = read_file_bytes(&case_dir.join("stage1_g2p_bert.safetensors"))?;
+        let s1 = StReader::from_bytes(&s1_bytes)?;
+        let s2_bytes = read_file_bytes(&case_dir.join("stage2_prompt_encoders.safetensors"))?;
+        let s2 = StReader::from_bytes(&s2_bytes)?;
+        let s3_bytes = read_file_bytes(&case_dir.join("stage3_t2s_greedy.safetensors"))?;
+        let s3 = StReader::from_bytes(&s3_bytes)?;
+        let s4_bytes = read_file_bytes(&case_dir.join("stage4_sovits_v2proplus.safetensors"))?;
+        let s4 = StReader::from_bytes(&s4_bytes)?;
+
+        let ref_text = manifest["ref_text"]
+            .as_str()
+            .ok_or_else(|| VoiceError::InvalidConfig(format!("{cid}: missing ref_text")))?;
+        let ref_lang = manifest["ref_lang"]
+            .as_str()
+            .ok_or_else(|| VoiceError::InvalidConfig(format!("{cid}: missing ref_lang")))?;
+        let target_text = manifest["target_text"]
+            .as_str()
+            .ok_or_else(|| VoiceError::InvalidConfig(format!("{cid}: missing target_text")))?;
+        let target_lang = manifest["target_lang"]
+            .as_str()
+            .ok_or_else(|| VoiceError::InvalidConfig(format!("{cid}: missing target_lang")))?;
+        let rep_pen = manifest["decoding"]["repetition_penalty"]
+            .as_f64()
+            .unwrap_or(1.35) as f32;
+        let ref_eos_hit = manifest["eos_hit"].as_bool().unwrap_or(false);
+
+        // Stage 1: pure-Rust voice-ko-g2p + zero-BERT ([1024, T])
+        let (exp_p_ids, _) = s1.read_i64_vec("prompt_phone_ids_rust")?;
+        let (exp_t_ids, _) = s1.read_i64_vec("target_phone_ids_rust")?;
+        let (exp_all_ids, _) = s1.read_i64_vec("all_phone_ids_rust")?;
+        let (exp_bert, exp_bert_shape) = s1.read_f32_vec("zero_bert")?;
+        let got_p = gsv_preprocess_text(ref_text, ref_lang)?;
+        let got_t = gsv_preprocess_text(target_text, target_lang)?;
+        let got_p_i64: Vec<i64> = got_p.phoneme_ids.iter().map(|&v| v as i64).collect();
+        let got_t_i64: Vec<i64> = got_t.phoneme_ids.iter().map(|&v| v as i64).collect();
+        let mut got_all_i64 = Vec::with_capacity(got_p_i64.len() + got_t_i64.len());
+        got_all_i64.extend_from_slice(&got_p_i64);
+        got_all_i64.extend_from_slice(&got_t_i64);
+
+        let stage1_prompt_phone_ids = compute_token_metrics(&exp_p_ids, &got_p_i64);
+        let stage1_target_phone_ids = compute_token_metrics(&exp_t_ids, &got_t_i64);
+        let stage1_all_phone_ids = compute_token_metrics(&exp_all_ids, &got_all_i64);
+        let stage1_zero_bert_shape = gsv_zero_bert_shape(got_all_i64.len());
+        let stage1_zero_bert_all_zero =
+            exp_bert_shape == [1024, exp_all_ids.len()] && exp_bert.iter().all(|&v| v == 0.0);
+
+        // Stage 2: CN-HuBERT SSL, ssl_proj + RVQ codes, Kaldi fbank, ERes2NetV2 SV, Linear Spec
+        let (wav_16k, _) = s2.read_f32_vec("ref_wav_16k")?;
+        let (wav_16k_pad, _) = s2.read_f32_vec("ref_wav_16k_padded")?;
+        let (wav_32k, _) = s2.read_f32_vec("ref_wav_32k")?;
+        let (exp_hubert, _) = s2.read_f32_vec("cnhubert_ssl_last_hidden")?;
+        let (exp_ssl_proj, _) = s2.read_f32_vec("ssl_proj_out")?;
+        let (exp_prompt_codes, _) = s2.read_i64_vec("prompt_semantic_codes")?;
+        let (exp_fbank, _) = s2.read_f32_vec("kaldi_fbank_80")?;
+        let (exp_sv, _) = s2.read_f32_vec("sv_embedding")?;
+        let (exp_spec, _) = s2.read_f32_vec("ref_linear_spec")?;
+        let (exp_spec_704, exp_spec_704_shape) = s2.read_f32_vec("ref_linear_spec_704")?;
+
+        let got_hubert_t = model.extract_hubert(&wav_16k_pad);
+        let got_hubert = got_hubert_t
+            .to_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| VoiceError::Safetensors(format!("hubert readout: {e:?}")))?;
+        let stage2_cnhubert_ssl_last_hidden = compute_float_metrics(&exp_hubert, &got_hubert)?;
+
+        let (got_ssl_proj_t, got_prompt_codes) = model.extract_prompt_semantic(got_hubert_t)?;
+        let got_ssl_proj = got_ssl_proj_t
+            .to_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| VoiceError::Safetensors(format!("ssl_proj readout: {e:?}")))?;
+        drop(got_ssl_proj_t);
+        let stage2_ssl_proj_out = compute_float_metrics(&exp_ssl_proj, &got_ssl_proj)?;
+        let stage2_prompt_semantic_codes =
+            compute_token_metrics(&exp_prompt_codes, &got_prompt_codes);
+
+        let (got_fbank, n_fbank) = compute_kaldi_fbank_80(&wav_16k)?;
+        let stage2_kaldi_fbank_80 = compute_float_metrics(&exp_fbank, &got_fbank)?;
+
+        let got_sv_t = model.extract_sv_embedding(&got_fbank, n_fbank);
+        let got_sv = got_sv_t
+            .to_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| VoiceError::Safetensors(format!("sv_emb readout: {e:?}")))?;
+        drop(got_sv_t);
+        let stage2_sv_embedding = compute_float_metrics(&exp_sv, &got_sv)?;
+
+        let (got_spec, n_spec) = compute_linear_spectrogram_32k(&wav_32k)?;
+        let got_spec_704 = slice_spec_704(&got_spec, n_spec);
+        let stage2_ref_linear_spec = compute_float_metrics(&exp_spec, &got_spec)?;
+        let stage2_ref_linear_spec_704 = compute_float_metrics(&exp_spec_704, &got_spec_704)?;
+
+        // Stage 3: T2S GPT deterministic greedy using golden `prompt_semantic_codes` to isolate T2S parity
+        let (exp_xy, _) = s3.read_f32_vec("xy_prefill_pos")?;
+        let (exp_s0_raw, _) = s3.read_f32_vec("step0_raw_logits")?;
+        let (exp_s0_pen, _) = s3.read_f32_vec("step0_penalized_logits")?;
+        let (exp_s1_raw, _) = s3.read_f32_vec("step1_raw_logits")?;
+        let (exp_s1_pen, _) = s3.read_f32_vec("step1_penalized_logits")?;
+        let (exp_s2_raw, _) = s3.read_f32_vec("step2_raw_logits")?;
+        let (exp_s2_pen, _) = s3.read_f32_vec("step2_penalized_logits")?;
+        let (exp_pred_codes, _) = s3.read_i64_vec("pred_semantic_codes")?;
+
+        let t2s_cfg = GptSovitsSamplingConfig {
+            greedy: true,
+            top_k: 1,
+            top_p: 1.0,
+            temperature: 0.0,
+            repetition_penalty: rep_pen,
+            max_steps: 250,
+            seed: 42,
+        };
+        let mut s3_trace = GptSovitsStage3Trace::default();
+        let t2s_out = model.generate_semantic(
+            &exp_all_ids,
+            &exp_prompt_codes,
+            &t2s_cfg,
+            Some(&mut s3_trace),
+        )?;
+
+        let stage3_xy_prefill_pos = compute_float_metrics(&exp_xy, &s3_trace.xy_prefill_pos)?;
+        let stage3_step0_raw_logits =
+            compute_float_metrics(&exp_s0_raw, &s3_trace.step_raw_logits[0])?;
+        let stage3_step0_penalized_logits =
+            compute_float_metrics(&exp_s0_pen, &s3_trace.step_penalized_logits[0])?;
+        let stage3_step0_argmax_ref = argmax(&exp_s0_pen) as i64;
+        let stage3_step0_argmax_got = argmax(&s3_trace.step_penalized_logits[0]) as i64;
+        let stage3_step0_argmax_match = stage3_step0_argmax_ref == stage3_step0_argmax_got;
+
+        let stage3_step1_raw_logits = s3_trace
+            .step_raw_logits
+            .get(1)
+            .map(|v| compute_float_metrics(&exp_s1_raw, v))
+            .transpose()?;
+        let stage3_step1_penalized_logits = s3_trace
+            .step_penalized_logits
+            .get(1)
+            .map(|v| compute_float_metrics(&exp_s1_pen, v))
+            .transpose()?;
+        let stage3_step2_raw_logits = s3_trace
+            .step_raw_logits
+            .get(2)
+            .map(|v| compute_float_metrics(&exp_s2_raw, v))
+            .transpose()?;
+        let stage3_step2_penalized_logits = s3_trace
+            .step_penalized_logits
+            .get(2)
+            .map(|v| compute_float_metrics(&exp_s2_pen, v))
+            .transpose()?;
+        let stage3_pred_semantic_codes =
+            compute_token_metrics(&exp_pred_codes, &t2s_out.pred_semantic_codes);
+
+        // Stage 4: SoVITS v2ProPlus deterministic decode using golden codes + golden conditioning
+        let (exp_ge, _) = s4.read_f32_vec("ge")?;
+        let (exp_ge512, _) = s4.read_f32_vec("ge512")?;
+        let (exp_vq50, _) = s4.read_f32_vec("vq_decoded_50hz")?;
+        let (exp_mp, _) = s4.read_f32_vec("enc_p_m_p")?;
+        let (exp_logsp, _) = s4.read_f32_vec("enc_p_logs_p")?;
+        let (exp_flow_z, _) = s4.read_f32_vec("flow_z_det")?;
+        let (exp_wav, _) = s4.read_f32_vec("waveform_32k_det")?;
+
+        let spec_704_t = model.upload_spec_704(&exp_spec_704, exp_spec_704_shape[2]);
+        let sv_t = model.upload_sv_embedding(&exp_sv);
+        let mut s4_trace = GptSovitsStage4Trace::default();
+        let got_wav = model.decode_waveform(
+            &exp_pred_codes,
+            &exp_t_ids,
+            spec_704_t,
+            sv_t,
+            0.0,
+            1.0,
+            42,
+            Some(&mut s4_trace),
+        )?;
+
+        let stage4_ge = compute_float_metrics(&exp_ge, &s4_trace.ge)?;
+        let stage4_ge512 = compute_float_metrics(&exp_ge512, &s4_trace.ge512)?;
+        let stage4_vq_decoded_50hz = compute_float_metrics(&exp_vq50, &s4_trace.vq_decoded_50hz)?;
+        let stage4_enc_p_m_p = compute_float_metrics(&exp_mp, &s4_trace.enc_p_m_p)?;
+        let stage4_enc_p_logs_p = compute_float_metrics(&exp_logsp, &s4_trace.enc_p_logs_p)?;
+        let stage4_flow_z_det = compute_float_metrics(&exp_flow_z, &s4_trace.flow_z_det)?;
+        let stage4_waveform_exact_len = got_wav.len() == exp_wav.len();
+        let stage4_waveform_32k_det = if stage4_waveform_exact_len {
+            compute_float_metrics(&exp_wav, &got_wav)?
+        } else {
+            let min_len = exp_wav.len().min(got_wav.len());
+            compute_float_metrics(&exp_wav[..min_len], &got_wav[..min_len])?
+        };
+        let stage4_wav_non_finite = got_wav.iter().filter(|v| !v.is_finite()).count();
+        let stage4_wav_clipping_samples = got_wav.iter().filter(|v| v.abs() >= 0.9999).count();
+
+        // Evaluate Stage 1-4 gates
+        let mut failed_gates = Vec::new();
+        if stage1_prompt_phone_ids.match_rate < 1.0
+            || stage1_target_phone_ids.match_rate < 1.0
+            || stage1_all_phone_ids.match_rate < 1.0
+            || stage1_zero_bert_shape != [1024, exp_all_ids.len()]
+            || !stage1_zero_bert_all_zero
+        {
+            failed_gates.push("stage1 g2p or zero-bert mismatch".to_string());
+        }
+        let s2_cos_min = if strict { 0.9999 } else { 0.999 };
+        if stage2_cnhubert_ssl_last_hidden.cosine_sim < s2_cos_min {
+            failed_gates.push(format!(
+                "stage2_cnhubert cos={:.6} < {s2_cos_min}",
+                stage2_cnhubert_ssl_last_hidden.cosine_sim
+            ));
+        }
+        if stage2_ssl_proj_out.cosine_sim < s2_cos_min {
+            failed_gates.push(format!(
+                "stage2_ssl_proj cos={:.6} < {s2_cos_min}",
+                stage2_ssl_proj_out.cosine_sim
+            ));
+        }
+        let s2_code_min = if strict { 0.99 } else { 0.95 };
+        if stage2_prompt_semantic_codes.match_rate < s2_code_min {
+            failed_gates.push(format!(
+                "stage2_prompt_semantic_codes match={:.4} < {s2_code_min}",
+                stage2_prompt_semantic_codes.match_rate
+            ));
+        }
+        if stage2_kaldi_fbank_80.cosine_sim < if strict { 0.99999 } else { 0.9999 } {
+            failed_gates.push(format!(
+                "stage2_kaldi_fbank_80 cos={:.6}",
+                stage2_kaldi_fbank_80.cosine_sim
+            ));
+        }
+        if stage2_sv_embedding.cosine_sim < s2_cos_min {
+            failed_gates.push(format!(
+                "stage2_sv_embedding cos={:.6} < {s2_cos_min}",
+                stage2_sv_embedding.cosine_sim
+            ));
+        }
+        if stage2_ref_linear_spec.cosine_sim < if strict { 0.99999 } else { 0.9999 } {
+            failed_gates.push(format!(
+                "stage2_ref_linear_spec cos={:.6}",
+                stage2_ref_linear_spec.cosine_sim
+            ));
+        }
+        if stage3_xy_prefill_pos.max_abs_err > if strict { 1e-4 } else { 1e-3 } {
+            failed_gates.push(format!(
+                "stage3_xy_prefill_pos max_abs={:.6}",
+                stage3_xy_prefill_pos.max_abs_err
+            ));
+        }
+        if !stage3_step0_argmax_match {
+            failed_gates.push(format!(
+                "stage3_step0_argmax got {stage3_step0_argmax_got} != ref {stage3_step0_argmax_ref}"
+            ));
+        }
+        if strict {
+            let logit_max = 1e-2;
+            for (label, fm) in [
+                ("stage3_step0_raw_logits", &stage3_step0_raw_logits),
+                ("stage3_step0_penalized_logits", &stage3_step0_penalized_logits),
+            ] {
+                if fm.max_abs_err > logit_max {
+                    failed_gates.push(format!("{label} max_abs={:.6} > {logit_max}", fm.max_abs_err));
+                }
+            }
+            if let Some(m) = &stage3_step1_penalized_logits {
+                if m.max_abs_err > logit_max {
+                    failed_gates.push(format!(
+                        "stage3_step1_penalized_logits max_abs={:.6} > {logit_max}",
+                        m.max_abs_err
+                    ));
+                }
+            }
+            if let Some(m) = &stage3_step2_penalized_logits {
+                if m.max_abs_err > logit_max {
+                    failed_gates.push(format!(
+                        "stage3_step2_penalized_logits max_abs={:.6} > {logit_max}",
+                        m.max_abs_err
+                    ));
+                }
+            }
+            if stage3_pred_semantic_codes.match_rate < 1.0
+                || t2s_out.pred_semantic_codes.len() != exp_pred_codes.len()
+                || t2s_out.eos_hit != ref_eos_hit
+            {
+                failed_gates.push(format!(
+                    "stage3_pred_semantic_codes mismatch: {}/{} (eos {}/{}, first_div={:?})",
+                    stage3_pred_semantic_codes.exact_matches,
+                    stage3_pred_semantic_codes.total,
+                    t2s_out.eos_hit,
+                    ref_eos_hit,
+                    stage3_pred_semantic_codes.first_divergence
+                ));
+            }
+        }
+        if !stage4_waveform_exact_len {
+            failed_gates.push(format!(
+                "stage4_waveform_32k_det len {} != ref {}",
+                got_wav.len(),
+                exp_wav.len()
+            ));
+        }
+        if stage4_wav_non_finite > 0 {
+            failed_gates.push(format!("stage4 non-finite samples: {stage4_wav_non_finite}"));
+        }
+        if stage4_wav_clipping_samples > 0 {
+            failed_gates.push(format!("stage4 clipping samples: {stage4_wav_clipping_samples}"));
+        }
+        let s4_corr_min = if strict { 0.9999 } else { 0.999 };
+        let s4_snr_min = if strict { 50.0 } else { 35.0 };
+        if stage4_waveform_32k_det.pearson_r < s4_corr_min {
+            failed_gates.push(format!(
+                "stage4_waveform_32k_det pearson_r {:.6} < {s4_corr_min}",
+                stage4_waveform_32k_det.pearson_r
+            ));
+        }
+        if stage4_waveform_32k_det.snr_db < s4_snr_min {
+            failed_gates.push(format!(
+                "stage4_waveform_32k_det snr_db {:.2} < {s4_snr_min}",
+                stage4_waveform_32k_det.snr_db
+            ));
+        }
+
+        let passed = failed_gates.is_empty();
+        reports.push(GptSovitsCaseGoldenReport {
+            case_id: cid.to_string(),
+            ref_lang: ref_lang.to_string(),
+            target_lang: target_lang.to_string(),
+            stage1_prompt_phone_ids,
+            stage1_target_phone_ids,
+            stage1_all_phone_ids,
+            stage1_zero_bert_shape,
+            stage1_zero_bert_all_zero,
+            stage2_cnhubert_ssl_last_hidden,
+            stage2_ssl_proj_out,
+            stage2_prompt_semantic_codes,
+            stage2_kaldi_fbank_80,
+            stage2_sv_embedding,
+            stage2_ref_linear_spec,
+            stage2_ref_linear_spec_704,
+            stage3_xy_prefill_pos,
+            stage3_step0_raw_logits,
+            stage3_step0_penalized_logits,
+            stage3_step0_argmax_ref,
+            stage3_step0_argmax_got,
+            stage3_step0_argmax_match,
+            stage3_step1_raw_logits,
+            stage3_step1_penalized_logits,
+            stage3_step2_raw_logits,
+            stage3_step2_penalized_logits,
+            stage3_ref_gen_tokens: exp_pred_codes.len(),
+            stage3_got_gen_tokens: t2s_out.pred_semantic_codes.len(),
+            stage3_ref_eos_hit: ref_eos_hit,
+            stage3_got_eos_hit: t2s_out.eos_hit,
+            stage3_pred_semantic_codes,
+            stage4_ge,
+            stage4_ge512,
+            stage4_vq_decoded_50hz,
+            stage4_enc_p_m_p,
+            stage4_enc_p_logs_p,
+            stage4_flow_z_det,
+            stage4_waveform_exact_len,
+            stage4_waveform_32k_det,
+            stage4_wav_clipping_samples,
+            stage4_wav_non_finite,
+            failed_gates,
+            passed,
+        });
+    }
+
+    let all_passed = reports.iter().all(|c| c.passed);
+    Ok(GptSovitsGoldenReport {
+        model: "gpt-sovits-v2proplus".to_string(),
         backend: backend_str,
         strict,
         fixtures_dir: fixtures_dir.display().to_string(),

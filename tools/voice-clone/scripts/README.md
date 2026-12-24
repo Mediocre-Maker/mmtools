@@ -98,6 +98,15 @@ Key outputs (written outside the repository):
 - `<samples-dir>/` (`GSV_M0_SAMPLES_DIR`): `license-audit.json`, `roberta-omission-proof.json`, `g2p-comparison.json`, `m0-benchmark.json`, `m0-report.md`, and 32 kHz `cpu_*.wav` / `cuda_*.wav` / `golden_*.wav`.
 - `<fixtures-dir>/` (`GSV_M0_FIXTURES_DIR`): `model-specs.json`, `manifest.json`, and `{ko,en,cross_ko_to_en,cross_en_to_ko}/stage{1,2,3,4}_*.safetensors`.
 
+### Offline Folded `.safetensors` Export (for Burn `0.22.1`)
+
+Convert the 4 pinned checkpoints one module at a time into zero-pickle, BN2d/WeightNorm-folded `.safetensors` (`sv_emb.weight` 4-way split `<= 20 MiB` FP32 / `<= 10 MiB` FP16; `103` `enc_q.*` keys and unused `bert_proj.weight` dropped, `bert_proj.bias` preserved) with built-in numerical folding checks:
+
+```bash
+cd tools/voice-clone/scripts
+uv run python export_gptsovits_safetensors.py --out-dir ./out/gptsovits-m1-safetensors --dtype fp32
+```
+
 ## Notes
 
 - Output model weights, audio clips, and large tensor fixtures are excluded by `.gitignore` and never committed.

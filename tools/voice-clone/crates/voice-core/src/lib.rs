@@ -9,6 +9,11 @@ pub mod backend;
 pub mod codec_12hz;
 pub mod ecapa_tdnn;
 pub mod error;
+pub mod gpt_sovits;
+pub mod gsv_hubert;
+pub mod gsv_sovits;
+pub mod gsv_sv;
+pub mod gsv_t2s;
 pub mod m5_tts;
 pub mod nn_layers;
 pub mod package;
@@ -18,8 +23,10 @@ pub mod safetensors_io;
 pub mod sampling;
 
 pub use audio::{
-    compare_waveforms, compute_audio_metrics, encode_wav_pcm16_bytes, read_wav_mono_24k_from_bytes,
-    AudioMetrics, TrimInfo, WaveformComparisonReport, HOP_LENGTH, SAMPLE_RATE,
+    compare_waveforms, compute_audio_metrics, encode_wav_pcm16_bytes, read_wav_gsv_reference,
+    read_wav_gsv_reference_from_bytes, read_wav_mono_24k_from_bytes, AudioMetrics,
+    GsvReferenceAudio, TrimInfo, WaveformComparisonReport, GSV_HUBERT_ZERO_PAD_SAMPLES,
+    GSV_SAMPLE_RATE_32K, GSV_SSL_SAMPLE_RATE_16K, HOP_LENGTH, SAMPLE_RATE,
 };
 pub use backend::{is_cpu_device, resolve_device, BackendChoice, WgpuAdapterMetadata};
 #[cfg(feature = "wgpu")]
@@ -27,13 +34,23 @@ pub use backend::init_wgpu_device_async;
 pub use codec_12hz::{Codec12Hz, CodecPackageLoader, SHARED_CODEC_12HZ_SHA256};
 pub use ecapa_tdnn::{compute_qwen3_mel_spectrogram, slaney_mel_filterbank, SpeakerEncoder};
 pub use error::{Result, VoiceError};
+pub use gpt_sovits::{
+    gsv_preprocess_text, gsv_zero_bert_shape, resolve_gsv_g2p_lang, GptSovitsConfig,
+    GptSovitsModel, GptSovitsOutput, GptSovitsPackageLoader, GsvPromptConditioning,
+};
+pub use gsv_sovits::GptSovitsStage4Trace;
+pub use gsv_sv::{
+    compute_kaldi_fbank_80, compute_linear_spectrogram_32k, slice_spec_704, GSV_FBANK_BINS,
+    GSV_REF_ENC_BINS, GSV_SPEC_BINS,
+};
+pub use gsv_t2s::{GptSovitsSamplingConfig, GptSovitsStage3Trace, T2sOutput, GSV_EOS_TOKEN};
 pub use m5_tts::{
     resolve_lang_tag, GenerationOutput, GenerationProgress, M5PackageLoader, M5Tts,
 };
 pub use package::{
-    export_chunked_bundle, synthesize_qwen2_tokenizer_json, BundleManifest, ExportedBundleSummary,
-    PackageManifest, ShardLoadProgress, SharedCodecIdentity, MAX_TENSOR_BUFFER_BYTES,
-    PACKAGE_SCHEMA_VERSION,
+    export_chunked_bundle, export_gptsovits_chunked_package, synthesize_qwen2_tokenizer_json,
+    BundleManifest, ExportedBundleSummary, ExportedGptSovitsSummary, PackageManifest,
+    ShardLoadProgress, SharedCodecIdentity, MAX_TENSOR_BUFFER_BYTES, PACKAGE_SCHEMA_VERSION,
 };
 pub use quant::{
     embed_part_rows_for_dim, PrecisionPolicy, ShardedQuantEmbedding, WeightFormat,
