@@ -23,6 +23,7 @@ EXPECTED_SCHEMA_VERSION = 2
 EXPECTED_SHARED_CODEC_SHA256 = (
     "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
 )
+EXPECTED_GSV_STAGES = ["cnhubert", "eres2netv2", "t2s", "sovits"]
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 MANIFEST_CACHE_CONTROL = "public, max-age=300"
 
@@ -128,8 +129,42 @@ def verify_codec_matches_shared(primary_codec_shards: list[dict[str, Any]], qwen
             )
 
 
+def verify_and_validate_gsv(gsv_root: Path) -> tuple[dict[str, Any], dict[str, Any], int]:
+    manifest = load_json(gsv_root / "manifest.json")
+    cfg = load_json(gsv_root / "config.json")
+    if manifest.get("schema_version") != EXPECTED_SCHEMA_VERSION:
+        raise ValueError(
+            f"GPT-SoVITS schema_version mismatch: {manifest.get('schema_version')} "
+            f"(expected {EXPECTED_SCHEMA_VERSION})"
+        )
+    if manifest.get("package_kind") != "gpt-sovits-v2proplus":
+        raise ValueError(
+            f"Expected gpt-sovits-v2proplus package_kind in {gsv_root / 'manifest.json'}, "
+            f"got {manifest.get('package_kind')}"
+        )
+    stage_names = [s.get("stage") for s in (manifest.get("stages") or [])]
+    if stage_names != EXPECTED_GSV_STAGES:
+        raise ValueError(
+            f"GPT-SoVITS stages mismatch: {stage_names} (expected {EXPECTED_GSV_STAGES})"
+        )
+    if cfg.get("roberta_omitted") is not True:
+        raise ValueError("GPT-SoVITS config.json must have roberta_omitted=true")
+    tensor_names = [str(t.get("name", "")) for t in (manifest.get("tensors") or [])]
+    bad_tensors = [
+        n for n in tensor_names if "roberta" in n.lower() or "bert_proj.weight" in n.lower()
+    ]
+    if bad_tensors:
+        raise ValueError(f"Forbidden RoBERTa tensors in GPT-SoVITS manifest: {bad_tensors[:5]}")
+    if "t2s.bert_proj.bias" not in tensor_names:
+        raise ValueError("GPT-SoVITS manifest is missing required t2s.bert_proj.bias")
+    roberta_files = sum(1 for p in gsv_root.rglob("*") if p.is_file() and "roberta" in p.name.lower())
+    if roberta_files != 0:
+        raise ValueError(f"Forbidden RoBERTa files found under {gsv_root}")
+    return manifest, cfg, roberta_files
+
+
 def verify_and_plan_bundle(
-    weights_dir: Path, qwen3_dir: Path | None = None
+    weights_dir: Path, qwen3_dir: Path | None = None, gptsovits_dir: Path | None = None
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     root = weights_dir.resolve()
     if not root.is_dir():
@@ -221,6 +256,33 @@ def verify_and_plan_bundle(
         if qwen_bundle_manifest_path is not None:
             metadata_specs.append(("qwen3-tts-0.6b/manifest.json", qwen_bundle_manifest_path))
 
+    # Optional coexisting GPT-SoVITS v2ProPlus sub-bundle (staged under gpt-sovits-v2proplus/ or via --gptsovits-dir).
+    gsv_root: Path | None = None
+    if gptsovits_dir is not None:
+        gsv_root = gptsovits_dir.resolve()
+        if not gsv_root.is_dir():
+            raise FileNotFoundError(f"GPT-SoVITS directory does not exist: {gsv_root}")
+    elif (root / "gpt-sovits-v2proplus" / "manifest.json").is_file():
+        gsv_root = root / "gpt-sovits-v2proplus"
+
+    roberta_files = 0
+    if gsv_root is not None:
+        _, _, r_files = verify_and_validate_gsv(gsv_root)
+        roberta_files += r_files
+        _, gsv_shards = collect_package_shards(
+            gsv_root, "gpt-sovits-v2proplus", "gpt-sovits-v2proplus", seen_rel, seen_codec_shas
+        )
+        shards.extend(gsv_shards)
+        if "gpt-sovits-v2proplus" not in models:
+            models.append("gpt-sovits-v2proplus")
+        lm_shard_counts["gpt-sovits-v2proplus"] = len(gsv_shards)
+        metadata_specs.extend(
+            [
+                ("gpt-sovits-v2proplus/config.json", gsv_root / "config.json"),
+                ("gpt-sovits-v2proplus/manifest.json", gsv_root / "manifest.json"),
+            ]
+        )
+
     # Deduplicate safety assertion for shared 12Hz codec shards.
     codec_upload_paths = [item["rel_path"] for item in shards if item["package"] == "codec"]
     duplicate_codec_uploads = len(codec_upload_paths) - len(set(codec_upload_paths))
@@ -257,6 +319,7 @@ def verify_and_plan_bundle(
         "codec_shard_count": len(codec_shards),
         "lm_shard_counts": lm_shard_counts,
         "shared_codec_duplicate_uploads": duplicate_codec_uploads,
+        "roberta_files": roberta_files,
         "shard_count": len(shards),
         "metadata_count": len(metadata_files),
         "total_files": len(planned),
@@ -389,6 +452,11 @@ def main() -> int:
         help="Optional Qwen3-TTS-0.6B prep bundle dir to coexist under qwen3-tts-0.6b/lm/ sharing codec/",
     )
     parser.add_argument(
+        "--gptsovits-dir",
+        default=None,
+        help="Optional GPT-SoVITS v2ProPlus chunked prep dir to coexist under gpt-sovits-v2proplus/",
+    )
+    parser.add_argument(
         "--bucket",
         default=os.environ.get("R2_BUCKET", "mm-models"),
         help="Target R2 bucket name (default: $R2_BUCKET or mm-models)",
@@ -417,7 +485,10 @@ def main() -> int:
     args = parser.parse_args()
 
     qwen3_dir = Path(args.qwen3_dir) if args.qwen3_dir else None
-    summary, planned = verify_and_plan_bundle(Path(args.weights_dir), qwen3_dir=qwen3_dir)
+    gptsovits_dir = Path(args.gptsovits_dir) if args.gptsovits_dir else None
+    summary, planned = verify_and_plan_bundle(
+        Path(args.weights_dir), qwen3_dir=qwen3_dir, gptsovits_dir=gptsovits_dir
+    )
     cors_rules: list[dict[str, Any]] | None = None
     if args.cors_file:
         cors_rules = load_and_validate_cors(Path(args.cors_file))
@@ -456,7 +527,8 @@ def main() -> int:
             print(f"Shared 12Hz codec SHA-256: {summary['shared_codec_12hz_sha256']}")
             print(
                 f"Models: {', '.join(summary['models'])} | "
-                f"shared_codec_duplicate_uploads={summary['shared_codec_duplicate_uploads']}"
+                f"shared_codec_duplicate_uploads={summary['shared_codec_duplicate_uploads']} | "
+                f"roberta_files={summary['roberta_files']}"
             )
             if cors_rules is not None:
                 print(f"CORS rules validated: {len(cors_rules)}")

@@ -12,7 +12,7 @@ Clean-room MIT Rust + Burn `0.22.1` workspace for zero-shot TTS voice cloning (`
 - `crates/voice-wasm/`: Browser `wasm-bindgen` bindings for all three models (`M5-TTS-50M`, `Qwen3-TTS-0.6B` in `x-vector`/`ICL` modes, and staged `GPT-SoVITS v2ProPlus` at 32 kHz) — `burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, GPU-resident token selection & batched `into_data_async()` readbacks, stage progress callbacks, cooperative cancellation, incremental `push_*_shard` / stage-scoped `gsv_*` loading, clean `unload_lm`/`unload_all` teardown, and `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader with R2 -> HF failover and shared 12Hz codec telemetry.
 - `patches/gemm-f16/`: Clean-room MIT `gemm-f16 0.19.0` shim delegating to `gemm-f32`, avoiding missing `#[target_feature(enable = "fp16")]` annotations in upstream `gemm-common 0.19.0` on aarch64 under Rust 1.99+ without requiring global `+fp16`.
 - `scripts/`: Clean-room MIT Python (`uv`) baseline, Golden Test fixture exporter, and zero-dependency `scripts/wasm-smoke/` browser E2E verification harness.
-- `web/`: Embed-ready Vite + TypeScript + Web Worker interactive browser demo (`M5-TTS-50M` <-> `Qwen3-TTS-0.6B` model switcher, `x-vector` / `ICL` mode toggle with prefilled reference transcript, language selector, `EN`/`KO` UI toggle, 1-click CC-BY-4.0 sample voice for both models, mic recording/upload/URL reference loader, 24 kHz mono resampling & auto/manual waveform trim, prominent Shared 12Hz Codec cache-hit telemetry, live stage progress, cooperative cancel, WAV download, Worker recycling on switch).
+- `web/`: Embed-ready Vite + TypeScript + Web Worker interactive 3-model browser demo (`M5-TTS-50M` 24 kHz <-> `Qwen3-TTS-0.6B` 24 kHz <-> `GPT-SoVITS v2ProPlus` 32 kHz model switcher, `x-vector` / `ICL` mode toggle with prefilled reference transcript, 4-stage `cnhubert -> eres2netv2 -> t2s -> sovits` progress stepper & native-SR reference WAV encoding for GPT-SoVITS, language selector, `EN`/`KO` UI toggle, 1-click CC-BY-4.0 sample voice across all three models, mic recording/upload/URL reference loader, auto/manual waveform trim, prominent Shared 12Hz Codec `6/6` cache-hit telemetry, live stage progress, cooperative cancel, 24 kHz/32 kHz WAV download, Worker recycling on switch).
 
 ## Quantized Chunked Packaging (`schema_version = 2`)
 
@@ -154,7 +154,7 @@ VITE_MODEL_MIRROR_URL=https://huggingface.co/Mediocre-Maker/voice-clone-weights/
 npm run build
 ```
 
-Useful URL query overrides: `?model=m5-tts-50m|qwen3-tts-0.6b`, `?mode=xvector|icl`, `?modelBase=<url>`, `?modelMirror=<url>` (pass empty `?modelMirror=` to disable mirror failover), `?fetchTimeoutMs=<ms>`, `?variant=q4|q8|f16`, `?backend=auto|webgpu|cpu`, `?storage=auto|cache-api|indexeddb`, `?lang=en|ko`, `?sampleRefUrl=<url>&sampleTranscript=<text>`, and `?targetText=<text>`.
+Useful URL query overrides: `?model=m5-tts-50m|qwen3-tts-0.6b|gpt-sovits-v2proplus`, `?mode=xvector|icl`, `?modelBase=<url>`, `?modelMirror=<url>` (pass empty `?modelMirror=` to disable mirror failover), `?fetchTimeoutMs=<ms>`, `?variant=q4|q8|f16`, `?backend=auto|webgpu|cpu`, `?storage=auto|cache-api|indexeddb`, `?lang=en|ko`, `?sampleRefUrl=<url>&sampleTranscript=<text>`, and `?targetText=<text>`.
 
 ### Instant Sample Voice & Failover Publishing
 

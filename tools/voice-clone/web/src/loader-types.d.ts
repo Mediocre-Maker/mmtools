@@ -27,6 +27,7 @@ export interface LoadedBundleHandle {
 
 export interface RawLoadProgress {
   stage: "init" | "codec" | "lm";
+  shardStage?: string;
   backend?: string;
   shardIndex?: number;
   shardsLoaded?: number;

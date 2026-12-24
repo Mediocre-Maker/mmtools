@@ -9,6 +9,7 @@ import {
   drawReferenceWaveform,
   encodeMonoWavPcm16,
   sliceTrimmedSamples,
+  sliceTrimmedSamplesAtRate,
   type DecodedReferenceAudio,
 } from "./audio.ts";
 import { BUILTIN_SAMPLES, REFERENCE_PRESETS, STRINGS, TARGET_SAMPLES } from "./i18n.ts";
@@ -185,7 +186,12 @@ const initialModelParam = (params.get("model") || "").trim().toLowerCase();
 const initialSelectedModel: ModelId =
   initialModelParam === "qwen3-tts-0.6b" || initialModelParam === "qwen3"
     ? "qwen3-tts-0.6b"
-    : "m5-tts-50m";
+    : initialModelParam === "gpt-sovits-v2proplus" ||
+        initialModelParam === "gpt-sovits" ||
+        initialModelParam === "gptsovits" ||
+        initialModelParam === "gsv"
+      ? "gpt-sovits-v2proplus"
+      : "m5-tts-50m";
 const initialModeParam = (params.get("mode") || "").trim().toLowerCase();
 const initialSelectedMode: Qwen3CloneMode = initialModeParam === "icl" ? "icl" : "xvector";
 
@@ -200,6 +206,7 @@ const state = {
   allVariants: {
     "m5-tts-50m": [],
     "qwen3-tts-0.6b": [],
+    "gpt-sovits-v2proplus": [],
   } as ProbedModelVariants,
   variants: [] as ProbedVariant[],
   selectedVariant: (params.get("variant") || "q4") as ModelVariantId,
@@ -245,6 +252,7 @@ const refs = {
   sharedCodecBadge: el<HTMLElement>("shared-codec-badge"),
   modelCardM5: el<HTMLElement>("model-card-m5"),
   modelCardQwen3: el<HTMLElement>("model-card-qwen3"),
+  modelCardGsv: el<HTMLElement>("model-card-gptsovits"),
   m5Meta: el<HTMLElement>("m5-meta"),
   m5StatusPill: el<HTMLElement>("m5-status-pill"),
   variantLabel: el<HTMLElement>("variant-label"),
@@ -261,6 +269,8 @@ const refs = {
   sharedCodecBannerDetail: el<HTMLElement>("shared-codec-banner-detail"),
   sovitsMeta: el<HTMLElement>("sovits-meta"),
   sovitsStatusPill: el<HTMLElement>("sovits-status-pill"),
+  sovitsVariantLabel: el<HTMLElement>("sovits-variant-label"),
+  sovitsVariantSelect: el<HTMLSelectElement>("sovits-variant-select"),
   sovitsNote: el<HTMLElement>("sovits-note"),
   endpointSettingsSummary: el<HTMLElement>("endpoint-settings-summary"),
   modelBaseLabel: el<HTMLElement>("model-base-label"),
@@ -280,6 +290,7 @@ const refs = {
   loadProgressBar: el<HTMLElement>("load-progress-bar"),
   errorBanner: el<HTMLElement>("error-banner"),
   refSectionTitle: el<HTMLElement>("ref-section-title"),
+  refFormatBadge: el<HTMLElement>("ref-format-badge"),
   presetLabel: el<HTMLElement>("preset-label"),
   refPresetSelect: el<HTMLSelectElement>("ref-preset-select"),
   refTextLabel: el<HTMLElement>("ref-text-label"),
@@ -324,10 +335,13 @@ const refs = {
   greedyLabel: el<HTMLElement>("greedy-label"),
   synthesizeBtn: el<HTMLButtonElement>("synthesize-btn"),
   cancelBtn: el<HTMLButtonElement>("cancel-btn"),
+  stageStepper: el<HTMLElement>("stage-stepper"),
   stageEncoding: el<HTMLElement>("stage-encoding"),
+  stageSv: el<HTMLElement>("stage-sv"),
   stageGenerating: el<HTMLElement>("stage-generating"),
   stageDecoding: el<HTMLElement>("stage-decoding"),
   stageEncodingLabel: el<HTMLElement>("stage-encoding-label"),
+  stageSvLabel: el<HTMLElement>("stage-sv-label"),
   stageGeneratingLabel: el<HTMLElement>("stage-generating-label"),
   stageDecodingLabel: el<HTMLElement>("stage-decoding-label"),
   synthStatusText: el<HTMLElement>("synth-status-text"),
@@ -462,69 +476,131 @@ function renderVariantOptions(): void {
     { id: "q8", available: false, subpath: "q8/", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
     { id: "f16", available: false, subpath: "f16/", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
   ];
+  const fallbackGsv: ProbedVariant[] = [
+    { id: "q4", available: true, subpath: "", codecSubPath: "", lmSubPath: "gpt-sovits-v2proplus/" },
+    { id: "q8", available: false, subpath: "q8/", codecSubPath: "", lmSubPath: "gpt-sovits-v2proplus/" },
+    { id: "f16", available: false, subpath: "f16/", codecSubPath: "", lmSubPath: "gpt-sovits-v2proplus/" },
+  ];
   const m5List = state.allVariants["m5-tts-50m"].length > 0 ? state.allVariants["m5-tts-50m"] : fallbackM5;
   const qwenList = state.allVariants["qwen3-tts-0.6b"].length > 0 ? state.allVariants["qwen3-tts-0.6b"] : fallbackQwen;
+  const gsvList =
+    state.allVariants["gpt-sovits-v2proplus"].length > 0
+      ? state.allVariants["gpt-sovits-v2proplus"]
+      : fallbackGsv;
 
   const m5Sel = populateSelectVariants(refs.variantSelect, m5List, t, state.selectedVariant);
   const qwenSel = populateSelectVariants(refs.qwenVariantSelect, qwenList, t, state.selectedVariant);
-  state.variants = state.selectedModel === "qwen3-tts-0.6b" ? qwenList : m5List;
-  state.selectedVariant = state.selectedModel === "qwen3-tts-0.6b" ? qwenSel : m5Sel;
+  const gsvSel = populateSelectVariants(refs.sovitsVariantSelect, gsvList, t, state.selectedVariant);
+  state.variants =
+    state.selectedModel === "qwen3-tts-0.6b"
+      ? qwenList
+      : state.selectedModel === "gpt-sovits-v2proplus"
+        ? gsvList
+        : m5List;
+  state.selectedVariant =
+    state.selectedModel === "qwen3-tts-0.6b"
+      ? qwenSel
+      : state.selectedModel === "gpt-sovits-v2proplus"
+        ? gsvSel
+        : m5Sel;
+}
+
+function renderStageLabelsIdle(): void {
+  const t = STRINGS[state.uiLang];
+  const isGsv = state.selectedModel === "gpt-sovits-v2proplus";
+  refs.stageStepper.classList.toggle("four-stages", isGsv);
+  refs.stageSv.classList.toggle("hidden", !isGsv);
+  if (isGsv) {
+    refs.stageEncodingLabel.textContent = t.stageGsvHubert;
+    refs.stageSvLabel.textContent = t.stageGsvSv;
+    refs.stageGeneratingLabel.textContent = t.stageGsvT2s;
+    refs.stageDecodingLabel.textContent = t.stageGsvSovits;
+  } else {
+    refs.stageEncodingLabel.textContent = t.stageEncoding;
+    refs.stageGeneratingLabel.textContent = t.stageGenerating;
+    refs.stageDecodingLabel.textContent = t.stageDecoding;
+  }
 }
 
 function renderModelSelection(): void {
   const t = STRINGS[state.uiLang];
   const isM5 = state.selectedModel === "m5-tts-50m";
   const isQwen = state.selectedModel === "qwen3-tts-0.6b";
+  const isGsv = state.selectedModel === "gpt-sovits-v2proplus";
   refs.modelCardM5.classList.toggle("active", isM5);
   refs.modelCardM5.classList.toggle("selected", isM5);
   refs.modelCardM5.setAttribute("aria-pressed", String(isM5));
   refs.modelCardQwen3.classList.toggle("active", isQwen);
   refs.modelCardQwen3.classList.toggle("selected", isQwen);
   refs.modelCardQwen3.setAttribute("aria-pressed", String(isQwen));
+  refs.modelCardGsv.classList.toggle("active", isGsv);
+  refs.modelCardGsv.classList.toggle("selected", isGsv);
+  refs.modelCardGsv.setAttribute("aria-pressed", String(isGsv));
 
-  if (isM5) {
-    refs.m5StatusPill.className = "pill pill-ok";
-    refs.m5StatusPill.textContent =
-      state.modelLoaded && state.loadedModel === "m5-tts-50m"
-        ? t.statusSelectedLoaded
-        : t.statusSelected;
-    refs.qwenStatusPill.className = "pill pill-accent";
-    refs.qwenStatusPill.textContent = t.statusAvailableSwitch;
-  } else {
-    refs.qwenStatusPill.className = "pill pill-ok";
-    refs.qwenStatusPill.textContent =
-      state.modelLoaded && state.loadedModel === "qwen3-tts-0.6b"
-        ? t.statusSelectedLoaded
-        : t.statusSelected;
-    refs.m5StatusPill.className = "pill pill-accent";
-    refs.m5StatusPill.textContent = t.statusAvailableSwitch;
-  }
+  const setCardPill = (pill: HTMLElement, selected: boolean, id: ModelId) => {
+    if (selected) {
+      pill.className = "pill pill-ok";
+      pill.textContent =
+        state.modelLoaded && state.loadedModel === id
+          ? t.statusSelectedLoaded
+          : t.statusSelected;
+    } else {
+      pill.className = "pill pill-accent";
+      pill.textContent = t.statusAvailableSwitch;
+    }
+  };
+  setCardPill(refs.m5StatusPill, isM5, "m5-tts-50m");
+  setCardPill(refs.qwenStatusPill, isQwen, "qwen3-tts-0.6b");
+  setCardPill(refs.sovitsStatusPill, isGsv, "gpt-sovits-v2proplus");
 
   refs.qwenModeXvectorBtn.classList.toggle("active", state.selectedMode === "xvector");
   refs.qwenModeIclBtn.classList.toggle("active", state.selectedMode === "icl");
   refs.qwenModeHint.textContent =
     state.selectedMode === "icl" ? t.qwenModeHintIcl : t.qwenModeHintXvector;
 
+  refs.refFormatBadge.textContent = isGsv ? "32 kHz · Mono" : "24 kHz · Mono";
+  if (state.refDecoded) {
+    refs.refSourceInfo.textContent = formatRefSourceInfo(state.refDecoded);
+  }
   if (isQwen) {
     refs.refTextLabel.textContent =
       state.selectedMode === "icl" ? t.refTextRequiredIcl : t.refTextOptionalXvec;
     refs.loadPrivacyNote.textContent = t.loadPrivacyNoteQwen3;
     refs.loaderPrivacyCopy.textContent = t.loadPrivacyNoteQwen3;
+  } else if (isGsv) {
+    refs.refTextLabel.textContent = t.refTextRequiredGsv;
+    refs.loadPrivacyNote.textContent = t.loadPrivacyNoteGsv;
+    refs.loaderPrivacyCopy.textContent = t.loadPrivacyNoteGsv;
   } else {
     refs.refTextLabel.textContent = t.refTextLabel;
     refs.loadPrivacyNote.textContent = t.loadPrivacyNote;
     refs.loaderPrivacyCopy.textContent = t.loadPrivacyNote;
   }
 
-  // Enable Qwen3-only languages when Qwen3 is active.
-  for (const code of ["Spanish", "Portuguese", "Russian", "Italian"]) {
+  // Enable languages per model capability.
+  const qwenOnlyLangs = ["Spanish", "Portuguese", "Russian", "Italian"];
+  const m5ExtraLangs = ["Chinese", "Japanese", "German", "French"];
+  for (const code of qwenOnlyLangs) {
     const opt = refs.targetLangSelect.querySelector<HTMLOptionElement>(`option[value="${code}"]`);
     if (opt) {
       opt.disabled = !isQwen;
     }
   }
-  if (!isQwen && ["Spanish", "Portuguese", "Russian", "Italian"].includes(refs.targetLangSelect.value)) {
+  for (const code of m5ExtraLangs) {
+    const opt = refs.targetLangSelect.querySelector<HTMLOptionElement>(`option[value="${code}"]`);
+    if (opt) {
+      opt.disabled = isGsv;
+    }
+  }
+  if (
+    (!isQwen && qwenOnlyLangs.includes(refs.targetLangSelect.value)) ||
+    (isGsv && m5ExtraLangs.includes(refs.targetLangSelect.value))
+  ) {
     refs.targetLangSelect.value = "auto";
+  }
+
+  if (!state.synthesizing) {
+    renderStageLabelsIdle();
   }
 }
 
@@ -547,15 +623,41 @@ function selectModel(modelId: ModelId): void {
   state.selectedModel = modelId;
   state.modelLoaded = state.loadedModel === modelId;
   if (modelId === "qwen3-tts-0.6b") {
-    if (refs.topkInput.value === "10") {
+    if (["10", "15"].includes(refs.topkInput.value)) {
       refs.topkInput.value = "50";
     }
+    if (refs.tempInput.value === "1.0" || refs.tempInput.value === "1") {
+      refs.tempInput.value = "0.9";
+    }
+    if (refs.maxFramesInput.value === "300") {
+      refs.maxFramesInput.value = "400";
+    }
     prefillRefTranscriptIfEmpty();
-  } else if (refs.topkInput.value === "50") {
-    refs.topkInput.value = "10";
+  } else if (modelId === "gpt-sovits-v2proplus") {
+    if (["10", "50"].includes(refs.topkInput.value)) {
+      refs.topkInput.value = "15";
+    }
+    if (refs.tempInput.value === "0.9") {
+      refs.tempInput.value = "1.0";
+    }
+    if (refs.maxFramesInput.value === "400") {
+      refs.maxFramesInput.value = "300";
+    }
+    prefillRefTranscriptIfEmpty();
+  } else {
+    if (["50", "15"].includes(refs.topkInput.value)) {
+      refs.topkInput.value = "10";
+    }
+    if (refs.tempInput.value === "1.0" || refs.tempInput.value === "1") {
+      refs.tempInput.value = "0.9";
+    }
+    if (refs.maxFramesInput.value === "300") {
+      refs.maxFramesInput.value = "400";
+    }
   }
   renderVariantOptions();
   renderModelSelection();
+  resetStageStepper();
   updateButtons();
 }
 
@@ -602,6 +704,25 @@ function renderCacheBadges(): void {
   } else {
     refs.cacheHitBadge.className = "pill pill-accent";
     refs.cacheHitBadge.textContent = `${t.coldLoadLabel}: ${s.cacheMisses} net / ${s.cacheHits} hit`;
+  }
+
+  if (s.modelId === "gpt-sovits-v2proplus") {
+    const stageCounts =
+      Array.isArray(s.stages) && s.stages.length > 0
+        ? s.stages.map((st) => `${st.stage}(${st.shard_count})`).join(" · ")
+        : "cnhubert · eres2netv2 · t2s · sovits";
+    refs.sharedCodecBadge.className = "pill pill-ok";
+    refs.sharedCodecBadge.textContent =
+      state.uiLang === "ko"
+        ? `단계별 32 kHz · 4단계 (${s.totalShards}개 샤드)`
+        : `Staged 32 kHz · 4 Stages (${s.totalShards} shards)`;
+    refs.sharedCodecBanner.className = "shared-codec-banner hit";
+    refs.sharedCodecBannerText.textContent =
+      state.uiLang === "ko"
+        ? `GPT-SoVITS 32 kHz 단계별 런타임: cnhubert -> eres2netv2 -> t2s -> sovits · ${s.totalShards}개 샤드 (${fmtBytesMiB(s.modelBytesTotal)}) · WASM에 1단계씩 로드`
+        : `GPT-SoVITS 32 kHz Staged Runtime: cnhubert -> eres2netv2 -> t2s -> sovits · ${s.totalShards} shards (${fmtBytesMiB(s.modelBytesTotal)}) · 1 stage in WASM at a time`;
+    refs.sharedCodecBannerDetail.textContent = `${stageCounts} · ${s.cacheHits} cached / ${s.cacheMisses} net · ${activeSrc}`;
+    return;
   }
 
   const cCached = s.codecShardsCached ?? s.sharedCodecHits;
@@ -659,18 +780,30 @@ function renderLoadTelemetry(s: LoadStats): void {
       ? `${s.failoverCount} (${s.manifestFailovers}m / ${s.shardFailovers}s)`
       : "0";
   refs.tLoad.textContent = fmtMs(s.loadMs);
-  const cCached = s.codecShardsCached ?? s.sharedCodecHits;
-  const cTotal = s.codecShardsTotal ?? s.sharedCodecTotal;
-  const cRedown = s.codecBytesRedownloaded ?? 0;
-  const mCached = s.modelShardsCached ?? Math.max(0, s.cacheHits - cCached);
-  const mTotal = s.modelShardsTotal ?? Math.max(0, s.totalShards - cTotal);
-  refs.tCache.textContent = `codec ${cCached}/${cTotal} (${cRedown} B net) · LM ${mCached}/${mTotal}`;
+  if (s.modelId === "gpt-sovits-v2proplus") {
+    refs.tCache.textContent = `32 kHz staged · ${s.cacheHits}/${s.totalShards} shards (${s.cacheMisses} net)`;
+  } else {
+    const cCached = s.codecShardsCached ?? s.sharedCodecHits;
+    const cTotal = s.codecShardsTotal ?? s.sharedCodecTotal;
+    const cRedown = s.codecBytesRedownloaded ?? 0;
+    const mCached = s.modelShardsCached ?? Math.max(0, s.cacheHits - cCached);
+    const mTotal = s.modelShardsTotal ?? Math.max(0, s.totalShards - cTotal);
+    refs.tCache.textContent = `codec ${cCached}/${cTotal} (${cRedown} B net) · LM ${mCached}/${mTotal}`;
+  }
   refs.tMem.textContent = `${(s.peakWasmBytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
 function renderTelemetry(m: SynthTelemetry): void {
   renderLoadTelemetry(m);
-  refs.tEncode.textContent = fmtMs(m.encodeMs);
+  if (
+    m.model === "gpt-sovits-v2proplus" &&
+    typeof m.hubertMs === "number" &&
+    typeof m.speakerEncoderMs === "number"
+  ) {
+    refs.tEncode.textContent = `${fmtMs(m.encodeMs)} (SSL ${Math.round(m.hubertMs)} / SV ${Math.round(m.speakerEncoderMs)} ms)`;
+  } else {
+    refs.tEncode.textContent = fmtMs(m.encodeMs);
+  }
   refs.tLm.textContent = fmtMs(m.lmMs);
   refs.tDecode.textContent = fmtMs(m.decodeMs);
   refs.tRtf.textContent = `${m.rtf.toFixed(2)}×`;
@@ -705,7 +838,7 @@ function applyLanguage(lang: UiLang): void {
   refs.qwenModeIclBtn.textContent = t.qwenModeIcl;
   refs.qwenNote.textContent = t.qwenNote;
   refs.sovitsMeta.textContent = t.sovitsMeta;
-  refs.sovitsStatusPill.textContent = t.statusUpcoming;
+  refs.sovitsVariantLabel.textContent = t.variantLabel;
   refs.sovitsNote.textContent = t.sovitsNote;
   refs.endpointSettingsSummary.textContent = t.endpointSettingsSummary;
   refs.modelBaseLabel.textContent = t.modelBaseLabel;
@@ -743,9 +876,7 @@ function applyLanguage(lang: UiLang): void {
   refs.maxFramesLabel.textContent = t.maxFramesLabel;
   refs.greedyLabel.textContent = t.greedyLabel;
   refs.cancelBtn.textContent = t.cancelBtn;
-  refs.stageEncodingLabel.textContent = t.stageEncoding;
-  refs.stageGeneratingLabel.textContent = t.stageGenerating;
-  refs.stageDecodingLabel.textContent = t.stageDecoding;
+  renderStageLabelsIdle();
   refs.outputSectionTitle.textContent = t.outputSectionTitle;
   refs.downloadWavBtn.textContent = t.downloadWavBtn;
   refs.outWaveLabel.textContent = t.outWaveLabel;
@@ -799,13 +930,57 @@ function applyLanguage(lang: UiLang): void {
 
 function resetStageStepper(): void {
   refs.stageEncoding.className = "stage-step";
+  refs.stageSv.className =
+    state.selectedModel === "gpt-sovits-v2proplus" ? "stage-step" : "stage-step hidden";
   refs.stageGenerating.className = "stage-step";
   refs.stageDecoding.className = "stage-step";
-  refs.stageGeneratingLabel.textContent = STRINGS[state.uiLang].stageGenerating;
+  renderStageLabelsIdle();
 }
 
 function applyStageProgress(p: SynthProgressEvent): void {
   const t = STRINGS[state.uiLang];
+  if (state.selectedModel === "gpt-sovits-v2proplus" || p.subStage) {
+    refs.stageStepper.classList.add("four-stages");
+    refs.stageSv.classList.remove("hidden");
+    const sub =
+      p.subStage ||
+      (p.stage === "encoding"
+        ? "cnhubert"
+        : p.stage === "generating"
+          ? "t2s"
+          : "sovits");
+    if (sub === "cnhubert") {
+      refs.stageEncoding.className = "stage-step active";
+      refs.stageSv.className = "stage-step";
+      refs.stageGenerating.className = "stage-step";
+      refs.stageDecoding.className = "stage-step";
+      refs.synthStatusText.textContent = `${t.stageGsvHubert}…`;
+    } else if (sub === "eres2netv2") {
+      refs.stageEncoding.className = "stage-step done";
+      refs.stageSv.className = "stage-step active";
+      refs.stageGenerating.className = "stage-step";
+      refs.stageDecoding.className = "stage-step";
+      refs.synthStatusText.textContent = `${t.stageGsvSv}…`;
+    } else if (sub === "t2s") {
+      refs.stageEncoding.className = "stage-step done";
+      refs.stageSv.className = "stage-step done";
+      refs.stageGenerating.className = "stage-step active";
+      refs.stageDecoding.className = "stage-step";
+      const label = `${t.stageGsvT2s} (${p.framesGenerated}/${p.maxFrames})`;
+      refs.stageGeneratingLabel.textContent = label;
+      refs.synthStatusText.textContent = `${label}${
+        typeof p.lmReadbacks === "number" ? ` · syncs: ${p.lmReadbacks}` : ""
+      }`;
+    } else {
+      refs.stageEncoding.className = "stage-step done";
+      refs.stageSv.className = "stage-step done";
+      refs.stageGenerating.className = "stage-step done";
+      refs.stageDecoding.className = "stage-step active";
+      refs.stageGeneratingLabel.textContent = `${t.stageGsvT2s} (${p.framesGenerated})`;
+      refs.synthStatusText.textContent = `${t.stageGsvSovits}…`;
+    }
+    return;
+  }
   if (p.stage === "encoding") {
     refs.stageEncoding.className = "stage-step active";
     refs.stageGenerating.className = "stage-step";
@@ -827,6 +1002,12 @@ function applyStageProgress(p: SynthProgressEvent): void {
     refs.stageGeneratingLabel.textContent = `${t.stageGenerating} (${p.framesGenerated})`;
     refs.synthStatusText.textContent = `${t.stageDecoding}…`;
   }
+}
+
+function formatRefSourceInfo(dec: DecodedReferenceAudio): string {
+  return state.selectedModel === "gpt-sovits-v2proplus"
+    ? `src ${dec.sourceSampleRate} Hz · ${dec.sourceChannels}ch -> 32 kHz / 16 kHz SSL`
+    : `src ${dec.sourceSampleRate} Hz · ${dec.sourceChannels}ch -> 24 kHz mono`;
 }
 
 function updateReferencePreview(): void {
@@ -853,7 +1034,7 @@ function updateReferencePreview(): void {
 
   const activeDur = Math.max(0, state.refTrimEndSec - state.refTrimStartSec);
   refs.refDurationLabel.textContent = `${activeDur.toFixed(2)} s / ${maxDur.toFixed(2)} s`;
-  refs.refSourceInfo.textContent = `src ${dec.sourceSampleRate} Hz · ${dec.sourceChannels}ch -> 24 kHz mono`;
+  refs.refSourceInfo.textContent = formatRefSourceInfo(dec);
 
   drawReferenceWaveform(
     refs.refWaveformCanvas,
@@ -1009,10 +1190,16 @@ async function loadModel(clearCache = false): Promise<LoadStats> {
     const msg: WorkerRequest = {
       type: "load_bundle",
       modelId: targetModelId,
-      codecSubPath: chosenMeta?.codecSubPath || "codec/",
+      codecSubPath:
+        chosenMeta?.codecSubPath ??
+        (targetModelId === "gpt-sovits-v2proplus" ? "" : "codec/"),
       lmSubPath:
-        chosenMeta?.lmSubPath ||
-        (targetModelId === "qwen3-tts-0.6b" ? "qwen3-tts-0.6b/lm/" : "lm/"),
+        chosenMeta?.lmSubPath ??
+        (targetModelId === "qwen3-tts-0.6b"
+          ? "qwen3-tts-0.6b/lm/"
+          : targetModelId === "gpt-sovits-v2proplus"
+            ? "gpt-sovits-v2proplus/"
+            : "lm/"),
       wasmUrl: resolvedWasmUrl,
       modelBaseUrls,
       fetchTimeoutMs,
@@ -1047,18 +1234,22 @@ function buildSynthOptions(): SynthOptions {
         ? "Korean"
         : "English";
   const isQwen = state.selectedModel === "qwen3-tts-0.6b";
-  const defaultTopK = isQwen ? 50 : 10;
+  const isGsv = state.selectedModel === "gpt-sovits-v2proplus";
+  const defaultTopK = isQwen ? 50 : isGsv ? 15 : 10;
   const options: SynthOptions = {
     mode: isQwen ? state.selectedMode : undefined,
     lang,
+    refLang: isGsv ? "auto" : undefined,
     greedy: refs.greedyCheckbox.checked,
-    temperature: Number(refs.tempInput.value || 0.9),
+    temperature: Number(refs.tempInput.value || (isGsv ? 1.0 : 0.9)),
     topK: Math.max(1, Math.round(Number(refs.topkInput.value || defaultTopK))),
     topP: 1.0,
-    repetitionPenalty: 1.05,
+    repetitionPenalty: isGsv ? 1.35 : 1.05,
+    noiseScale: isGsv ? 0.5 : undefined,
+    speed: isGsv ? 1.0 : undefined,
     seed: Math.max(0, Math.round(Number(refs.seedInput.value || 42))),
     minFrames: isQwen ? 2 : 6,
-    maxFrames: Math.max(12, Math.round(Number(refs.maxFramesInput.value || 400))),
+    maxFrames: Math.max(12, Math.round(Number(refs.maxFramesInput.value || (isGsv ? 300 : 400)))),
     trimRefSilence: false,
   };
   if (
@@ -1097,12 +1288,25 @@ function synthesize(): Promise<SynthTelemetry | null> {
   resetStageStepper();
   updateButtons();
 
-  const sliced = sliceTrimmedSamples(
-    state.refDecoded.samples24k,
-    state.refTrimStartSec,
-    state.refTrimEndSec
-  );
-  const refWavBytes = encodeMonoWavPcm16(sliced, TARGET_SAMPLE_RATE);
+  const refWavBytes =
+    state.selectedModel === "gpt-sovits-v2proplus"
+      ? encodeMonoWavPcm16(
+          sliceTrimmedSamplesAtRate(
+            state.refDecoded.monoNative,
+            state.refDecoded.sourceSampleRate,
+            state.refTrimStartSec,
+            state.refTrimEndSec
+          ),
+          state.refDecoded.sourceSampleRate
+        )
+      : encodeMonoWavPcm16(
+          sliceTrimmedSamples(
+            state.refDecoded.samples24k,
+            state.refTrimStartSec,
+            state.refTrimEndSec
+          ),
+          TARGET_SAMPLE_RATE
+        );
   const options = buildSynthOptions();
 
   return new Promise<SynthTelemetry | null>((resolve, reject) => {
@@ -1159,7 +1363,9 @@ function triggerDownload(): boolean {
   if (!state.lastWavBytes) {
     return false;
   }
-  const filename = `voice-clone-${state.loadStats?.backend ?? "out"}-${Date.now()}.wav`;
+  const srKhz = Math.round((state.lastTelemetry?.sampleRate || TARGET_SAMPLE_RATE) / 1000);
+  const modelTag = state.lastTelemetry?.model || state.loadedModel || state.selectedModel;
+  const filename = `voice-clone-${modelTag}-${srKhz}khz-${state.loadStats?.backend ?? "out"}-${Date.now()}.wav`;
   const blob = new Blob([state.lastWavBytes.slice()], { type: "audio/wav" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -1280,11 +1486,14 @@ function attachWorkerHandlers(targetWorker: Worker): void {
         new Blob([msg.wavBytes.slice()], { type: "audio/wav" })
       );
       refs.outAudio.src = state.outBlobUrl;
-      refs.outDurationLabel.textContent = `${msg.telemetry.audioDurationSec.toFixed(2)} s · 24 kHz`;
+      const srKhz = Math.round((msg.telemetry.sampleRate || TARGET_SAMPLE_RATE) / 1000);
+      refs.outDurationLabel.textContent = `${msg.telemetry.audioDurationSec.toFixed(2)} s · ${srKhz} kHz`;
       drawOutputWaveform(refs.outWaveformCanvas, state.outSamples);
       renderTelemetry(msg.telemetry);
 
       refs.stageEncoding.className = "stage-step done";
+      refs.stageSv.className =
+        msg.telemetry.model === "gpt-sovits-v2proplus" ? "stage-step done" : "stage-step hidden";
       refs.stageGenerating.className = "stage-step done";
       refs.stageDecoding.className = "stage-step done";
       const modeTag = msg.telemetry.mode ? ` · ${msg.telemetry.mode}` : "";
@@ -1370,6 +1579,18 @@ function bindEvents(): void {
       selectModel("qwen3-tts-0.6b");
     }
   });
+  refs.modelCardGsv.addEventListener("click", (ev) => {
+    if ((ev.target as HTMLElement).closest("select,button")) {
+      return;
+    }
+    selectModel("gpt-sovits-v2proplus");
+  });
+  refs.modelCardGsv.addEventListener("keydown", (ev) => {
+    if (ev.target === refs.modelCardGsv && (ev.key === "Enter" || ev.key === " ")) {
+      ev.preventDefault();
+      selectModel("gpt-sovits-v2proplus");
+    }
+  });
   refs.qwenModeXvectorBtn.addEventListener("click", () => selectMode("xvector"));
   refs.qwenModeIclBtn.addEventListener("click", () => selectMode("icl"));
 
@@ -1383,6 +1604,13 @@ function bindEvents(): void {
   refs.qwenVariantSelect.addEventListener("change", () => {
     state.selectedModel = "qwen3-tts-0.6b";
     state.selectedVariant = refs.qwenVariantSelect.value as ModelVariantId;
+    state.modelLoaded = false;
+    renderModelSelection();
+    updateButtons();
+  });
+  refs.sovitsVariantSelect.addEventListener("change", () => {
+    state.selectedModel = "gpt-sovits-v2proplus";
+    state.selectedVariant = refs.sovitsVariantSelect.value as ModelVariantId;
     state.modelLoaded = false;
     renderModelSelection();
     updateButtons();
@@ -1816,17 +2044,23 @@ async function initApp(): Promise<void> {
   }
   if (params.get("temperature")) {
     refs.tempInput.value = params.get("temperature")!;
+  } else if (state.selectedModel === "gpt-sovits-v2proplus") {
+    refs.tempInput.value = "1.0";
   }
   if (params.get("topK")) {
     refs.topkInput.value = params.get("topK")!;
   } else if (state.selectedModel === "qwen3-tts-0.6b") {
     refs.topkInput.value = "50";
+  } else if (state.selectedModel === "gpt-sovits-v2proplus") {
+    refs.topkInput.value = "15";
   }
   if (params.get("seed")) {
     refs.seedInput.value = params.get("seed")!;
   }
   if (params.get("maxFrames")) {
     refs.maxFramesInput.value = params.get("maxFrames")!;
+  } else if (state.selectedModel === "gpt-sovits-v2proplus") {
+    refs.maxFramesInput.value = "300";
   }
   if (params.get("greedy") === "1") {
     refs.greedyCheckbox.checked = true;

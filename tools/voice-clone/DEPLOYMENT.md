@@ -1,10 +1,10 @@
 # Deployment Guide (`voice-clone`)
 
-This guide covers hosting the coexisting quantized **`M5-TTS-50M-VoiceClone`** and **`Qwen3-TTS-12Hz-0.6B-Base`** model bundles on **Cloudflare R2** (primary) with **Hugging Face Hub** (automatic failover mirror) sharing a single deduplicated 6-shard 12Hz audio codec (`0 B` duplication), and building the static web bundle (`web/dist/`).
+This guide covers hosting the coexisting quantized **`M5-TTS-50M-VoiceClone`** (`24 kHz`), **`Qwen3-TTS-12Hz-0.6B-Base`** (`24 kHz`), and **`GPT-SoVITS v2ProPlus`** (`32 kHz`, MIT, RoBERTa omitted) model bundles on **Cloudflare R2** (primary) with **Hugging Face Hub** (automatic failover mirror) sharing a single deduplicated 6-shard 12Hz audio codec for M5/Qwen3 (`0 B` duplication), and building the static web bundle (`web/dist/`).
 
 ## Architecture Overview
 
-- **Static Web Bundle (`web/dist/`)**: Self-contained Vite + TypeScript + WebAssembly app (`base: './'`, ~27–28 MiB raw). Runs cleanly both standalone and inside an embedded iframe.
+- **Static Web Bundle (`web/dist/`)**: Self-contained Vite + TypeScript + WebAssembly app (`base: './'`, ~30–31 MiB raw). Runs cleanly both standalone and inside an embedded iframe.
 - **Primary Model Host (Cloudflare R2)**: Bucket `mm-models` served at `https://models.mediocremaker.org/voice-clone` (zero egress fees, immutable 1-year caching on content-addressed shards).
 - **Mirror Fallback Host (Hugging Face Hub)**: Public repository `Mediocre-Maker/voice-clone-weights` served at `https://huggingface.co/Mediocre-Maker/voice-clone-weights/resolve/main`.
 - **Automatic Client Failover (`crates/voice-wasm/js/loader.js`)**: Fails over automatically from Primary to Mirror on network/CORS errors, request timeout (`15 s` default), HTTP `403`/`408`/`429`/`5xx`, invalid manifest JSON, or SHA-256 mismatch on any manifest or shard. All shards are verified against their SHA-256 hash and cached strictly by content hash (never by origin URL) so failover never duplicates the shared 12Hz codec.
@@ -24,9 +24,9 @@ cargo run --release -p voice-cli -- prep \
 
 Expected M5 output: `manifest.json`, `codec/` (`6` shards + `manifest.json` + `config.json`), and `lm/` (`5` shards + `manifest.json` + `config.json` + `conditioning.json` + `tokenizer/tokenizer.json`), ~`261 MiB` total shards.
 
-### Coexisting Multi-Model Layout (`M5-TTS-50M` + `Qwen3-TTS-0.6B`)
+### Coexisting 3-Model Layout (`M5-TTS-50M` + `Qwen3-TTS-0.6B` + `GPT-SoVITS v2ProPlus`)
 
-Export Qwen3 reusing the exact `6`-shard `q4` codec from `out-q4/codec`, then stage both models under one root directory so `codec/` is stored and uploaded **once** (`0 B` duplication):
+Export Qwen3 reusing the exact `6`-shard `q4` codec from `out-q4/codec`, export `GPT-SoVITS v2ProPlus` (`32 kHz`, stage-partitioned, RoBERTa omitted), then stage all three models under one root directory so `codec/` is stored and uploaded **once** (`0 B` duplication) and `0` RoBERTa files are present:
 
 ```bash
 cargo run --release -p voice-cli -- prep \
@@ -38,16 +38,26 @@ cargo run --release -p voice-cli -- prep \
   --chunked \
   --group-size 32 \
   --json
+
+cargo run --release -p voice-cli -- prep \
+  --model gpt-sovits-v2proplus \
+  --model-dir /path/to/gpt-sovits-folded-safetensors \
+  --out-dir /path/to/gptsovits-q4 \
+  --dtype q4 \
+  --chunked \
+  --group-size 32 \
+  --json
 ```
 
-Coexisting `weights/` layout (`38` unique shards, `879.96 MiB` total):
+Coexisting 3-model `weights/` layout (`48` unique shards, `1,109.35 MiB` total):
 
-- `manifest.json` (root bundle manifest listing shared 12Hz codec, M5 `lm/`, and `qwen3-tts-0.6b/lm/`)
+- `manifest.json` (root bundle manifest listing shared 12Hz codec, M5 `lm/`, `qwen3-tts-0.6b/lm/`, and `gpt-sovits-v2proplus/`)
 - `codec/` (`6` shared shards, `147.34 MiB`, `codec_id: qwen3-tts-tokenizer-12hz-v2`, SHA-256 `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`)
 - `lm/` (`5` M5-TTS-50M shards, `113.61 MiB`)
 - `qwen3-tts-0.6b/lm/` (`27` Qwen3-TTS-0.6B shards, `619.00 MiB`) + `qwen3-tts-0.6b/manifest.json` (`codec.dir: "../codec"`)
+- `gpt-sovits-v2proplus/` (`10` stage-partitioned Q4 shards, `229.39 MiB`: `cnhubert` 3, `eres2netv2` 1, `t2s` 3, `sovits` 3; `0` RoBERTa files, `t2s.bert_proj.bias` retained)
 
-Both `publish_r2.py` and `publish_hf.py` accept either a pre-staged coexisting `--weights-dir` or separate `--weights-dir /path/to/out-q4 --qwen3-dir /path/to/qwen3-q4`, verify byte-for-byte shared codec equality, and assert `shared_codec_duplicate_uploads = 0`.
+Both `publish_r2.py` and `publish_hf.py` accept either a pre-staged coexisting `--weights-dir` or separate `--weights-dir /path/to/out-q4 --qwen3-dir /path/to/qwen3-q4 --gptsovits-dir /path/to/gptsovits-q4`, verify byte-for-byte shared codec equality and RoBERTa omission, and assert `shared_codec_duplicate_uploads = 0` and `roberta_files = 0`.
 
 ## 2. Configure Cloudflare R2 (`mm-models`)
 
@@ -133,12 +143,12 @@ npm run build
 Verify `tools/voice-clone/web/dist/`:
 - `index.html` sits at the root and references relative `./` URLs (`./assets/...`).
 - Bundled CC-BY-4.0 sample WAVs sit at `samples/en-sample-ref.wav` and `samples/ko-sample-ref.wav`.
-- Total size is ~`27–28 MiB` (well below `200 MiB`).
+- Total size is ~`30–31 MiB` (well below `200 MiB`).
 - Every file extension belongs to the standard static-host allowlist (`html`, `js`, `css`, `wasm`, `wav`, etc.).
 
 ## 7. Failover Verification Checklist
 
-1. **Normal Primary Load & Shared Codec Switch**: Open the deployed page with default settings, load `M5-TTS-50M` (`net=11`: `5` LM + `6` codec), switch to `Qwen3-TTS-0.6B`, and confirm the UI displays `Shared 12Hz Codec: 6/6 Cached · 0 B re-downloaded` while fetching only the `27` Qwen3 LM shards (`codec_net=0`).
+1. **Normal Primary Load & Shared Codec Switch**: Open the deployed page with default settings, load `M5-TTS-50M` (`net=11`: `5` LM + `6` codec), switch to `Qwen3-TTS-0.6B`, and confirm the UI displays `Shared 12Hz Codec: 6/6 Cached · 0 B re-downloaded` while fetching only the `27` Qwen3 LM shards (`codec_net=0`). Switch to `GPT-SoVITS v2ProPlus` (`?model=gpt-sovits-v2proplus`), confirm `10` Q4 shards load (`0` RoBERTa) and synthesize `32 kHz` EN/KO audio stage-by-stage (`cnhubert -> eres2netv2 -> t2s -> sovits`).
 2. **Warm Reload Cache Check**: Switch back to `M5-TTS-50M` (or reload) and confirm telemetry shows `Shard Source: Browser Cache`, `0 net`, and `Shared 12Hz Codec: 6/6 Cached · 0 B re-downloaded`.
-3. **Forced Mirror Failover Test**: Open with `?modelBase=https://invalid.example/voice-clone&fetchTimeoutMs=2000` (leaving mirror enabled) after clearing cache; confirm automatic failover to `Mirror (HF)`, SHA-256 verification passing, and clean synthesis on both `M5-TTS-50M` and `Qwen3-TTS-0.6B`.
+3. **Forced Mirror Failover Test**: Open with `?modelBase=https://invalid.example/voice-clone&fetchTimeoutMs=2000` (leaving mirror enabled) after clearing cache; confirm automatic failover to `Mirror (HF)`, SHA-256 verification passing, and clean synthesis on `M5-TTS-50M`, `Qwen3-TTS-0.6B`, and `GPT-SoVITS v2ProPlus`.
 4. **Mirror-Disabled Test**: Pass explicit empty `?modelMirror=` to verify single-endpoint behavior when debugging primary CORS/WAF headers.

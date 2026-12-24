@@ -86,6 +86,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             type: "load_progress",
             progress: {
               stage: p.stage,
+              shardStage: p.shardStage,
               backend: p.backend,
               shardIndex: p.shardIndex,
               shardsLoaded: p.shardsLoaded,

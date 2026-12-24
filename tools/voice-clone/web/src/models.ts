@@ -16,7 +16,7 @@ export {
 };
 
 export interface ModelRegistryEntry {
-  id: ModelId | "gpt-sovits-v2proplus";
+  id: ModelId;
   displayName: string;
   status: "available" | "upcoming";
   variants: ModelVariantId[];
@@ -44,8 +44,8 @@ export const MODEL_REGISTRY: ModelRegistryEntry[] = [
   {
     id: "gpt-sovits-v2proplus",
     displayName: "GPT-SoVITS v2ProPlus",
-    status: "upcoming",
-    variants: ["f16"],
+    status: "available",
+    variants: ["q4", "q8", "f16"],
     shares12HzCodec: false,
     supportsCustomCheckpoint: true,
   },
@@ -144,15 +144,21 @@ export async function probeAllModels(
       id,
       available: id === "q4",
       subpath: "",
-      codecSubPath: "codec/",
-      lmSubPath: modelId === "qwen3-tts-0.6b" ? "qwen3-tts-0.6b/lm/" : "lm/",
+      codecSubPath: modelId === "gpt-sovits-v2proplus" ? "" : "codec/",
+      lmSubPath:
+        modelId === "qwen3-tts-0.6b"
+          ? "qwen3-tts-0.6b/lm/"
+          : modelId === "gpt-sovits-v2proplus"
+            ? "gpt-sovits-v2proplus/"
+            : "lm/",
     }));
 
   const rootCodec = await probeManifest(endpoints, "codec/manifest.json", fetchTimeoutMs);
   if (rootCodec.ok) {
-    const [rootLm, qwenLm] = await Promise.all([
+    const [rootLm, qwenLm, gsvRoot] = await Promise.all([
       probeManifest(endpoints, "lm/manifest.json", fetchTimeoutMs),
       probeManifest(endpoints, "qwen3-tts-0.6b/lm/manifest.json", fetchTimeoutMs),
+      probeManifest(endpoints, "gpt-sovits-v2proplus/manifest.json", fetchTimeoutMs),
     ]);
 
     const m5Variants: ProbedVariant[] = candidates.map((id) => {
@@ -188,23 +194,45 @@ export async function probeAllModels(
       };
     });
 
+    const gsvVariants: ProbedVariant[] = candidates.map((id) => {
+      const hit = gsvRoot.ok && gsvRoot.packageKind === "gpt-sovits-v2proplus" && gsvRoot.dtype === id;
+      return {
+        id,
+        available: hit,
+        subpath: "",
+        codecSubPath: "",
+        lmSubPath: "gpt-sovits-v2proplus/",
+      };
+    });
+
     return {
       "m5-tts-50m": m5Variants.some((v) => v.available) ? m5Variants : makeDefault("m5-tts-50m"),
       "qwen3-tts-0.6b": qwenVariants.some((v) => v.available)
         ? qwenVariants
         : makeDefault("qwen3-tts-0.6b"),
+      "gpt-sovits-v2proplus": gsvVariants.some((v) => v.available)
+        ? gsvVariants
+        : makeDefault("gpt-sovits-v2proplus"),
     };
   }
+
+  // Standalone GPT-SoVITS check when no root shared 12Hz codec exists.
+  const [gsvSubRoot, gsvDirectRoot] = await Promise.all([
+    probeManifest(endpoints, "gpt-sovits-v2proplus/manifest.json", fetchTimeoutMs),
+    probeManifest(endpoints, "manifest.json", fetchTimeoutMs),
+  ]);
 
   // Multi-variant subdirectory fallback (q4/, q8/, f16/).
   const m5List: ProbedVariant[] = [];
   const qwenList: ProbedVariant[] = [];
+  const gsvList: ProbedVariant[] = [];
   for (const id of candidates) {
     const sub = `${id}/`;
-    const [cSub, lmSub, qSub] = await Promise.all([
+    const [cSub, lmSub, qSub, gSub] = await Promise.all([
       probeManifest(endpoints, `${sub}codec/manifest.json`, fetchTimeoutMs),
       probeManifest(endpoints, `${sub}lm/manifest.json`, fetchTimeoutMs),
       probeManifest(endpoints, `${sub}qwen3-tts-0.6b/lm/manifest.json`, fetchTimeoutMs),
+      probeManifest(endpoints, `${sub}gpt-sovits-v2proplus/manifest.json`, fetchTimeoutMs),
     ]);
     m5List.push({
       id,
@@ -220,11 +248,39 @@ export async function probeAllModels(
       codecSubPath: "codec/",
       lmSubPath: qSub.ok ? "qwen3-tts-0.6b/lm/" : "lm/",
     });
+    if (gsvSubRoot.ok && gsvSubRoot.packageKind === "gpt-sovits-v2proplus" && gsvSubRoot.dtype === id) {
+      gsvList.push({
+        id,
+        available: true,
+        subpath: "",
+        codecSubPath: "",
+        lmSubPath: "gpt-sovits-v2proplus/",
+      });
+    } else if (gsvDirectRoot.ok && gsvDirectRoot.packageKind === "gpt-sovits-v2proplus" && gsvDirectRoot.dtype === id) {
+      gsvList.push({
+        id,
+        available: true,
+        subpath: "",
+        codecSubPath: "",
+        lmSubPath: "",
+      });
+    } else {
+      gsvList.push({
+        id,
+        available: gSub.ok && gSub.packageKind === "gpt-sovits-v2proplus",
+        subpath: sub,
+        codecSubPath: "",
+        lmSubPath: "gpt-sovits-v2proplus/",
+      });
+    }
   }
 
   return {
     "m5-tts-50m": m5List.some((v) => v.available) ? m5List : makeDefault("m5-tts-50m"),
     "qwen3-tts-0.6b": qwenList.some((v) => v.available) ? qwenList : makeDefault("qwen3-tts-0.6b"),
+    "gpt-sovits-v2proplus": gsvList.some((v) => v.available)
+      ? gsvList
+      : makeDefault("gpt-sovits-v2proplus"),
   };
 }
 

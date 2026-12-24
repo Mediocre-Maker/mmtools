@@ -4,6 +4,7 @@ const AUTO_TRIM_PAD_MS = 80;
 
 export interface DecodedReferenceAudio {
   samples24k: Float32Array;
+  monoNative: Float32Array;
   sourceSampleRate: number;
   sourceChannels: number;
   rawDurationSec: number;
@@ -212,6 +213,7 @@ export async function decodeAudioToMono24k(buffer: ArrayBuffer): Promise<Decoded
 
   return {
     samples24k,
+    monoNative: monoRaw,
     sourceSampleRate,
     sourceChannels,
     rawDurationSec,
@@ -275,9 +277,21 @@ export function sliceTrimmedSamples(
   startSec: number,
   endSec: number
 ): Float32Array {
-  const s = Math.max(0, Math.min(samples24k.length - 1, Math.round(startSec * TARGET_SAMPLE_RATE)));
-  const e = Math.max(s + 1, Math.min(samples24k.length, Math.round(endSec * TARGET_SAMPLE_RATE)));
-  return samples24k.slice(s, e);
+  return sliceTrimmedSamplesAtRate(samples24k, TARGET_SAMPLE_RATE, startSec, endSec);
+}
+
+export function sliceTrimmedSamplesAtRate(
+  samples: Float32Array,
+  sampleRate: number,
+  startSec: number,
+  endSec: number
+): Float32Array {
+  if (samples.length === 0) {
+    return samples.slice();
+  }
+  const s = Math.max(0, Math.min(samples.length - 1, Math.round(startSec * sampleRate)));
+  const e = Math.max(s + 1, Math.min(samples.length, Math.round(endSec * sampleRate)));
+  return samples.slice(s, e);
 }
 
 export function encodeMonoWavPcm16(

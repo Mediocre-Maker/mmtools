@@ -149,16 +149,31 @@
             </p>
           </article>
 
-          <article class="model-card upcoming" role="listitem" data-model-id="gpt-sovits-v2proplus">
+          <article
+            id="model-card-gptsovits"
+            class="model-card selectable"
+            role="button"
+            tabindex="0"
+            aria-pressed="false"
+            data-model-id="gpt-sovits-v2proplus"
+          >
             <div class="model-card-top">
               <div>
                 <h3 class="model-name">GPT-SoVITS v2ProPlus</h3>
-                <p id="sovits-meta" class="model-meta">1-min fine-tuned custom voices</p>
+                <p id="sovits-meta" class="model-meta">303M params · 32 kHz · EN / KO · MIT</p>
               </div>
-              <span id="sovits-status-pill" class="pill pill-upcoming">Upcoming</span>
+              <span id="sovits-status-pill" class="pill pill-accent">Available · Switch</span>
+            </div>
+            <div class="variant-row">
+              <label id="sovits-variant-label" for="sovits-variant-select">Precision</label>
+              <select id="sovits-variant-select" class="select-input compact-select" aria-label="GPT-SoVITS precision">
+                <option value="q4">Q4 (default)</option>
+                <option value="q8" disabled>Q8 (unavailable)</option>
+                <option value="f16" disabled>F16 (unavailable)</option>
+              </select>
             </div>
             <p id="sovits-note" class="model-note">
-              Custom checkpoint loader hook (.ckpt / .safetensors slot reserved).
+              Stage-by-stage &lt; 4 GiB runtime (cnhubert -&gt; eres2netv2 -&gt; t2s -&gt; sovits · 10 shards · ~229 MiB).
             </p>
           </article>
         </div>
@@ -429,6 +444,10 @@
               <div class="stage-step" id="stage-encoding">
                 <span class="stage-dot"></span>
                 <span id="stage-encoding-label">Encoding reference</span>
+              </div>
+              <div class="stage-step hidden" id="stage-sv">
+                <span class="stage-dot"></span>
+                <span id="stage-sv-label">2. eres2netv2 (SV)</span>
               </div>
               <div class="stage-step" id="stage-generating">
                 <span class="stage-dot"></span>

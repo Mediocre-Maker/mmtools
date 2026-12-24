@@ -609,6 +609,7 @@ html.is-embedded .card {
   font-size: 0.74rem;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .chip-btn:hover {
@@ -804,8 +805,14 @@ html.is-embedded .card {
 
 .quick-samples {
   display: flex;
+  align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.quick-samples .compact-select {
+  min-width: 102px;
+  max-width: 136px;
 }
 
 .advanced-grid {
@@ -831,6 +838,10 @@ html.is-embedded .card {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+}
+
+.stepper.four-stages {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .stage-step {
@@ -965,7 +976,8 @@ html.is-embedded .card {
   }
 
   .trim-sliders,
-  .stepper {
+  .stepper,
+  .stepper.four-stages {
     grid-template-columns: 1fr;
   }
 

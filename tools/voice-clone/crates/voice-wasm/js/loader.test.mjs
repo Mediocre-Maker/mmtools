@@ -419,9 +419,10 @@ test("GPT-SoVITS staged synthesis loads/unloads 1 stage at a time, 32 kHz, warm=
     assert.equal(wavBytes.byteLength, 64);
     assert.equal(telemetry.sampleRate, 32000);
     assert.equal(telemetry.eosHit, true);
+    assert.equal(telemetry.hubertMs, 12);
     assert.equal(state.maxConcurrentStages, 1);
     assert.equal(fetchedPaths.length, 0);
-    assert.deepEqual(stagesSeen, ["cnhubert", "eres2netv2", "generating", "sovits"]);
+    assert.deepEqual(stagesSeen, ["cnhubert", "eres2netv2", "t2s", "sovits"]);
     assert.deepEqual(
       events.filter((e) => e.startsWith("stage_")),
       [
@@ -666,5 +667,46 @@ test("R2 Primary HTTP 503 and SHA-256 mismatch fail over to HF Mirror for both M
     assert.ok(qwen.loadStats.manifestFailovers >= 1);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test("auto backend falls back to cpu when navigator.gpu.requestAdapter hangs", async () => {
+  const { files } = await buildFixtures();
+  const store = await createShardCacheStore("auto");
+  const events = [];
+  const wasmModule = makeFakeWasm(events);
+  const origFetch = globalThis.fetch;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      gpu: {
+        requestAdapter: () => new Promise(() => {}),
+      },
+    },
+  });
+  globalThis.fetch = async (url) => {
+    const rel = new URL(url).pathname.replace(/^\/primary\//, "");
+    const data = files.get(rel);
+    return data ? new Response(data.slice(), { status: 200 }) : new Response("nf", { status: 404 });
+  };
+  try {
+    const loaded = await loadVoiceCloneBundle({
+      wasmModule,
+      modelId: "m5-tts-50m",
+      modelBaseUrl: "https://mock.local/primary/",
+      backend: "auto",
+      gpuProbeTimeoutMs: 40,
+      cacheStore: store,
+    });
+    assert.equal(events[0], "create:cpu");
+    assert.equal(loaded.loadStats.requestedBackend, "auto");
+    assert.equal(loaded.loadStats.backend, "cpu");
+    assert.equal(loaded.loadStats.fallbackReason, "webgpu_adapter_timeout_40ms");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origNavDesc) {
+      Object.defineProperty(globalThis, "navigator", origNavDesc);
+    }
   }
 });

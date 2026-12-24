@@ -1,5 +1,5 @@
 export type UiLang = "en" | "ko";
-export type ModelId = "m5-tts-50m" | "qwen3-tts-0.6b";
+export type ModelId = "m5-tts-50m" | "qwen3-tts-0.6b" | "gpt-sovits-v2proplus";
 export type Qwen3CloneMode = "xvector" | "icl";
 export type TargetLangOption =
   | "auto"
@@ -35,6 +35,13 @@ export interface FailoverEvent {
   reason: string;
 }
 
+export interface GsvStageInfo {
+  stage: string;
+  shard_indices: number[];
+  shard_count: number;
+  total_shard_bytes: number;
+}
+
 export interface LoadStats {
   modelId: ModelId;
   backend: string;
@@ -61,7 +68,7 @@ export interface LoadStats {
   codecBytesTotal: number;
   codecBytesCached: number;
   codecBytesRedownloaded: number;
-  codecSource: ShardSourceLabel;
+  codecSource: ShardSourceLabel | "Integrated (32 kHz)";
   modelShardsTotal: number;
   modelShardsCached: number;
   modelShardsNetwork: number;
@@ -74,6 +81,9 @@ export interface LoadStats {
   codecMaxTensorBufferBytes: number;
   lmMaxTensorBufferBytes: number;
   lmHostEmbeddingBytes: number;
+  sampleRate?: number;
+  stagedExecution?: boolean;
+  stages?: GsvStageInfo[];
   shardSource: ShardSourceLabel;
   activeSource: ShardSourceLabel;
   manifestSource: "Primary (R2)" | "Mirror (HF)";
@@ -92,11 +102,14 @@ export interface LoadStats {
 export interface SynthOptions {
   mode?: Qwen3CloneMode;
   lang: string;
+  refLang?: string;
   greedy: boolean;
   temperature: number;
   topK: number;
   topP?: number;
   repetitionPenalty?: number;
+  noiseScale?: number;
+  speed?: number;
   seed: number;
   minFrames: number;
   maxFrames: number;
@@ -106,6 +119,7 @@ export interface SynthOptions {
 
 export interface SynthProgressEvent {
   stage: "encoding" | "generating" | "decoding";
+  subStage?: string;
   framesGenerated: number;
   maxFrames: number;
   refFrames?: number;
@@ -121,6 +135,7 @@ export interface SynthTelemetry extends LoadStats {
   model: string;
   mode: Qwen3CloneMode | null;
   encodeMs: number;
+  hubertMs?: number | null;
   speakerEncoderMs: number | null;
   codecEncodeMs: number | null;
   lmMs: number;
@@ -150,11 +165,14 @@ export interface SynthTelemetry extends LoadStats {
   wasmMemoryBytes: number;
   maxTensorBufferBytes: number;
   hostEmbeddingBytes: number;
+  stagedExecution?: boolean;
+  stageLoadMs?: Record<string, number>;
   synthesisStages?: SynthProgressEvent[];
 }
 
 export interface LoadProgressEvent {
   stage: "init" | "codec" | "lm";
+  shardStage?: string;
   backend?: string;
   shardIndex?: number;
   shardsLoaded?: number;
@@ -187,6 +205,9 @@ export interface ManifestSummary {
   modelBytesTotal: number;
   codecId: string;
   sharedCodecSha256: string;
+  sampleRate?: number;
+  stagedExecution?: boolean;
+  stages?: GsvStageInfo[];
 }
 
 export type WorkerRequest =

@@ -124,8 +124,14 @@ export interface UiStrings {
   statusSelectedLoaded: string;
   statusAvailableSwitch: string;
   loadPrivacyNoteQwen3: string;
+  loadPrivacyNoteGsv: string;
   sovitsMeta: string;
   sovitsNote: string;
+  refTextRequiredGsv: string;
+  stageGsvHubert: string;
+  stageGsvSv: string;
+  stageGsvT2s: string;
+  stageGsvSovits: string;
   targetLangLabel: string;
   targetLangAuto: string;
   refTextRequiredIcl: string;
@@ -222,10 +228,10 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     codecPending: "12Hz Codec: Pending",
     sourcePending: "Source: Not loaded",
     sourceLabelPrefix: "Source",
-    m5Meta: "50M params · EN / KO · WebGPU & CPU",
+    m5Meta: "50M params · 24 kHz · EN / KO · WebGPU & CPU",
     statusActive: "Active",
     variantLabel: "Precision",
-    qwenMeta: "600M params · 10 langs · x-vector & ICL",
+    qwenMeta: "600M params · 24 kHz · 10 langs · x-vector & ICL",
     qwenNote: "Shares the exact 12Hz audio codec cache (0 B codec re-download).",
     qwenModeXvector: "x-vector",
     qwenModeIcl: "ICL",
@@ -237,8 +243,15 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     statusAvailableSwitch: "Available · Switch",
     loadPrivacyNoteQwen3:
       "~766 MiB total (~619 MiB delta if 12Hz codec cached) · 100% local, your voice is never uploaded",
-    sovitsMeta: "1-min fine-tuned custom voices",
-    sovitsNote: "Custom checkpoint loader hook (.ckpt / .safetensors slot reserved).",
+    loadPrivacyNoteGsv:
+      "~229 MiB one-time download (10 Q4 shards · 32 kHz staged < 4 GiB) · 100% local, your voice is never uploaded",
+    sovitsMeta: "303M params · 32 kHz · EN / KO · MIT",
+    sovitsNote: "Stage-by-stage < 4 GiB runtime (cnhubert -> eres2netv2 -> t2s -> sovits · 10 shards · ~229 MiB).",
+    refTextRequiredGsv: "Reference Transcript (Required for GPT-SoVITS)",
+    stageGsvHubert: "1. cnhubert (SSL)",
+    stageGsvSv: "2. eres2netv2 (SV)",
+    stageGsvT2s: "3. t2s (GPT AR)",
+    stageGsvSovits: "4. sovits (32 kHz)",
     targetLangLabel: "Language",
     targetLangAuto: "Auto (EN / KO)",
     refTextRequiredIcl: "Reference Transcript (Required for ICL)",
@@ -335,10 +348,10 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     codecPending: "12Hz 코덱: 대기",
     sourcePending: "소스: 미로드",
     sourceLabelPrefix: "소스",
-    m5Meta: "50M 파라미터 · 영어 / 한국어 · WebGPU & CPU",
+    m5Meta: "50M 파라미터 · 24 kHz · 영어 / 한국어 · WebGPU & CPU",
     statusActive: "사용 가능",
     variantLabel: "양자화",
-    qwenMeta: "600M 파라미터 · 10개 언어 · x-vector & ICL",
+    qwenMeta: "600M 파라미터 · 24 kHz · 10개 언어 · x-vector & ICL",
     qwenNote: "동일한 12Hz 오디오 코덱 캐시를 공유합니다 (코덱 재다운로드 0 B).",
     qwenModeXvector: "x-vector",
     qwenModeIcl: "ICL",
@@ -350,8 +363,15 @@ export const STRINGS: Record<UiLang, UiStrings> = {
     statusAvailableSwitch: "전환 가능",
     loadPrivacyNoteQwen3:
       "총 약 766 MiB (12Hz 코덱 캐시 시 약 619 MiB 추가) · 100% 로컬 실행, 음성은 절대 업로드되지 않습니다",
-    sovitsMeta: "1분 파인튜닝 커스텀 보이스",
-    sovitsNote: "커스텀 체크포인트 로더 훅 (.ckpt / .safetensors 슬롯 예약됨).",
+    loadPrivacyNoteGsv:
+      "약 229 MiB 최초 1회 다운로드 (Q4 10개 샤드 · 32 kHz 단계별 < 4 GiB) · 100% 로컬 실행, 음성은 절대 업로드되지 않습니다",
+    sovitsMeta: "303M 파라미터 · 32 kHz · 영어 / 한국어 · MIT",
+    sovitsNote: "단계별 < 4 GiB 저메모리 실행 (cnhubert -> eres2netv2 -> t2s -> sovits · 10개 샤드 · ~229 MiB).",
+    refTextRequiredGsv: "참조 음성 대본 (GPT-SoVITS 필수)",
+    stageGsvHubert: "1. cnhubert (SSL)",
+    stageGsvSv: "2. eres2netv2 (화자)",
+    stageGsvT2s: "3. t2s (토큰 생성)",
+    stageGsvSovits: "4. sovits (32 kHz)",
     targetLangLabel: "언어",
     targetLangAuto: "자동 (EN / KO)",
     refTextRequiredIcl: "참조 음성 대본 (ICL 필수)",

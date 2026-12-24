@@ -1186,6 +1186,55 @@ async function loadGsvBundle({
   };
 }
 
+async function resolveEffectiveBackend(requestedBackend, probeTimeoutMs = 2500) {
+  const norm = String(requestedBackend || "auto").trim().toLowerCase();
+  if (norm !== "auto") {
+    return { effectiveBackend: requestedBackend, requestedBackend: norm, fallbackReason: null };
+  }
+  const gpu = globalThis.navigator && globalThis.navigator.gpu;
+  if (!gpu || typeof gpu.requestAdapter !== "function") {
+    return {
+      effectiveBackend: "cpu",
+      requestedBackend: "auto",
+      fallbackReason: "webgpu_unavailable",
+    };
+  }
+  let timer = null;
+  try {
+    const adapter = await Promise.race([
+      Promise.resolve().then(() => gpu.requestAdapter()),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve("__GPU_TIMEOUT__"), probeTimeoutMs);
+      }),
+    ]);
+    if (adapter === "__GPU_TIMEOUT__") {
+      return {
+        effectiveBackend: "cpu",
+        requestedBackend: "auto",
+        fallbackReason: `webgpu_adapter_timeout_${probeTimeoutMs}ms`,
+      };
+    }
+    if (!adapter) {
+      return {
+        effectiveBackend: "cpu",
+        requestedBackend: "auto",
+        fallbackReason: "webgpu_adapter_null",
+      };
+    }
+    return { effectiveBackend: "auto", requestedBackend: "auto", fallbackReason: null };
+  } catch (err) {
+    return {
+      effectiveBackend: "cpu",
+      requestedBackend: "auto",
+      fallbackReason: `webgpu_adapter_error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export async function loadVoiceCloneBundle(opts) {
   const {
     wasmModule,
@@ -1195,6 +1244,7 @@ export async function loadVoiceCloneBundle(opts) {
     onProgress = null,
     cacheStore = null,
     previousLoaded = null,
+    gpuProbeTimeoutMs = 2500,
   } = opts;
 
   const modelId = normalizeModelId(opts.modelId);
@@ -1217,8 +1267,16 @@ export async function loadVoiceCloneBundle(opts) {
   if (onProgress) {
     onProgress({ stage: "init", backend, modelId });
   }
-  const engine = await wasmModule.WasmVoiceEngine.create(backend);
-  const runtimeInfo = engine.runtime_info();
+  const probe = await resolveEffectiveBackend(backend, gpuProbeTimeoutMs);
+  const engine = await wasmModule.WasmVoiceEngine.create(probe.effectiveBackend);
+  const rawRuntimeInfo = engine.runtime_info();
+  const runtimeInfo = probe.fallbackReason
+    ? {
+        ...rawRuntimeInfo,
+        requestedBackend: probe.requestedBackend,
+        fallbackReason: rawRuntimeInfo.fallbackReason || probe.fallbackReason,
+      }
+    : rawRuntimeInfo;
 
   const stats = {
     cacheHits: 0,
@@ -1591,6 +1649,7 @@ async function synthesizeGsvStagedWithTelemetry(loaded, params) {
   }
 
   let out;
+  let hubertMs = null;
   try {
     checkCancel();
     engine.gsv_prepare_synthesis(refWavBytes, refText, targetText, optionsJson);
@@ -1607,6 +1666,7 @@ async function synthesizeGsvStagedWithTelemetry(loaded, params) {
     await streamGsvStage("cnhubert");
     checkCancel();
     const s2a = await engine.gsv_run_stage2_hubert();
+    hubertMs = typeof s2a.hubertMs === "number" ? s2a.hubertMs : null;
     peakWasmBytes = Math.max(peakWasmBytes, s2a.wasmMemoryBytes || 0);
 
     if (onProgress) {
@@ -1625,7 +1685,10 @@ async function synthesizeGsvStagedWithTelemetry(loaded, params) {
 
     await streamGsvStage("t2s");
     checkCancel();
-    const s3 = await engine.gsv_run_stage3_t2s(onProgress || null, cancelFn);
+    const s3ProgressCb = onProgress
+      ? (ev) => onProgress({ ...ev, subStage: "t2s" })
+      : null;
+    const s3 = await engine.gsv_run_stage3_t2s(s3ProgressCb, cancelFn);
     peakWasmBytes = Math.max(peakWasmBytes, s3.wasmMemoryBytes || 0);
 
     if (onProgress) {
@@ -1659,6 +1722,7 @@ async function synthesizeGsvStagedWithTelemetry(loaded, params) {
     model: m.model || "gpt-sovits-v2proplus",
     mode: m.mode ?? null,
     encodeMs: m.encodeMs,
+    hubertMs,
     speakerEncoderMs: typeof m.speakerEncoderMs === "number" ? m.speakerEncoderMs : null,
     codecEncodeMs: typeof m.codecEncodeMs === "number" ? m.codecEncodeMs : null,
     lmMs: m.lmMs,
