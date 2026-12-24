@@ -6747,6 +6747,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "voice-ko-g2p"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "voice-wasm"
 version = "0.1.0"
 dependencies = [

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/voice-core",
+    "crates/voice-ko-g2p",
     "crates/voice-cli",
     "crates/voice-wasm",
 ]

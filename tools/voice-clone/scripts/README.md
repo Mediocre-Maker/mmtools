@@ -81,6 +81,23 @@ Key outputs (written outside the repository):
 - `/tmp/voice-clone-qwen3-m0-samples/`: `cpu_*.wav`, `cuda_*.wav`, `golden_*.wav`, and `benchmark.json`.
 - `/tmp/voice-clone-qwen3-m0-fixtures/`: `model-specs.json`, `manifest.json`, and `{en_xvector,en_icl,ko_xvector,ko_icl}/stage{1,2a,2b,3,4}_*.safetensors`.
 
+## GPT-SoVITS v2ProPlus Phase M0 Baseline (`uv`)
+
+Clean-room MIT Python baseline, RoBERTa omission audit, pure-Rust `voice-ko-g2p` agreement evaluator, sequential CPU FP32 / CUDA FP16 benchmark runner, and Stage 1–4 Golden Test fixture exporter for `lj1995/GPT-SoVITS` `v2ProPlus` (`MIT`, 32 kHz native output) paired with `TencentGameMate/chinese-hubert-base` (`MIT`) and `ERes2NetV2` (`Apache-2.0`).
+
+- Uses pure-PyTorch Kaldi 80-bin Povey fbank and `scipy.signal.resample_poly` with zero GPL/LGPL/AGPL dependencies (`eunjeon`, `librosa`, `soxr`, `torchaudio`, `ko-pron`, and GPL `distance`/`cmudict` are excluded).
+- Each heavy stage runs sequentially in an isolated child subprocess so host RAM/VRAM returns cleanly between stages, and `hfl/chinese-roberta-wwm-ext-large` is loaded strictly during `--stage roberta-audit` before being omitted everywhere else.
+- Reproducible M0 evaluation (reuses the pinned `CC-BY-4.0` KO/EN reference clips from M5-TTS M0):
+
+```bash
+cd tools/voice-clone/scripts
+uv run python run_gptsovits_m0_eval.py --stage all
+```
+
+Key outputs (written outside the repository):
+- `<samples-dir>/` (`GSV_M0_SAMPLES_DIR`): `license-audit.json`, `roberta-omission-proof.json`, `g2p-comparison.json`, `m0-benchmark.json`, `m0-report.md`, and 32 kHz `cpu_*.wav` / `cuda_*.wav` / `golden_*.wav`.
+- `<fixtures-dir>/` (`GSV_M0_FIXTURES_DIR`): `model-specs.json`, `manifest.json`, and `{ko,en,cross_ko_to_en,cross_en_to_ko}/stage{1,2,3,4}_*.safetensors`.
+
 ## Notes
 
 - Output model weights, audio clips, and large tensor fixtures are excluded by `.gitignore` and never committed.

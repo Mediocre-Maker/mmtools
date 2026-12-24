@@ -45,9 +45,15 @@ No pretrained model weights are committed to Git. Converted/quantized shards are
 - **`ASLP-lab/M5-TTS-Audio-Tokenizer` / `Qwen/Qwen3-TTS-Tokenizer-12Hz`** (`Apache-2.0`)
   - Upstream repositories: <https://huggingface.co/ASLP-lab/M5-TTS-Audio-Tokenizer> (revision `1466860350eac199280b6eaa8e90e55dc5cf051e`) and <https://huggingface.co/Qwen/Qwen3-TTS-Tokenizer-12Hz> (revision `7dd38ad4e9bad454aae9cd937d0cd577604fe229`)
   - Byte-identical upstream `model.safetensors` SHA-256: `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`
+- **`lj1995/GPT-SoVITS` (`v2ProPlus`)** (`MIT`, <https://huggingface.co/lj1995/GPT-SoVITS>)
+  - Pinned revision: `8f8857563c040d542de108a2c18b0425abd6c9c5`
+  - Code upstream: <https://github.com/RVC-Boss/GPT-SoVITS> (`MIT`)
+  - Core non-Chinese FP16 components: `s1v3.ckpt` (`MIT`), `v2Pro/s2Gv2ProPlus.pth` (`MIT`), `chinese-hubert-base/pytorch_model.bin` (upstream `TencentGameMate/chinese-hubert-base`, `MIT`), and `sv/pretrained_eres2netv2w24s4ep4.ckpt` (upstream `iic/speech_eres2netv2w24s4ep4_sv_zh-cn_16k-common` / 3D-Speaker, `Apache-2.0`)
+  - `hfl/chinese-roberta-wwm-ext-large` (`Apache-2.0`) is omitted for Korean/English inference because `TextPreprocessor.get_bert_inf()` substitutes zero tensors for non-Chinese text.
 
-## 3. Software Dependencies
+## 3. Software Dependencies & Bundled Data
 
 - **Rust workspace (`Cargo.lock`)**: Strictly permissive dependencies (MIT / Apache-2.0 / BSD / ISC / Unicode / MPL-2.0 dual-licensed where applicable); `0` GPL/LGPL/AGPL-only crates.
+- **Bundled CMUdict lexicon (`crates/voice-ko-g2p/src/cmudict_lexicon.txt`)**: Compact lossless inflection-pruned subset of Carnegie Mellon University Pronouncing Dictionary (`cmudict-0.7b`, **BSD-2-Clause**, Copyright (C) 1993-2015 Carnegie Mellon University; full notice preserved in file header).
 - **Web frontend (`web/package-lock.json`)**: Strictly permissive dependencies (`typescript` Apache-2.0, `vite` and transitive packages MIT / ISC / BSD-3-Clause); `0` GPL/LGPL/AGPL-only packages.
 - **Publishing scripts (`scripts/publish_r2.py`, `scripts/publish_hf.py`)**: Python standard library for verification and `--dry-run`; optional live upload dependencies (`boto3` Apache-2.0, `huggingface_hub` Apache-2.0).
