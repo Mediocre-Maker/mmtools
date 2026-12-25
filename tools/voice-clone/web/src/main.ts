@@ -2,27 +2,50 @@ import wasmUrl from "../../crates/voice-wasm/pkg/voice_wasm_bg.wasm?url";
 import {
   MicRecorder,
   TARGET_SAMPLE_RATE,
+  computePeaks,
   decodeAudioToMono24k,
   decodeOutputWavSamples,
-  drawEmptyWaveform,
-  drawOutputWaveform,
-  drawReferenceWaveform,
+  drawBlockWave,
   encodeMonoWavPcm16,
   sliceTrimmedSamples,
   sliceTrimmedSamplesAtRate,
   type DecodedReferenceAudio,
 } from "./audio.ts";
-import { BUILTIN_SAMPLES, REFERENCE_PRESETS, STRINGS, TARGET_SAMPLES } from "./i18n.ts";
+import {
+  classifyError,
+  estimateRunSec,
+  estimateSpeechSec,
+  formatDuration,
+  framesPerSecond,
+  isPartlySaved,
+  isPhoneLike,
+  missingBytes,
+  missingMb,
+  recordTiming,
+  type FriendlyErrorKey,
+} from "./flow.ts";
+import {
+  BUILTIN_SAMPLES,
+  CHIP_TEXT,
+  PHRASES,
+  REFERENCE_PRESETS,
+  STRINGS,
+  TARGET_SAMPLES,
+  type StringKey,
+} from "./i18n.ts";
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_MIRROR_MODEL_URL,
   DEFAULT_PRIMARY_MODEL_URL,
   SHARED_CODEC_12HZ_SHA256,
+  autoBackendPrefersCpu,
   probeAllModels,
   resolveVariantEndpointUrls,
   type ProbedModelVariants,
   type ProbedVariant,
 } from "./models.ts";
+import { Player } from "./player.ts";
+import { PREVIEWS } from "./previews.ts";
 import type {
   BackendOption,
   LoadProgressEvent,
@@ -30,7 +53,9 @@ import type {
   ManifestSummary,
   ModelId,
   ModelVariantId,
+  PackageCacheState,
   Qwen3CloneMode,
+  ShardCacheReport,
   StorageOption,
   SynthOptions,
   SynthProgressEvent,
@@ -40,6 +65,37 @@ import type {
   WorkerRequest,
   WorkerResponse,
 } from "./types.ts";
+
+type VoiceSource = "sample" | "record" | "file";
+type StepNo = 1 | 2 | 3;
+type DrawerTab = "model" | "gen" | "store" | "log";
+
+const M5: ModelId = "m5-tts-50m";
+const QWEN: ModelId = "qwen3-tts-0.6b";
+const GSV: ModelId = "gpt-sovits-v2proplus";
+
+/** Reference clips outside 3-10 s clone poorly, and longer ones only cost memory. */
+const MAX_UPLOAD_REF_SEC = 10;
+const MAX_RECORD_SEC = 15;
+const MIN_RECORD_SEC = 1;
+const QUIET_PEAK = 0.01;
+/** Only used to pace the progress bar until this device has its own history. */
+const FALLBACK_RTF: Record<ModelId, number> = { [M5]: 3, [QWEN]: 15, [GSV]: 7.5 } as Record<
+  ModelId,
+  number
+>;
+
+const COLOR = {
+  cyan: "#6cf0ff",
+  cyanDim: "#4499d0",
+  yellow: "#f4ff2b",
+  ink: "#020629",
+  olive: "#9aa51c",
+  cobalt: "#0b24d6",
+  cobaltLight: "#2b4dff",
+  cut: "#0e23b8",
+  coral: "#ffa98f",
+};
 
 interface E2eSuiteStep {
   runId: string;
@@ -139,12 +195,6 @@ function fmtMs(ms: number | null | undefined): string {
   return `${ms.toFixed(1)} ms`;
 }
 
-function fmtSec(sec: number): string {
-  const mins = Math.floor(sec / 60);
-  const rem = sec % 60;
-  return `${String(mins).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
-}
-
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = "";
   const chunk = 0x8000;
@@ -195,147 +245,238 @@ const initialSelectedModel: ModelId =
 const initialModeParam = (params.get("mode") || "").trim().toLowerCase();
 const initialSelectedMode: Qwen3CloneMode = initialModeParam === "icl" ? "icl" : "xvector";
 
+interface VoiceClip {
+  decoded: DecodedReferenceAudio | null;
+  trimStartSec: number;
+  trimEndSec: number;
+  autoTrim: boolean;
+  transcript: string;
+}
+
+interface Job {
+  phase: "load" | "synth";
+  /** True when nothing had to be downloaded, so the wording says "opening" instead. */
+  savedFiles: boolean;
+  needMb: number;
+  synthStartedAt: number;
+  expectedSec: number;
+  cancelled: boolean;
+}
+
 const state = {
   uiLang: initialUiLang,
+  step: 1 as StepNo,
+  source: "sample" as VoiceSource,
+  clips: { sample: null, record: null, file: null } as Record<VoiceSource, VoiceClip | null>,
+  fileName: null as string | null,
+  fileCapped: false,
+  wordsUnknown: false,
+  /** Model choice to go back to when "I'm not sure what it says" is unticked. */
+  modelBeforeUnknown: null as { model: ModelId; mode: Qwen3CloneMode } | null,
+  promptId: "",
+  recording: false,
+  recordingText: null as string | null,
+  liveLevels: [] as number[],
+  voiceProblem: null as FriendlyErrorKey | "errTooShort" | "errTooQuiet" | null,
+  heard: false,
+  heavyAccepted: false,
+  drawerTab: "model" as DrawerTab,
+  drawerOpen: false,
   quickSampleLang: initialUiLang,
   selectedModel: initialSelectedModel as ModelId,
   selectedMode: initialSelectedMode as Qwen3CloneMode,
   loadedModel: null as ModelId | null,
+  loadedKey: null as string | null,
+  engineSuspect: false,
   workerHasLoadedEngine: false,
   workerRecycleCount: 0,
-  allVariants: {
-    "m5-tts-50m": [],
-    "qwen3-tts-0.6b": [],
-    "gpt-sovits-v2proplus": [],
-  } as ProbedModelVariants,
+  allVariants: { [M5]: [], [QWEN]: [], [GSV]: [] } as unknown as ProbedModelVariants,
   variants: [] as ProbedVariant[],
   selectedVariant: (params.get("variant") || "q4") as ModelVariantId,
+  cacheReport: null as ShardCacheReport | null,
   loadingModel: false,
+  /** A quiet background load of already saved files while the user writes. */
+  warming: false,
+  warmFailedKey: null as string | null,
   synthesizing: false,
   runningSampleDemo: false,
   modelLoaded: false,
   loadStats: null as LoadStats | null,
+  loadProgress: null as LoadProgressEvent | null,
   manifestSummary: null as ManifestSummary | null,
   refDecoded: null as DecodedReferenceAudio | null,
+  refPeaks: new Float32Array(0) as Float32Array,
   refTrimStartSec: 0,
   refTrimEndSec: 0,
   refBlobUrl: null as string | null,
   outBlobUrl: null as string | null,
-  outSamples: new Float32Array(0),
+  outRefBlobUrl: null as string | null,
+  outPeaks: new Float32Array(0) as Float32Array,
+  outRefPeaks: new Float32Array(0) as Float32Array,
+  outText: "",
+  compare: "out" as "ref" | "out",
   lastWavBytes: null as Uint8Array | null,
   lastTelemetry: null as SynthTelemetry | null,
   lastDownload: null as { filename: string; bytes: number; timestamp: number } | null,
   lastError: null as string | null,
+  failure: null as FriendlyErrorKey | null,
+  job: null as Job | null,
   synthStages: [] as SynthProgressEvent[],
   cancelCount: 0,
   lastCancelFrames: null as number | null,
   batchFramesOverride: params.get("batchFrames") ? Number(params.get("batchFrames")) : undefined,
 };
 
+const isAutomated = params.has("e2eSuite") || params.get("autorun") === "1";
+
 const refs = {
-  appTitle: el<HTMLElement>("app-title"),
-  appSubtitle: el<HTMLElement>("app-subtitle"),
-  backendBadge: el<HTMLElement>("backend-badge"),
+  app: el<HTMLElement>("app"),
+  topBar: el<HTMLElement>("top-bar"),
+  main: el<HTMLElement>("main"),
+  bottomBar: el<HTMLElement>("bottom-bar"),
+  liveStatus: el<HTMLElement>("live-status"),
   langBtnEn: el<HTMLButtonElement>("lang-btn-en"),
   langBtnKo: el<HTMLButtonElement>("lang-btn-ko"),
+  openAdvancedBtn: el<HTMLButtonElement>("open-advanced-btn"),
+  // Step 1
+  previewPlayBtn: el<HTMLButtonElement>("preview-play-btn"),
+  previewRefCanvas: el<HTMLCanvasElement>("preview-ref-canvas"),
+  previewCloneCanvas: el<HTMLCanvasElement>("preview-clone-canvas"),
   quickTryTitle: el<HTMLElement>("quick-try-title"),
   quickTryDesc: el<HTMLElement>("quick-try-desc"),
   quickSampleEnBtn: el<HTMLButtonElement>("quick-sample-en-btn"),
   quickSampleKoBtn: el<HTMLButtonElement>("quick-sample-ko-btn"),
-  trySampleBtn: el<HTMLButtonElement>("try-sample-btn"),
+  playSampleEnBtn: el<HTMLButtonElement>("play-sample-en-btn"),
+  playSampleKoBtn: el<HTMLButtonElement>("play-sample-ko-btn"),
+  sampleEnCanvas: el<HTMLCanvasElement>("sample-en-canvas"),
+  sampleKoCanvas: el<HTMLCanvasElement>("sample-ko-canvas"),
+  recordAsk: el<HTMLElement>("record-ask"),
+  recordLine: el<HTMLElement>("record-line"),
+  recordControls: el<HTMLElement>("record-controls"),
+  micBtn: el<HTMLButtonElement>("mic-btn"),
+  micBtnText: el<HTMLElement>("mic-btn-text"),
+  micTimer: el<HTMLElement>("mic-timer"),
+  otherLineBtn: el<HTMLButtonElement>("other-line-btn"),
+  liveWave: el<HTMLElement>("live-wave"),
+  liveCanvas: el<HTMLCanvasElement>("live-canvas"),
+  chooseFileBtn: el<HTMLButtonElement>("choose-file-btn"),
+  refFileInput: el<HTMLInputElement>("ref-file-input"),
+  fileNameLabel: el<HTMLElement>("file-name"),
+  fileWords: el<HTMLElement>("file-words"),
+  fileTranscript: el<HTMLTextAreaElement>("file-transcript"),
+  fileLongNote: el<HTMLElement>("file-long-note"),
+  unknownWords: el<HTMLInputElement>("unknown-words-checkbox"),
+  take: el<HTMLElement>("take"),
+  playRefBtn: el<HTMLButtonElement>("play-ref-btn"),
+  refWaveformCanvas: el<HTMLCanvasElement>("ref-waveform-canvas"),
+  refDurationLabel: el<HTMLElement>("ref-duration-label"),
+  trimStartVal: el<HTMLElement>("trim-start-val"),
+  trimStartRange: el<HTMLInputElement>("trim-start-range"),
+  trimEndVal: el<HTMLElement>("trim-end-val"),
+  trimEndRange: el<HTMLInputElement>("trim-end-range"),
+  recordAgainBtn: el<HTMLButtonElement>("record-again-btn"),
+  refAudio: el<HTMLAudioElement>("ref-audio"),
+  voiceProblem: el<HTMLElement>("voice-problem"),
+  // Step 2
+  targetTextInput: el<HTMLTextAreaElement>("target-text-input"),
+  chips: el<HTMLElement>("chips"),
+  sampleEnBtn: el<HTMLButtonElement>("sample-en-btn"),
+  sampleKoBtn: el<HTMLButtonElement>("sample-ko-btn"),
+  chipBirthdayBtn: el<HTMLButtonElement>("chip-birthday-btn"),
+  chipNarrationBtn: el<HTMLButtonElement>("chip-narration-btn"),
+  speakLang: el<HTMLElement>("speak-lang"),
+  speakLangSelect: el<HTMLSelectElement>("speak-lang-select"),
+  speechLength: el<HTMLElement>("speech-length"),
+  heavyWarning: el<HTMLElement>("heavy-warning"),
+  heavyWarningTitle: el<HTMLElement>("heavy-warning-title"),
+  heavyWarningDownload: el<HTMLElement>("heavy-warning-download"),
+  heavyWarningGoBtn: el<HTMLButtonElement>("heavy-warning-go-btn"),
+  heavyWarningFastBtn: el<HTMLButtonElement>("heavy-warning-fast-btn"),
+  // Step 3
+  outWork: el<HTMLElement>("out-work"),
+  outDone: el<HTMLElement>("out-done"),
+  outFail: el<HTMLElement>("out-fail"),
+  outEmpty: el<HTMLElement>("out-empty"),
+  workTitle: el<HTMLElement>("work-title"),
+  workCells: el<HTMLElement>("work-cells"),
+  workPhases: el<HTMLElement>("work-phases"),
+  workDetail: el<HTMLElement>("work-detail"),
+  outDurationLabel: el<HTMLElement>("out-duration-label"),
+  playOutputBtn: el<HTMLButtonElement>("play-output-btn"),
+  outWave: el<HTMLElement>("out-wave"),
+  outWaveformCanvas: el<HTMLCanvasElement>("out-waveform-canvas"),
+  outAudio: el<HTMLAudioElement>("out-audio"),
+  compareRefBtn: el<HTMLButtonElement>("compare-ref-btn"),
+  compareOutBtn: el<HTMLButtonElement>("compare-out-btn"),
+  downloadWavBtn: el<HTMLButtonElement>("download-wav-btn"),
+  failText: el<HTMLElement>("fail-text"),
+  retryBtn: el<HTMLButtonElement>("retry-btn"),
+  showLogBtn: el<HTMLButtonElement>("show-log-btn"),
+  // Bottom bar
   loadPrivacyNote: el<HTMLElement>("load-privacy-note"),
-  loaderPrivacyCopy: el<HTMLElement>("loader-privacy-copy"),
-  modelSectionTitle: el<HTMLElement>("model-section-title"),
-  modelSectionDesc: el<HTMLElement>("model-section-desc"),
-  shardSourceBadge: el<HTMLElement>("shard-source-badge"),
-  cacheHitBadge: el<HTMLElement>("cache-hit-badge"),
-  sharedCodecBadge: el<HTMLElement>("shared-codec-badge"),
-  modelCardM5: el<HTMLElement>("model-card-m5"),
-  modelCardQwen3: el<HTMLElement>("model-card-qwen3"),
-  modelCardGsv: el<HTMLElement>("model-card-gptsovits"),
-  m5Meta: el<HTMLElement>("m5-meta"),
+  backBtn: el<HTMLButtonElement>("back-btn"),
+  cancelBtn: el<HTMLButtonElement>("cancel-btn"),
+  nextBtn: el<HTMLButtonElement>("next-btn"),
+  synthesizeBtn: el<HTMLButtonElement>("synthesize-btn"),
+  againBtn: el<HTMLButtonElement>("again-btn"),
+  // Drawer
+  drawer: el<HTMLElement>("advanced-drawer"),
+  shade: el<HTMLElement>("advanced-shade"),
+  advancedTitle: el<HTMLElement>("advanced-title"),
+  closeAdvancedBtn: el<HTMLButtonElement>("close-advanced-btn"),
+  modelCardM5: el<HTMLButtonElement>("model-card-m5"),
+  modelCardQwen3: el<HTMLButtonElement>("model-card-qwen3"),
+  modelCardGsv: el<HTMLButtonElement>("model-card-gptsovits"),
   m5StatusPill: el<HTMLElement>("m5-status-pill"),
-  variantLabel: el<HTMLElement>("variant-label"),
-  variantSelect: el<HTMLSelectElement>("variant-select"),
-  qwenMeta: el<HTMLElement>("qwen-meta"),
   qwenStatusPill: el<HTMLElement>("qwen-status-pill"),
+  sovitsStatusPill: el<HTMLElement>("sovits-status-pill"),
+  variantSelect: el<HTMLSelectElement>("variant-select"),
+  qwenVariantSelect: el<HTMLSelectElement>("qwen-variant-select"),
+  sovitsVariantSelect: el<HTMLSelectElement>("sovits-variant-select"),
+  qwenNote: el<HTMLElement>("qwen-note"),
+  sovitsNote: el<HTMLElement>("sovits-note"),
   qwenModeXvectorBtn: el<HTMLButtonElement>("qwen-mode-xvector-btn"),
   qwenModeIclBtn: el<HTMLButtonElement>("qwen-mode-icl-btn"),
-  qwenVariantSelect: el<HTMLSelectElement>("qwen-variant-select"),
   qwenModeHint: el<HTMLElement>("qwen-mode-hint"),
-  qwenNote: el<HTMLElement>("qwen-note"),
+  backendSelect: el<HTMLSelectElement>("backend-select"),
+  backendHint: el<HTMLElement>("backend-hint"),
   sharedCodecBanner: el<HTMLElement>("shared-codec-banner"),
   sharedCodecBannerText: el<HTMLElement>("shared-codec-banner-text"),
   sharedCodecBannerDetail: el<HTMLElement>("shared-codec-banner-detail"),
-  sovitsMeta: el<HTMLElement>("sovits-meta"),
-  sovitsStatusPill: el<HTMLElement>("sovits-status-pill"),
-  sovitsVariantLabel: el<HTMLElement>("sovits-variant-label"),
-  sovitsVariantSelect: el<HTMLSelectElement>("sovits-variant-select"),
-  sovitsNote: el<HTMLElement>("sovits-note"),
-  endpointSettingsSummary: el<HTMLElement>("endpoint-settings-summary"),
-  modelBaseLabel: el<HTMLElement>("model-base-label"),
-  modelBaseInput: el<HTMLInputElement>("model-base-input"),
-  modelMirrorLabel: el<HTMLElement>("model-mirror-label"),
-  modelMirrorInput: el<HTMLInputElement>("model-mirror-input"),
-  resetEndpointsBtn: el<HTMLButtonElement>("reset-endpoints-btn"),
-  backendSelectLabel: el<HTMLElement>("backend-select-label"),
-  backendSelect: el<HTMLSelectElement>("backend-select"),
-  storageSelectLabel: el<HTMLElement>("storage-select-label"),
-  storageSelect: el<HTMLSelectElement>("storage-select"),
+  codecIdFooter: el<HTMLElement>("codec-id-footer"),
   loadModelBtn: el<HTMLButtonElement>("load-model-btn"),
-  clearCacheBtn: el<HTMLButtonElement>("clear-cache-btn"),
+  unloadModelBtn: el<HTMLButtonElement>("unload-model-btn"),
+  trySampleBtn: el<HTMLButtonElement>("try-sample-btn"),
   loadStatusText: el<HTMLElement>("load-status-text"),
   loadProgressDetail: el<HTMLElement>("load-progress-detail"),
   loadProgressTrack: el<HTMLElement>("load-progress-track"),
   loadProgressBar: el<HTMLElement>("load-progress-bar"),
-  errorBanner: el<HTMLElement>("error-banner"),
-  refSectionTitle: el<HTMLElement>("ref-section-title"),
-  refFormatBadge: el<HTMLElement>("ref-format-badge"),
-  presetLabel: el<HTMLElement>("preset-label"),
-  refPresetSelect: el<HTMLSelectElement>("ref-preset-select"),
-  refTextLabel: el<HTMLElement>("ref-text-label"),
-  refTextInput: el<HTMLTextAreaElement>("ref-text-input"),
-  micBtn: el<HTMLButtonElement>("mic-btn"),
-  micTimer: el<HTMLElement>("mic-timer"),
-  uploadBtnText: el<HTMLElement>("upload-btn-text"),
-  refFileInput: el<HTMLInputElement>("ref-file-input"),
-  sampleUrlSummary: el<HTMLElement>("sample-url-summary"),
-  sampleUrlInput: el<HTMLInputElement>("sample-url-input"),
-  loadSampleUrlBtn: el<HTMLButtonElement>("load-sample-url-btn"),
-  refWaveLabel: el<HTMLElement>("ref-wave-label"),
-  refDurationLabel: el<HTMLElement>("ref-duration-label"),
-  refWaveformCanvas: el<HTMLCanvasElement>("ref-waveform-canvas"),
-  autoTrimCheckbox: el<HTMLInputElement>("auto-trim-checkbox"),
-  autoTrimLabel: el<HTMLElement>("auto-trim-label"),
-  refSourceInfo: el<HTMLElement>("ref-source-info"),
-  trimStartLabel: el<HTMLElement>("trim-start-label"),
-  trimStartVal: el<HTMLElement>("trim-start-val"),
-  trimStartRange: el<HTMLInputElement>("trim-start-range"),
-  trimEndLabel: el<HTMLElement>("trim-end-label"),
-  trimEndVal: el<HTMLElement>("trim-end-val"),
-  trimEndRange: el<HTMLInputElement>("trim-end-range"),
-  refAudio: el<HTMLAudioElement>("ref-audio"),
-  synthSectionTitle: el<HTMLElement>("synth-section-title"),
-  targetLangLabel: el<HTMLElement>("target-lang-label"),
-  targetLangSelect: el<HTMLSelectElement>("target-lang-select"),
-  sampleEnBtn: el<HTMLButtonElement>("sample-en-btn"),
-  sampleKoBtn: el<HTMLButtonElement>("sample-ko-btn"),
-  targetTextLabel: el<HTMLElement>("target-text-label"),
-  targetTextInput: el<HTMLTextAreaElement>("target-text-input"),
-  advancedSummary: el<HTMLElement>("advanced-summary"),
-  tempLabel: el<HTMLElement>("temp-label"),
+  loaderPrivacyCopy: el<HTMLElement>("loader-privacy-copy"),
   tempInput: el<HTMLInputElement>("temp-input"),
-  topkLabel: el<HTMLElement>("topk-label"),
   topkInput: el<HTMLInputElement>("topk-input"),
-  seedLabel: el<HTMLElement>("seed-label"),
   seedInput: el<HTMLInputElement>("seed-input"),
-  maxFramesLabel: el<HTMLElement>("max-frames-label"),
   maxFramesInput: el<HTMLInputElement>("max-frames-input"),
   greedyCheckbox: el<HTMLInputElement>("greedy-checkbox"),
-  greedyLabel: el<HTMLElement>("greedy-label"),
-  synthesizeBtn: el<HTMLButtonElement>("synthesize-btn"),
-  cancelBtn: el<HTMLButtonElement>("cancel-btn"),
-  stageStepper: el<HTMLElement>("stage-stepper"),
+  targetLangSelect: el<HTMLSelectElement>("target-lang-select"),
+  refTextLabel: el<HTMLElement>("ref-text-label"),
+  refTextInput: el<HTMLTextAreaElement>("ref-text-input"),
+  refPresetSelect: el<HTMLSelectElement>("ref-preset-select"),
+  refFormatBadge: el<HTMLElement>("ref-format-badge"),
+  refSourceInfo: el<HTMLElement>("ref-source-info"),
+  autoTrimCheckbox: el<HTMLInputElement>("auto-trim-checkbox"),
+  sampleUrlInput: el<HTMLInputElement>("sample-url-input"),
+  loadSampleUrlBtn: el<HTMLButtonElement>("load-sample-url-btn"),
+  storageSelect: el<HTMLSelectElement>("storage-select"),
+  savedFiles: el<HTMLElement>("saved-files"),
+  clearCacheBtn: el<HTMLButtonElement>("clear-cache-btn"),
+  clearCacheNote: el<HTMLElement>("clear-cache-note"),
+  modelBaseInput: el<HTMLInputElement>("model-base-input"),
+  modelMirrorInput: el<HTMLInputElement>("model-mirror-input"),
+  resetEndpointsBtn: el<HTMLButtonElement>("reset-endpoints-btn"),
+  backendBadge: el<HTMLElement>("backend-badge"),
+  shardSourceBadge: el<HTMLElement>("shard-source-badge"),
+  cacheHitBadge: el<HTMLElement>("cache-hit-badge"),
+  sharedCodecBadge: el<HTMLElement>("shared-codec-badge"),
   stageEncoding: el<HTMLElement>("stage-encoding"),
   stageSv: el<HTMLElement>("stage-sv"),
   stageGenerating: el<HTMLElement>("stage-generating"),
@@ -345,24 +486,8 @@ const refs = {
   stageGeneratingLabel: el<HTMLElement>("stage-generating-label"),
   stageDecodingLabel: el<HTMLElement>("stage-decoding-label"),
   synthStatusText: el<HTMLElement>("synth-status-text"),
-  outputSectionTitle: el<HTMLElement>("output-section-title"),
-  downloadWavBtn: el<HTMLButtonElement>("download-wav-btn"),
-  outWaveLabel: el<HTMLElement>("out-wave-label"),
-  outDurationLabel: el<HTMLElement>("out-duration-label"),
-  outWaveformCanvas: el<HTMLCanvasElement>("out-waveform-canvas"),
-  outAudio: el<HTMLAudioElement>("out-audio"),
-  tLabelBackend: el<HTMLElement>("t-label-backend"),
-  tLabelSource: el<HTMLElement>("t-label-source"),
-  tLabelBreakdown: el<HTMLElement>("t-label-breakdown"),
-  tLabelFailovers: el<HTMLElement>("t-label-failovers"),
-  tLabelLoad: el<HTMLElement>("t-label-load"),
-  tLabelCache: el<HTMLElement>("t-label-cache"),
-  tLabelEncode: el<HTMLElement>("t-label-encode"),
-  tLabelLm: el<HTMLElement>("t-label-lm"),
-  tLabelDecode: el<HTMLElement>("t-label-decode"),
-  tLabelRtf: el<HTMLElement>("t-label-rtf"),
-  tLabelMem: el<HTMLElement>("t-label-mem"),
-  tLabelSyncs: el<HTMLElement>("t-label-syncs"),
+  errorBanner: el<HTMLElement>("error-banner"),
+  noError: el<HTMLElement>("no-error"),
   tBackend: el<HTMLElement>("t-backend"),
   tSource: el<HTMLElement>("t-source"),
   tBreakdown: el<HTMLElement>("t-breakdown"),
@@ -375,435 +500,753 @@ const refs = {
   tRtf: el<HTMLElement>("t-rtf"),
   tMem: el<HTMLElement>("t-mem"),
   tSyncs: el<HTMLElement>("t-syncs"),
-  footerNote: el<HTMLElement>("footer-note"),
-  codecIdFooter: el<HTMLElement>("codec-id-footer"),
 };
 
+const all = <T extends HTMLElement>(selector: string): T[] =>
+  Array.from(document.querySelectorAll<T>(selector));
+const modeButtons = all<HTMLButtonElement>(".mode");
+const stepButtons = all<HTMLButtonElement>("#steps button");
+const sourceButtons = all<HTMLButtonElement>("[data-source]");
+const tabButtons = all<HTMLButtonElement>("[data-tab]");
+const workCells = Array.from({ length: 40 }, () => document.createElement("i"));
+refs.workCells.append(...workCells);
+
+const t = (key: StringKey): string => STRINGS[state.uiLang][key];
+const phrase = () => PHRASES[state.uiLang];
+
+const timingStore: Storage | null = (() => {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+})();
+
 const micRecorder = new MicRecorder();
+/** Preview and sample clips; nothing is fetched until the first press. */
+const clipAudio = new Audio();
+const compareAudio = new Audio();
+clipAudio.preload = "none";
+const player = new Player(renderPlayButtons, drawWaves);
+
 function spawnWorker(): Worker {
   return new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
 }
 let worker = spawnWorker();
 
-let pendingLoad: { resolve: (s: LoadStats) => void; reject: (e: Error) => void } | null = null;
+class LoadCancelledError extends Error {
+  constructor() {
+    super("Model load cancelled");
+    this.name = "LoadCancelledError";
+  }
+}
+
+interface PendingLoad {
+  key: string;
+  promise: Promise<LoadStats>;
+  resolve: (s: LoadStats) => void;
+  reject: (e: Error) => void;
+}
+
+let pendingLoad: PendingLoad | null = null;
+let cancellingLoad: Promise<void> | null = null;
+let onLoadCancelled: (() => void) | null = null;
 let pendingUnload: { resolve: () => void } | null = null;
 let pendingClear: { resolve: () => void; reject: (e: Error) => void } | null = null;
 let pendingSynth: {
   resolve: (t: SynthTelemetry | null) => void;
   reject: (e: Error) => void;
 } | null = null;
+let hardCancelTimer = 0;
+let cacheProbeId = 0;
+let jobTicker = 0;
 
+/* ---------- derived state ---------- */
+
+function isBusy(): boolean {
+  return (state.loadingModel && !state.warming) || state.synthesizing || state.job !== null;
+}
+
+function onPhone(): boolean {
+  const nav = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
+  return isPhoneLike({
+    userAgent: nav.userAgent,
+    uaMobile: nav.userAgentData?.mobile,
+    maxTouchPoints: nav.maxTouchPoints,
+    viewportWidth: window.innerWidth,
+  });
+}
+
+/** Qwen3 on a phone is allowed, but only after the user has seen what it costs. */
+function needsHeavyWarning(): boolean {
+  return state.selectedModel === QWEN && !state.heavyAccepted && onPhone();
+}
+
+function transcriptOptional(): boolean {
+  return state.selectedModel === QWEN && state.selectedMode === "xvector";
+}
+
+function voiceReady(): boolean {
+  if (state.recording) {
+    return false;
+  }
+  if (state.source === "sample") {
+    return true;
+  }
+  if (!state.refDecoded) {
+    return false;
+  }
+  return state.source === "record" || state.wordsUnknown || refs.refTextInput.value.trim() !== "";
+}
+
+function configKey(): string {
+  return JSON.stringify([
+    state.selectedModel,
+    state.selectedVariant,
+    refs.backendSelect.value,
+    refs.storageSelect.value,
+    resolveSelectedEndpointUrls(),
+  ]);
+}
+
+function needsLoad(): boolean {
+  return (
+    !state.modelLoaded ||
+    state.engineSuspect ||
+    state.loadedModel !== state.selectedModel ||
+    state.loadedKey !== configKey()
+  );
+}
+
+function builtinPromptIds(): string[] {
+  return Object.values(BUILTIN_SAMPLES).map((s) => s.presetId);
+}
+
+function promptsFor(lang: UiLang) {
+  const builtin = builtinPromptIds();
+  // Easiest line first; the literary one stays reachable through "Another sentence".
+  return REFERENCE_PRESETS.filter((p) => p.lang === lang && !builtin.includes(p.id)).sort(
+    (a, b) => a.text.length - b.text.length
+  );
+}
+
+function currentPrompt() {
+  return REFERENCE_PRESETS.find((p) => p.id === state.promptId) ?? promptsFor(state.uiLang)[0];
+}
+
+function backendForEstimate(): string {
+  return state.modelLoaded && state.loadedModel === state.selectedModel && state.loadStats
+    ? state.loadStats.backend
+    : refs.backendSelect.value;
+}
+
+function maxSpeechSec(): number {
+  return Math.floor(Number(refs.maxFramesInput.value || 400) / framesPerSecond(state.selectedModel));
+}
+
+/* ---------- errors ---------- */
+
+/** Keeps the raw technical message in the telemetry tab; the main screen shows a plain one. */
 function setError(message: string | null): void {
   state.lastError = message;
-  if (!message) {
-    refs.errorBanner.textContent = "";
-    refs.errorBanner.classList.add("hidden");
-  } else {
-    refs.errorBanner.textContent = message;
-    refs.errorBanner.classList.remove("hidden");
+  refs.errorBanner.textContent = message ?? "";
+  refs.errorBanner.classList.toggle("hidden", !message);
+  refs.noError.hidden = Boolean(message);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message || err.name : String(err);
+}
+
+function showVoiceProblem(problem: typeof state.voiceProblem, raw?: unknown): void {
+  state.voiceProblem = problem;
+  if (raw !== undefined) {
+    setError(errorText(raw));
+  }
+  render();
+}
+
+/* ---------- rendering ---------- */
+
+function setText(node: HTMLElement, text: string): void {
+  if (node.textContent !== text) {
+    node.textContent = text;
   }
 }
 
-function updateButtons(): void {
-  const busy = state.loadingModel || state.synthesizing || state.runningSampleDemo;
-  const t = STRINGS[state.uiLang];
-  refs.loadModelBtn.disabled = busy;
-  refs.loadModelBtn.textContent = state.loadingModel ? t.loadingModelBtn : t.loadModelBtn;
-  refs.clearCacheBtn.disabled = busy;
-  refs.trySampleBtn.disabled = busy;
-  refs.trySampleBtn.textContent = state.runningSampleDemo ? t.trySampleRunningBtn : t.trySampleBtn;
-  refs.quickSampleEnBtn.disabled = busy;
-  refs.quickSampleKoBtn.disabled = busy;
-  refs.synthesizeBtn.disabled = !state.modelLoaded || !state.refDecoded || busy;
-  refs.synthesizeBtn.textContent = state.synthesizing ? t.synthesizingBtn : t.synthesizeBtn;
-  refs.cancelBtn.disabled = !state.synthesizing;
+function markRadio(button: HTMLButtonElement, on: boolean): void {
+  button.setAttribute("aria-checked", String(on));
+  button.tabIndex = on ? 0 : -1;
+}
+
+function setPlayIcon(button: HTMLButtonElement, playing: boolean, idleLabel: string): void {
+  button.querySelector("use")?.setAttribute("href", playing ? "#i-stop" : "#i-play");
+  button.setAttribute("aria-label", playing ? t("stop") : idleLabel);
+}
+
+function renderPlayButtons(): void {
+  const tag = player.tag;
+  const previewing = tag === "preview-ref" || tag === "preview-clone";
+  setPlayIcon(refs.previewPlayBtn, previewing, t("hearPlay"));
+  setPlayIcon(refs.playSampleKoBtn, tag === "sample-ko", t("playSampleKo"));
+  setPlayIcon(refs.playSampleEnBtn, tag === "sample-en", t("playSampleEn"));
+  setPlayIcon(refs.playRefBtn, tag === "ref", t("playTake"));
+  setPlayIcon(refs.playOutputBtn, tag === "out" || tag === "compare", t("play"));
+  if (previewing) {
+    const isRef = tag === "preview-ref";
+    setText(refs.quickTryTitle, t(isRef ? "hearNowOriginal" : "hearNowMade"));
+    setText(
+      refs.quickTryDesc,
+      isRef ? BUILTIN_SAMPLES[state.uiLang].refText : TARGET_SAMPLES[state.uiLang]
+    );
+  } else {
+    setText(refs.quickTryTitle, t(state.heard ? "heardTitle" : "hearTitle"));
+    setText(refs.quickTryDesc, t(state.heard ? "heardDesc" : "hearDesc"));
+  }
+  drawWaves();
+}
+
+function drawWaves(): void {
+  const { tag, progress } = player;
+  const preview = PREVIEWS[state.uiLang];
+  if (state.step === 1) {
+    drawBlockWave(refs.previewRefCanvas, preview.refPeaks.map((v) => v / 100), {
+      progress: tag === "preview-ref" ? progress : 1,
+      on: COLOR.ink,
+      rest: COLOR.olive,
+    });
+    drawBlockWave(refs.previewCloneCanvas, preview.clonePeaks.map((v) => v / 100), {
+      progress: tag === "preview-clone" ? progress : tag === "preview-ref" ? 0 : 1,
+      on: COLOR.cobalt,
+      rest: COLOR.olive,
+    });
+    for (const [lang, canvas] of [
+      ["ko", refs.sampleKoCanvas],
+      ["en", refs.sampleEnCanvas],
+    ] as const) {
+      drawBlockWave(canvas, PREVIEWS[lang].refPeaks.map((v) => v / 100), {
+        progress: tag === `sample-${lang}` ? progress : 1,
+        on: COLOR.cyan,
+        rest: COLOR.cyanDim,
+      });
+    }
+    if (state.recording) {
+      drawBlockWave(refs.liveCanvas, state.liveLevels, { on: COLOR.coral, rest: COLOR.coral });
+    } else if (state.refDecoded && !refs.take.hidden) {
+      const duration = Math.max(0.001, state.refDecoded.rawDurationSec);
+      const keep: [number, number] = [
+        state.refTrimStartSec / duration,
+        state.refTrimEndSec / duration,
+      ];
+      drawBlockWave(refs.refWaveformCanvas, state.refPeaks, {
+        // The preview clip is already trimmed, so its progress runs inside the kept range.
+        progress: tag === "ref" ? keep[0] + progress * (keep[1] - keep[0]) : 1,
+        on: COLOR.cyan,
+        rest: COLOR.cyanDim,
+        keep,
+        cut: COLOR.cut,
+      });
+    }
+  }
+  if (state.step === 3 && state.lastWavBytes) {
+    const showRef = state.compare === "ref";
+    drawBlockWave(refs.outWaveformCanvas, showRef ? state.outRefPeaks : state.outPeaks, {
+      progress: tag === "out" || tag === "compare" ? progress : 1,
+      on: showRef ? COLOR.cyan : COLOR.yellow,
+      rest: COLOR.cobaltLight,
+    });
+  }
+}
+
+function currentView(): "work" | "done" | "fail" | "empty" {
+  if (state.job && !state.job.cancelled) {
+    return "work";
+  }
+  if (state.failure) {
+    return "fail";
+  }
+  return state.lastWavBytes ? "done" : "empty";
+}
+
+function renderSteps(): void {
+  const working = isBusy();
+  stepButtons.forEach((button, index) => {
+    const no = index + 1;
+    const badge = button.querySelector("b")!;
+    const done = no < state.step;
+    if (no === state.step) {
+      button.setAttribute("aria-current", "step");
+    } else {
+      button.removeAttribute("aria-current");
+    }
+    if (button.classList.contains("done") !== done || badge.childElementCount === 0) {
+      button.classList.toggle("done", done);
+      badge.innerHTML = done ? '<svg aria-hidden="true"><use href="#i-check" /></svg>' : String(no);
+    }
+    button.setAttribute("aria-label", `${no}. ${t(`step${no}` as StringKey)}`);
+    button.disabled = (working && no < 3) || (no > 1 && !voiceReady());
+  });
+  ([1, 2, 3] as const).forEach((no) => {
+    el(`step-${no}`).hidden = no !== state.step;
+  });
+}
+
+function renderVoiceStep(): void {
+  const { source } = state;
+  el("step-1").dataset.source = source;
+  sourceButtons.forEach((b) => markRadio(b, b.dataset.source === source));
+  all("[data-panel]").forEach((node) => {
+    node.hidden = node.dataset.panel !== source;
+  });
+  markRadio(refs.quickSampleEnBtn, state.quickSampleLang === "en");
+  markRadio(refs.quickSampleKoBtn, state.quickSampleLang === "ko");
+
+  const hasTake = source !== "sample" && state.refDecoded !== null && !state.recording;
+  refs.take.hidden = !hasTake;
+  if (source === "record") {
+    refs.recordAsk.hidden = hasTake;
+    refs.recordControls.hidden = hasTake;
+    setText(refs.recordLine, state.recordingText ?? currentPrompt().text);
+    setText(refs.micBtnText, t(state.recording ? "recordStop" : "recordStart"));
+    refs.micBtn.classList.toggle("live", state.recording);
+    refs.micTimer.classList.toggle("hidden", !state.recording);
+    refs.liveWave.classList.toggle("hidden", !state.recording);
+    refs.otherLineBtn.hidden = state.recording;
+  }
+  refs.recordAgainBtn.hidden = source !== "record";
+  if (source === "file") {
+    setText(refs.fileNameLabel, state.fileName ?? t("fileHint"));
+    refs.fileWords.hidden = !hasTake;
+    refs.fileTranscript.disabled = state.wordsUnknown;
+    refs.unknownWords.checked = state.wordsUnknown;
+    refs.fileLongNote.hidden = !state.fileCapped;
+  }
+  if (state.refDecoded) {
+    const kept = Math.max(0, state.refTrimEndSec - state.refTrimStartSec);
+    setText(refs.refDurationLabel, phrase().seconds(kept.toFixed(1)));
+  }
+  refs.voiceProblem.hidden = state.voiceProblem === null;
+  setText(refs.voiceProblem, state.voiceProblem ? t(state.voiceProblem) : "");
+}
+
+function renderTextStep(): void {
+  const text = refs.targetTextInput.value.trim();
+  const sec = estimateSpeechSec(text);
+  const max = maxSpeechSec();
+  const long = text !== "" && sec > max;
+  setText(refs.speechLength, text ? (long ? phrase().tooLong(max) : phrase().speechLength(sec)) : "");
+  refs.speechLength.classList.toggle("long", long);
+  refs.speakLang.hidden = state.selectedModel !== QWEN;
+
+  const onlyQwen = state.source === "file" && state.wordsUnknown;
+  for (const button of modeButtons) {
+    const model = button.dataset.mode as ModelId;
+    markRadio(button, model === state.selectedModel);
+    button.disabled = isBusy() || (onlyQwen && model !== QWEN);
+    const mb = missingMb(model, state.cacheReport);
+    setText(
+      button.querySelector<HTMLElement>(".size")!,
+      onlyQwen && model !== QWEN
+        ? t("sizeNeedsText")
+        : mb === 0
+          ? t("sizeSaved")
+          : isPartlySaved(model, state.cacheReport)
+            ? phrase().moreDownload(mb)
+            : phrase().firstDownload(mb)
+    );
+  }
+
+  const warn = needsHeavyWarning();
+  refs.heavyWarning.hidden = !warn;
+  refs.heavyWarning.parentElement?.classList.toggle("warned", warn);
+  if (warn) {
+    const mb = missingMb(QWEN, state.cacheReport);
+    const codecSaved = isPartlySaved(QWEN, state.cacheReport);
+    setText(
+      refs.heavyWarningDownload,
+      mb === 0
+        ? ""
+        : codecSaved
+          ? phrase().warnDownload(mb)
+          : phrase().warnDownloadFirst(mb, 650)
+    );
+    refs.heavyWarningGoBtn.disabled = !text || isBusy();
+    refs.heavyWarningFastBtn.hidden = onlyQwen;
+  }
+}
+
+function jobFraction(): number {
+  const job = state.job;
+  if (!job) {
+    return 0;
+  }
+  if (job.phase === "load") {
+    const p = state.loadProgress;
+    return p && p.totalBytes > 0
+      ? Math.min(1, (p.downloadedBytes + p.cachedBytes + (p.inflightBytes ?? 0)) / p.totalBytes)
+      : 0;
+  }
+  const last = state.synthStages[state.synthStages.length - 1];
+  const byTime = (performance.now() - job.synthStartedAt) / 1000 / Math.max(1, job.expectedSec);
+  const expectedFrames = estimateSpeechSec(state.outText) * framesPerSecond(state.selectedModel);
+  const [from, to] =
+    !last || last.stage === "encoding" ? [0, 0.12] : last.stage === "generating" ? [0.12, 0.72] : [0.72, 0.97];
+  const byFrames =
+    last?.stage === "generating"
+      ? from + (to - from) * Math.min(1, last.framesGenerated / Math.max(1, expectedFrames))
+      : from;
+  return Math.min(to, Math.max(from, byFrames, byTime));
+}
+
+function renderWork(): void {
+  const job = state.job;
+  if (!job) {
+    return;
+  }
+  const loading = job.phase === "load";
+  const title = t(loading ? (job.savedFiles ? "workOpen" : "workLoad") : "workMake");
+  if (refs.workTitle.textContent !== title) {
+    refs.workTitle.textContent = title;
+    refs.liveStatus.textContent = title;
+  }
+  const stage = state.synthStages[state.synthStages.length - 1]?.stage;
+  const now = loading ? 0 : stage === "decoding" ? 3 : stage === "generating" ? 2 : 1;
+  const names = [
+    t(job.savedFiles ? "phaseOpen" : "phaseGet"),
+    t("phaseLearn"),
+    t("phaseSay"),
+    t("phaseSound"),
+  ];
+  while (refs.workPhases.children.length < names.length) {
+    refs.workPhases.append(document.createElement("li"));
+  }
+  names.forEach((name, i) => {
+    const item = refs.workPhases.children[i] as HTMLElement;
+    setText(item, name);
+    item.className = i < now ? "done" : i === now ? "now" : "";
+  });
+
+  const fraction = jobFraction();
+  const shown = getComputedStyle(workCells[20]).display === "none" ? 20 : 40;
+  workCells.forEach((cell, i) => cell.classList.toggle("on", i < Math.round(fraction * shown)));
+  refs.workCells.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+
+  if (loading) {
+    const p = state.loadProgress;
+    const got = p ? Math.round((p.downloadedBytes + (p.inflightBytes ?? 0)) / 1e6) : 0;
+    setText(
+      refs.workDetail,
+      job.savedFiles ? "" : phrase().received(Math.min(got, job.needMb), job.needMb)
+    );
+  } else {
+    setText(
+      refs.workDetail,
+      phrase().elapsed(Math.floor((performance.now() - job.synthStartedAt) / 1000))
+    );
+  }
+}
+
+function renderListenStep(): void {
+  const view = currentView();
+  refs.outWork.hidden = view !== "work";
+  refs.outDone.hidden = view !== "done";
+  refs.outFail.hidden = view !== "fail";
+  refs.outEmpty.hidden = view !== "empty";
+  el("step-3").setAttribute(
+    "aria-labelledby",
+    { work: "work-title", done: "output-section-title", fail: "fail-title", empty: "empty-title" }[view]
+  );
+  const quote = state.outText || refs.targetTextInput.value.trim();
+  all("[data-quote]").forEach((node) => setText(node, quote));
+  if (view === "work") {
+    renderWork();
+  }
+  setText(refs.failText, state.failure ? t(state.failure) : "");
+  const m = state.lastTelemetry;
+  if (m) {
+    const took = m.totalInferMs / 1000;
+    setText(
+      refs.outDurationLabel,
+      phrase().doneMeta(
+        m.audioDurationSec.toFixed(1),
+        Math.round((m.sampleRate || TARGET_SAMPLE_RATE) / 1000),
+        took < 60 ? phrase().seconds(String(Math.round(took))) : formatDuration(took, state.uiLang)
+      )
+    );
+  }
+  refs.compareRefBtn.setAttribute("aria-pressed", String(state.compare === "ref"));
+  refs.compareOutBtn.setAttribute("aria-pressed", String(state.compare === "out"));
   refs.downloadWavBtn.disabled = !state.lastWavBytes;
 }
 
-function renderQuickSampleToggle(): void {
-  refs.quickSampleEnBtn.classList.toggle("active", state.quickSampleLang === "en");
-  refs.quickSampleKoBtn.classList.toggle("active", state.quickSampleLang === "ko");
-}
-
-function populatePresets(): void {
-  const previous = refs.refPresetSelect.value;
-  refs.refPresetSelect.innerHTML = "";
-  for (const preset of REFERENCE_PRESETS) {
-    const opt = document.createElement("option");
-    opt.value = preset.id;
-    opt.textContent = preset.label;
-    refs.refPresetSelect.appendChild(opt);
-  }
-  if (previous && REFERENCE_PRESETS.some((p) => p.id === previous)) {
-    refs.refPresetSelect.value = previous;
-  } else {
-    refs.refPresetSelect.value = state.uiLang === "ko" ? "ko-coffee" : "en-quilter";
-  }
-}
-
-function populateSelectVariants(selectEl: HTMLSelectElement, list: ProbedVariant[], t: (typeof STRINGS)["en"], currentSelected: ModelVariantId): ModelVariantId {
-  selectEl.innerHTML = "";
-  for (const v of list) {
-    const opt = document.createElement("option");
-    opt.value = v.id;
-    opt.disabled = !v.available;
-    const upper = v.id.toUpperCase();
-    if (!v.available) {
-      opt.textContent = `${upper} (${t.unavailableSuffix})`;
-    } else if (v.id === "q4") {
-      opt.textContent = `${upper} (${t.defaultSuffix})`;
-    } else {
-      opt.textContent = upper;
+function noteText(): string {
+  if (state.step === 1) {
+    if (state.source === "record" && !voiceReady()) {
+      return t("noteNeedRecord");
     }
-    selectEl.appendChild(opt);
-  }
-  const chosen = list.find((v) => v.id === currentSelected && v.available);
-  const fallback = list.find((v) => v.available);
-  const finalId = chosen?.id ?? fallback?.id ?? "q4";
-  selectEl.value = finalId;
-  return finalId;
-}
-
-function renderVariantOptions(): void {
-  const t = STRINGS[state.uiLang];
-  const fallbackM5: ProbedVariant[] = [
-    { id: "q4", available: true, subpath: "", codecSubPath: "codec/", lmSubPath: "lm/" },
-    { id: "q8", available: false, subpath: "q8/", codecSubPath: "codec/", lmSubPath: "lm/" },
-    { id: "f16", available: false, subpath: "f16/", codecSubPath: "codec/", lmSubPath: "lm/" },
-  ];
-  const fallbackQwen: ProbedVariant[] = [
-    { id: "q4", available: true, subpath: "", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
-    { id: "q8", available: false, subpath: "q8/", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
-    { id: "f16", available: false, subpath: "f16/", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
-  ];
-  const fallbackGsv: ProbedVariant[] = [
-    { id: "q4", available: true, subpath: "", codecSubPath: "", lmSubPath: "gpt-sovits-v2proplus/" },
-    { id: "q8", available: false, subpath: "q8/", codecSubPath: "", lmSubPath: "gpt-sovits-v2proplus/" },
-    { id: "f16", available: false, subpath: "f16/", codecSubPath: "", lmSubPath: "gpt-sovits-v2proplus/" },
-  ];
-  const m5List = state.allVariants["m5-tts-50m"].length > 0 ? state.allVariants["m5-tts-50m"] : fallbackM5;
-  const qwenList = state.allVariants["qwen3-tts-0.6b"].length > 0 ? state.allVariants["qwen3-tts-0.6b"] : fallbackQwen;
-  const gsvList =
-    state.allVariants["gpt-sovits-v2proplus"].length > 0
-      ? state.allVariants["gpt-sovits-v2proplus"]
-      : fallbackGsv;
-
-  const m5Sel = populateSelectVariants(refs.variantSelect, m5List, t, state.selectedVariant);
-  const qwenSel = populateSelectVariants(refs.qwenVariantSelect, qwenList, t, state.selectedVariant);
-  const gsvSel = populateSelectVariants(refs.sovitsVariantSelect, gsvList, t, state.selectedVariant);
-  state.variants =
-    state.selectedModel === "qwen3-tts-0.6b"
-      ? qwenList
-      : state.selectedModel === "gpt-sovits-v2proplus"
-        ? gsvList
-        : m5List;
-  state.selectedVariant =
-    state.selectedModel === "qwen3-tts-0.6b"
-      ? qwenSel
-      : state.selectedModel === "gpt-sovits-v2proplus"
-        ? gsvSel
-        : m5Sel;
-}
-
-function renderStageLabelsIdle(): void {
-  const t = STRINGS[state.uiLang];
-  const isGsv = state.selectedModel === "gpt-sovits-v2proplus";
-  refs.stageStepper.classList.toggle("four-stages", isGsv);
-  refs.stageSv.classList.toggle("hidden", !isGsv);
-  if (isGsv) {
-    refs.stageEncodingLabel.textContent = t.stageGsvHubert;
-    refs.stageSvLabel.textContent = t.stageGsvSv;
-    refs.stageGeneratingLabel.textContent = t.stageGsvT2s;
-    refs.stageDecodingLabel.textContent = t.stageGsvSovits;
-  } else {
-    refs.stageEncodingLabel.textContent = t.stageEncoding;
-    refs.stageGeneratingLabel.textContent = t.stageGenerating;
-    refs.stageDecodingLabel.textContent = t.stageDecoding;
-  }
-}
-
-function renderModelSelection(): void {
-  const t = STRINGS[state.uiLang];
-  const isM5 = state.selectedModel === "m5-tts-50m";
-  const isQwen = state.selectedModel === "qwen3-tts-0.6b";
-  const isGsv = state.selectedModel === "gpt-sovits-v2proplus";
-  refs.modelCardM5.classList.toggle("active", isM5);
-  refs.modelCardM5.classList.toggle("selected", isM5);
-  refs.modelCardM5.setAttribute("aria-pressed", String(isM5));
-  refs.modelCardQwen3.classList.toggle("active", isQwen);
-  refs.modelCardQwen3.classList.toggle("selected", isQwen);
-  refs.modelCardQwen3.setAttribute("aria-pressed", String(isQwen));
-  refs.modelCardGsv.classList.toggle("active", isGsv);
-  refs.modelCardGsv.classList.toggle("selected", isGsv);
-  refs.modelCardGsv.setAttribute("aria-pressed", String(isGsv));
-
-  const setCardPill = (pill: HTMLElement, selected: boolean, id: ModelId) => {
-    if (selected) {
-      pill.className = "pill pill-ok";
-      pill.textContent =
-        state.modelLoaded && state.loadedModel === id
-          ? t.statusSelectedLoaded
-          : t.statusSelected;
-    } else {
-      pill.className = "pill pill-accent";
-      pill.textContent = t.statusAvailableSwitch;
+    if (state.source === "file" && !state.refDecoded) {
+      return t("noteNeedFile");
     }
-  };
-  setCardPill(refs.m5StatusPill, isM5, "m5-tts-50m");
-  setCardPill(refs.qwenStatusPill, isQwen, "qwen3-tts-0.6b");
-  setCardPill(refs.sovitsStatusPill, isGsv, "gpt-sovits-v2proplus");
-
-  refs.qwenModeXvectorBtn.classList.toggle("active", state.selectedMode === "xvector");
-  refs.qwenModeIclBtn.classList.toggle("active", state.selectedMode === "icl");
-  refs.qwenModeHint.textContent =
-    state.selectedMode === "icl" ? t.qwenModeHintIcl : t.qwenModeHintXvector;
-
-  refs.refFormatBadge.textContent = isGsv ? "32 kHz · Mono" : "24 kHz · Mono";
-  if (state.refDecoded) {
-    refs.refSourceInfo.textContent = formatRefSourceInfo(state.refDecoded);
+    return voiceReady() ? t("noteLocal") : t("noteNeedText");
   }
-  if (isQwen) {
-    refs.refTextLabel.textContent =
-      state.selectedMode === "icl" ? t.refTextRequiredIcl : t.refTextOptionalXvec;
-    refs.loadPrivacyNote.textContent = t.loadPrivacyNoteQwen3;
-    refs.loaderPrivacyCopy.textContent = t.loadPrivacyNoteQwen3;
-  } else if (isGsv) {
-    refs.refTextLabel.textContent = t.refTextRequiredGsv;
-    refs.loadPrivacyNote.textContent = t.loadPrivacyNoteGsv;
-    refs.loaderPrivacyCopy.textContent = t.loadPrivacyNoteGsv;
-  } else {
-    refs.refTextLabel.textContent = t.refTextLabel;
-    refs.loadPrivacyNote.textContent = t.loadPrivacyNote;
-    refs.loaderPrivacyCopy.textContent = t.loadPrivacyNote;
+  if (state.step === 2) {
+    if (isBusy()) {
+      return t("noteCancelling");
+    }
+    if (needsHeavyWarning()) {
+      return t("noteWarn");
+    }
+    const mb = missingMb(state.selectedModel, state.cacheReport);
+    if (mb > 0) {
+      return isPartlySaved(state.selectedModel, state.cacheReport)
+        ? phrase().noteResume(mb)
+        : phrase().noteDownload(mb);
+    }
+    const estimate = estimateRunSec(
+      timingStore,
+      state.selectedModel,
+      backendForEstimate(),
+      estimateSpeechSec(refs.targetTextInput.value)
+    );
+    const ready = t(state.warming ? "noteWarming" : needsLoad() ? "noteHave" : "noteReady");
+    return estimate === null
+      ? ready
+      : `${ready} ${phrase().estimate(formatDuration(estimate, state.uiLang))}`;
   }
+  const view = currentView();
+  if (view === "work") {
+    return t(state.job?.phase === "load" && !state.job.savedFiles ? "noteStop" : "noteWork");
+  }
+  return view === "done" ? t("noteDone") : "";
+}
 
-  // Enable languages per model capability.
-  const qwenOnlyLangs = ["Spanish", "Portuguese", "Russian", "Italian"];
-  const m5ExtraLangs = ["Chinese", "Japanese", "German", "French"];
-  for (const code of qwenOnlyLangs) {
-    const opt = refs.targetLangSelect.querySelector<HTMLOptionElement>(`option[value="${code}"]`);
-    if (opt) {
-      opt.disabled = !isQwen;
+function renderBottomBar(): void {
+  const { step } = state;
+  const view = step === 3 ? currentView() : null;
+  setText(refs.loadPrivacyNote, noteText());
+  refs.backBtn.hidden = step === 1 || view === "work";
+  setText(refs.backBtn, t(view === "done" ? "changeVoice" : "back"));
+  refs.cancelBtn.hidden = view !== "work";
+  refs.cancelBtn.disabled = !(state.synthesizing || state.job !== null);
+  refs.nextBtn.hidden = step !== 1;
+  refs.nextBtn.disabled = !voiceReady();
+  refs.synthesizeBtn.hidden = step !== 2 || needsHeavyWarning();
+  refs.synthesizeBtn.disabled =
+    isBusy() || !voiceReady() || refs.targetTextInput.value.trim() === "";
+  refs.againBtn.hidden = view !== "done";
+}
+
+function setPill(node: HTMLElement, text: string, ok: boolean): void {
+  node.className = ok ? "pill pill-ok" : "pill";
+  setText(node, text);
+}
+
+function renderModelPane(): void {
+  const { selectedModel: model } = state;
+  for (const [id, card, pill] of [
+    [M5, refs.modelCardM5, refs.m5StatusPill],
+    [QWEN, refs.modelCardQwen3, refs.qwenStatusPill],
+    [GSV, refs.modelCardGsv, refs.sovitsStatusPill],
+  ] as const) {
+    const on = id === model;
+    card.setAttribute("aria-pressed", String(on));
+    card.classList.toggle("active", on);
+    card.classList.toggle("selected", on);
+    setText(
+      pill,
+      t(on ? (state.modelLoaded && state.loadedModel === id ? "statusLoaded" : "statusSelected") : "statusAvailable")
+    );
+  }
+  refs.qwenNote.hidden = model !== QWEN;
+  refs.sovitsNote.hidden = model !== GSV;
+  all("[data-variant-for]").forEach((node) => {
+    node.hidden = node.dataset.variantFor !== model;
+  });
+  for (const [button, mode] of [
+    [refs.qwenModeXvectorBtn, "xvector"],
+    [refs.qwenModeIclBtn, "icl"],
+  ] as const) {
+    const on = state.selectedMode === mode;
+    button.setAttribute("aria-pressed", String(on && model === QWEN));
+    button.classList.toggle("active", on);
+  }
+  setText(
+    refs.qwenModeHint,
+    t(state.selectedMode === "icl" ? "qwenModeHintIcl" : "qwenModeHintXvector")
+  );
+  setText(
+    refs.backendHint,
+    t(autoBackendPrefersCpu(navigator.userAgent) ? "backendHintFirefox" : "backendHint")
+  );
+  const busy = isBusy();
+  refs.loadModelBtn.disabled = busy;
+  setText(refs.loadModelBtn, t(state.loadingModel ? "loadingModelBtn" : "loadModelBtn"));
+  refs.unloadModelBtn.disabled = busy || !state.workerHasLoadedEngine;
+  refs.trySampleBtn.disabled = busy;
+  setText(refs.trySampleBtn, t(state.runningSampleDemo ? "trySampleRunningBtn" : "trySampleBtn"));
+  const mb = missingMb(model, state.cacheReport);
+  setText(
+    refs.loaderPrivacyCopy,
+    [
+      mb > 0 ? phrase().noteDownload(mb) : t("noteHave"),
+      model === QWEN && onPhone() ? t("warnBody") : "",
+    ].join(" ")
+  );
+
+  // Languages each model can actually speak.
+  for (const select of [refs.targetLangSelect, refs.speakLangSelect]) {
+    for (const option of Array.from(select.options)) {
+      const v = option.value;
+      option.disabled =
+        (["Spanish", "Portuguese", "Russian", "Italian"].includes(v) && model !== QWEN) ||
+        (["Chinese", "Japanese", "German", "French"].includes(v) && model === GSV);
     }
   }
-  for (const code of m5ExtraLangs) {
-    const opt = refs.targetLangSelect.querySelector<HTMLOptionElement>(`option[value="${code}"]`);
-    if (opt) {
-      opt.disabled = isGsv;
-    }
-  }
-  if (
-    (!isQwen && qwenOnlyLangs.includes(refs.targetLangSelect.value)) ||
-    (isGsv && m5ExtraLangs.includes(refs.targetLangSelect.value))
-  ) {
+  if (refs.targetLangSelect.selectedOptions[0]?.disabled) {
     refs.targetLangSelect.value = "auto";
   }
+  refs.speakLangSelect.value = refs.targetLangSelect.value;
 
-  if (!state.synthesizing) {
-    renderStageLabelsIdle();
-  }
+  setText(refs.refTextLabel, t(transcriptOptional() ? "refTextOptional" : "refTextLabel"));
+  setText(refs.refFormatBadge, model === GSV ? "32 kHz · Mono" : "24 kHz · Mono");
+  setText(
+    refs.refSourceInfo,
+    state.refDecoded ? formatRefSourceInfo(state.refDecoded) : t("noAudioLoaded")
+  );
 }
 
-function prefillRefTranscriptIfEmpty(): void {
-  if (refs.refTextInput.value.trim().length > 0) {
-    return;
-  }
-  const sample = BUILTIN_SAMPLES[state.quickSampleLang];
-  refs.refTextInput.value = sample.refText;
-  refs.refPresetSelect.value = sample.presetId;
+function renderSavedFiles(): void {
+  const report = state.cacheReport;
+  const rows: Array<[string, PackageCacheState | null | undefined]> = [
+    ["12Hz codec", report?.codec],
+    ["M5-TTS LM", report?.models[M5]],
+    ["Qwen3-TTS LM", report?.models[QWEN]],
+    ["GPT-SoVITS", report?.models[GSV]],
+  ];
+  refs.savedFiles.replaceChildren(
+    ...rows.map(([name, s]) => {
+      const row = document.createElement("li");
+      const label = document.createElement("span");
+      const bits = document.createElement("i");
+      const count = document.createElement("span");
+      label.textContent = name;
+      bits.className = "bits";
+      bits.style.setProperty("--fill", `${s && s.totalBytes > 0 ? (s.cachedBytes / s.totalBytes) * 100 : 0}%`);
+      count.textContent = s
+        ? `${s.cachedShards}/${s.totalShards} · ${fmtBytesMiB(s.totalBytes)}`
+        : t("savedUnknown");
+      row.append(label, bits, count);
+      return row;
+    })
+  );
+  const saved = rows.reduce((sum, [, s]) => sum + (s?.cachedBytes ?? 0), 0);
+  setText(
+    refs.clearCacheBtn,
+    saved > 0 ? phrase().clearSaved((saved / 1048576).toFixed(0)) : t("clearCacheBtn")
+  );
+  refs.clearCacheBtn.disabled = isBusy() || pendingClear !== null;
 }
 
-function selectModel(modelId: ModelId): void {
-  if (state.loadingModel || state.synthesizing || state.runningSampleDemo) {
-    return;
-  }
-  if (state.selectedModel === modelId) {
-    return;
-  }
-  state.selectedModel = modelId;
-  state.modelLoaded = state.loadedModel === modelId;
-  if (modelId === "qwen3-tts-0.6b") {
-    if (["10", "15"].includes(refs.topkInput.value)) {
-      refs.topkInput.value = "50";
-    }
-    if (refs.tempInput.value === "1.0" || refs.tempInput.value === "1") {
-      refs.tempInput.value = "0.9";
-    }
-    if (refs.maxFramesInput.value === "300") {
-      refs.maxFramesInput.value = "400";
-    }
-    prefillRefTranscriptIfEmpty();
-  } else if (modelId === "gpt-sovits-v2proplus") {
-    if (["10", "50"].includes(refs.topkInput.value)) {
-      refs.topkInput.value = "15";
-    }
-    if (refs.tempInput.value === "0.9") {
-      refs.tempInput.value = "1.0";
-    }
-    if (refs.maxFramesInput.value === "400") {
-      refs.maxFramesInput.value = "300";
-    }
-    prefillRefTranscriptIfEmpty();
-  } else {
-    if (["50", "15"].includes(refs.topkInput.value)) {
-      refs.topkInput.value = "10";
-    }
-    if (refs.tempInput.value === "1.0" || refs.tempInput.value === "1") {
-      refs.tempInput.value = "0.9";
-    }
-    if (refs.maxFramesInput.value === "300") {
-      refs.maxFramesInput.value = "400";
-    }
-  }
-  renderVariantOptions();
-  renderModelSelection();
-  resetStageStepper();
-  updateButtons();
+function render(): void {
+  renderSteps();
+  renderVoiceStep();
+  renderTextStep();
+  renderListenStep();
+  renderBottomBar();
+  renderModelPane();
+  renderSavedFiles();
+  renderPlayButtons();
 }
 
-function selectMode(mode: Qwen3CloneMode): void {
-  if (state.loadingModel || state.synthesizing || state.runningSampleDemo) {
-    return;
-  }
-  state.selectedMode = mode;
-  if (state.selectedModel !== "qwen3-tts-0.6b") {
-    selectModel("qwen3-tts-0.6b");
-  }
-  if (mode === "icl") {
-    prefillRefTranscriptIfEmpty();
-  }
-  renderModelSelection();
-}
+/* ---------- telemetry tab ---------- */
 
 function renderCacheBadges(): void {
-  const t = STRINGS[state.uiLang];
-  if (!state.loadStats) {
-    refs.shardSourceBadge.className = "pill pill-neutral";
-    refs.shardSourceBadge.textContent = t.sourcePending;
-    refs.cacheHitBadge.className = "pill pill-neutral";
-    refs.cacheHitBadge.textContent = t.cacheNotLoaded;
-    refs.sharedCodecBadge.className = "pill pill-neutral";
-    refs.sharedCodecBadge.textContent = t.codecPending;
-    refs.sharedCodecBanner.className = "shared-codec-banner pending";
-    refs.sharedCodecBannerText.textContent = t.sharedCodecBannerIdle;
-    refs.sharedCodecBannerDetail.textContent = `codec_id: qwen3-tts-tokenizer-12hz-v2`;
-    return;
-  }
   const s = state.loadStats;
-  const activeSrc = s.activeSource || s.shardSource;
-  const sourceClass =
-    activeSrc === "Browser Cache" || activeSrc === "Primary (R2)"
-      ? "pill pill-ok"
-      : "pill pill-accent";
-  refs.shardSourceBadge.className = sourceClass;
-  refs.shardSourceBadge.textContent = `${t.sourceLabelPrefix}: ${activeSrc}`;
-
-  if (s.cacheHit) {
-    refs.cacheHitBadge.className = "pill pill-ok";
-    refs.cacheHitBadge.textContent = `${t.cacheHitLabel}: ${s.cacheHits}/${s.totalShards} (${s.storageBackend})`;
-  } else {
-    refs.cacheHitBadge.className = "pill pill-accent";
-    refs.cacheHitBadge.textContent = `${t.coldLoadLabel}: ${s.cacheMisses} net / ${s.cacheHits} hit`;
-  }
-
-  if (s.modelId === "gpt-sovits-v2proplus") {
-    const stageCounts =
-      Array.isArray(s.stages) && s.stages.length > 0
-        ? s.stages.map((st) => `${st.stage}(${st.shard_count})`).join(" · ")
-        : "cnhubert · eres2netv2 · t2s · sovits";
-    refs.sharedCodecBadge.className = "pill pill-ok";
-    refs.sharedCodecBadge.textContent =
-      state.uiLang === "ko"
-        ? `단계별 32 kHz · 4단계 (${s.totalShards}개 샤드)`
-        : `Staged 32 kHz · 4 Stages (${s.totalShards} shards)`;
-    refs.sharedCodecBanner.className = "shared-codec-banner hit";
-    refs.sharedCodecBannerText.textContent =
-      state.uiLang === "ko"
-        ? `GPT-SoVITS 32 kHz 단계별 런타임: cnhubert -> eres2netv2 -> t2s -> sovits · ${s.totalShards}개 샤드 (${fmtBytesMiB(s.modelBytesTotal)}) · WASM에 1단계씩 로드`
-        : `GPT-SoVITS 32 kHz Staged Runtime: cnhubert -> eres2netv2 -> t2s -> sovits · ${s.totalShards} shards (${fmtBytesMiB(s.modelBytesTotal)}) · 1 stage in WASM at a time`;
-    refs.sharedCodecBannerDetail.textContent = `${stageCounts} · ${s.cacheHits} cached / ${s.cacheMisses} net · ${activeSrc}`;
+  refs.sharedCodecBanner.classList.toggle("pending", !s);
+  if (!s) {
+    setPill(refs.shardSourceBadge, t("sourcePending"), false);
+    setPill(refs.cacheHitBadge, t("cacheNotLoaded"), false);
+    setPill(refs.sharedCodecBadge, t("codecPending"), false);
+    setText(refs.sharedCodecBannerText, t("codecIdle"));
+    setText(refs.sharedCodecBannerDetail, "codec_id: qwen3-tts-tokenizer-12hz-v2");
     return;
   }
-
-  const cCached = s.codecShardsCached ?? s.sharedCodecHits;
-  const cTotal = s.codecShardsTotal ?? s.sharedCodecTotal;
-  const cNet = s.codecShardsNetwork ?? Math.max(0, cTotal - cCached);
-  const cRedown = s.codecBytesRedownloaded ?? 0;
-  const mCached = s.modelShardsCached ?? Math.max(0, s.cacheHits - cCached);
-  const mNet = s.modelShardsNetwork ?? Math.max(0, s.cacheMisses - cNet);
-  const allCodecCached = cTotal > 0 && cCached === cTotal && cRedown === 0;
-
-  if (allCodecCached) {
-    refs.sharedCodecBadge.className = "pill pill-ok";
-    refs.sharedCodecBadge.textContent =
-      state.uiLang === "ko"
-        ? `12Hz 코덱: ${cCached}/${cTotal} 캐시됨 · 0 B`
-        : `Shared 12Hz Codec: ${cCached}/${cTotal} Cached · 0 B`;
-    refs.sharedCodecBanner.className = "shared-codec-banner hit";
-    refs.sharedCodecBannerText.textContent =
-      state.uiLang === "ko"
-        ? `공유 12Hz 코덱: ${cCached}/${cTotal} 캐시됨 · 재다운로드 0 B (Shared 12Hz Codec: ${cCached}/${cTotal} Cached · 0 B re-downloaded)`
-        : `Shared 12Hz Codec: ${cCached}/${cTotal} Cached · 0 B re-downloaded`;
-    refs.sharedCodecBannerDetail.textContent = `model ${s.modelId} · LM: ${mCached} cached / ${mNet} net · ${s.storageBackend}`;
-  } else {
-    refs.sharedCodecBadge.className = "pill pill-accent";
-    refs.sharedCodecBadge.textContent = `12Hz Codec: ${cCached}/${cTotal} (${fmtBytesMiB(cRedown)} net)`;
-    refs.sharedCodecBanner.className = "shared-codec-banner cold";
-    refs.sharedCodecBannerText.textContent =
-      state.uiLang === "ko"
-        ? `공유 12Hz 코덱: ${cCached}/${cTotal} 캐시 · ${cNet}개 다운로드 (${fmtBytesMiB(cRedown)})`
-        : `Shared 12Hz Codec: ${cCached}/${cTotal} Cached · ${cNet} downloaded (${fmtBytesMiB(cRedown)})`;
-    refs.sharedCodecBannerDetail.textContent = `model ${s.modelId} · LM: ${mCached} cached / ${mNet} net · ${activeSrc}`;
+  const source = s.activeSource || s.shardSource;
+  setPill(refs.shardSourceBadge, `${t("sourceLabelPrefix")}: ${source}`, true);
+  setPill(
+    refs.cacheHitBadge,
+    s.cacheHit
+      ? `${t("cacheHitLabel")}: ${s.cacheHits}/${s.totalShards} (${s.storageBackend})`
+      : `${t("coldLoadLabel")}: ${s.cacheMisses} net / ${s.cacheHits} hit`,
+    s.cacheHit
+  );
+  if (s.modelId === GSV) {
+    const stages = s.stages?.length
+      ? s.stages.map((st) => `${st.stage}(${st.shard_count})`).join(" · ")
+      : "cnhubert · eres2netv2 · t2s · sovits";
+    setPill(refs.sharedCodecBadge, `Staged 32 kHz · 4 stages (${s.totalShards} shards)`, true);
+    setText(refs.sharedCodecBannerText, t("codecUnused"));
+    setText(refs.sharedCodecBannerDetail, `${stages} · ${s.cacheHits} cached / ${s.cacheMisses} net`);
+    return;
   }
+  const allCached =
+    s.codecShardsTotal > 0 &&
+    s.codecShardsCached === s.codecShardsTotal &&
+    s.codecBytesRedownloaded === 0;
+  const codec = `${s.codecShardsCached}/${s.codecShardsTotal}`;
+  setPill(
+    refs.sharedCodecBadge,
+    allCached
+      ? `12Hz codec: ${codec} cached · 0 B`
+      : `12Hz codec: ${codec} (${fmtBytesMiB(s.codecBytesRedownloaded)} net)`,
+    allCached
+  );
+  setText(
+    refs.sharedCodecBannerText,
+    allCached
+      ? `${codec} cached · 0 B re-downloaded`
+      : `${codec} cached · ${s.codecShardsNetwork} downloaded (${fmtBytesMiB(s.codecBytesRedownloaded)})`
+  );
+  setText(
+    refs.sharedCodecBannerDetail,
+    `${s.modelId} · LM: ${s.modelShardsCached} cached / ${s.modelShardsNetwork} net · ${s.storageBackend}`
+  );
 }
 
 function renderBackendBadge(): void {
-  const t = STRINGS[state.uiLang];
-  if (!state.loadStats) {
-    refs.backendBadge.className = "pill pill-idle";
-    refs.backendBadge.textContent = t.backendIdle;
-    return;
-  }
-  const isGpu = state.loadStats.backend.toLowerCase() === "webgpu";
-  refs.backendBadge.className = isGpu ? "pill pill-ok" : "pill pill-accent";
-  refs.backendBadge.textContent = isGpu ? "Backend: WebGPU" : "Backend: CPU (WASM)";
+  const s = state.loadStats;
+  setPill(
+    refs.backendBadge,
+    `${t("tBackend")}: ${!s ? t("backendIdle") : s.backend.toLowerCase() === "webgpu" ? "WebGPU" : "CPU (WASM)"}`,
+    s !== null
+  );
 }
 
 function renderLoadTelemetry(s: LoadStats): void {
   const backendText =
     s.requestedBackend === "auto" && s.backend === "cpu" ? "cpu (auto)" : s.backend;
   refs.tBackend.textContent = `${backendText} · ${s.modelId}`;
+  refs.tBackend.title = s.fallbackReason ?? "";
   refs.tSource.textContent = s.activeSource || s.shardSource;
-  refs.tBreakdown.textContent = `R2: ${s.primaryShardHits} · HF: ${s.mirrorShardHits} · Cache: ${s.cacheHits}`;
+  refs.tBreakdown.textContent = `${s.primaryShardHits} / ${s.mirrorShardHits} / ${s.cacheHits}`;
   refs.tFailovers.textContent =
     s.failoverCount > 0
       ? `${s.failoverCount} (${s.manifestFailovers}m / ${s.shardFailovers}s)`
       : "0";
   refs.tLoad.textContent = fmtMs(s.loadMs);
-  if (s.modelId === "gpt-sovits-v2proplus") {
-    refs.tCache.textContent = `32 kHz staged · ${s.cacheHits}/${s.totalShards} shards (${s.cacheMisses} net)`;
-  } else {
-    const cCached = s.codecShardsCached ?? s.sharedCodecHits;
-    const cTotal = s.codecShardsTotal ?? s.sharedCodecTotal;
-    const cRedown = s.codecBytesRedownloaded ?? 0;
-    const mCached = s.modelShardsCached ?? Math.max(0, s.cacheHits - cCached);
-    const mTotal = s.modelShardsTotal ?? Math.max(0, s.totalShards - cTotal);
-    refs.tCache.textContent = `codec ${cCached}/${cTotal} (${cRedown} B net) · LM ${mCached}/${mTotal}`;
-  }
-  refs.tMem.textContent = `${(s.peakWasmBytes / (1024 * 1024)).toFixed(1)} MiB`;
+  refs.tCache.textContent =
+    s.modelId === GSV
+      ? `32 kHz staged · ${s.cacheHits}/${s.totalShards} shards (${s.cacheMisses} net)`
+      : `codec ${s.codecShardsCached}/${s.codecShardsTotal} (${s.codecBytesRedownloaded} B net) · LM ${s.modelShardsCached}/${s.modelShardsTotal}`;
+  refs.tMem.textContent = fmtBytesMiB(s.peakWasmBytes);
 }
 
 function renderTelemetry(m: SynthTelemetry): void {
   renderLoadTelemetry(m);
-  if (
-    m.model === "gpt-sovits-v2proplus" &&
-    typeof m.hubertMs === "number" &&
-    typeof m.speakerEncoderMs === "number"
-  ) {
-    refs.tEncode.textContent = `${fmtMs(m.encodeMs)} (SSL ${Math.round(m.hubertMs)} / SV ${Math.round(m.speakerEncoderMs)} ms)`;
-  } else {
-    refs.tEncode.textContent = fmtMs(m.encodeMs);
-  }
+  refs.tEncode.textContent =
+    m.model === GSV && typeof m.hubertMs === "number" && typeof m.speakerEncoderMs === "number"
+      ? `${fmtMs(m.encodeMs)} (SSL ${Math.round(m.hubertMs)} / SV ${Math.round(m.speakerEncoderMs)} ms)`
+      : fmtMs(m.encodeMs);
   refs.tLm.textContent = fmtMs(m.lmMs);
   refs.tDecode.textContent = fmtMs(m.decodeMs);
   refs.tRtf.textContent = `${m.rtf.toFixed(2)}×`;
@@ -813,201 +1256,222 @@ function renderTelemetry(m: SynthTelemetry): void {
       : `${m.framesGenerated}f`;
 }
 
-function applyLanguage(lang: UiLang): void {
-  state.uiLang = lang;
-  document.documentElement.lang = lang;
-  const t = STRINGS[lang];
-
-  refs.langBtnEn.classList.toggle("active", lang === "en");
-  refs.langBtnKo.classList.toggle("active", lang === "ko");
-
-  refs.appTitle.textContent = t.appTitle;
-  refs.appSubtitle.textContent = t.appSubtitle;
-  refs.quickTryTitle.textContent = t.quickTryTitle;
-  refs.quickTryDesc.textContent = t.quickTryDesc;
-  refs.quickSampleEnBtn.textContent = t.quickSampleEn;
-  refs.quickSampleKoBtn.textContent = t.quickSampleKo;
-  refs.loadPrivacyNote.textContent = t.loadPrivacyNote;
-  refs.loaderPrivacyCopy.textContent = t.loadPrivacyNote;
-  refs.modelSectionTitle.textContent = t.modelSectionTitle;
-  refs.modelSectionDesc.textContent = t.modelSectionDesc;
-  refs.m5Meta.textContent = t.m5Meta;
-  refs.variantLabel.textContent = t.variantLabel;
-  refs.qwenMeta.textContent = t.qwenMeta;
-  refs.qwenModeXvectorBtn.textContent = t.qwenModeXvector;
-  refs.qwenModeIclBtn.textContent = t.qwenModeIcl;
-  refs.qwenNote.textContent = t.qwenNote;
-  refs.sovitsMeta.textContent = t.sovitsMeta;
-  refs.sovitsVariantLabel.textContent = t.variantLabel;
-  refs.sovitsNote.textContent = t.sovitsNote;
-  refs.endpointSettingsSummary.textContent = t.endpointSettingsSummary;
-  refs.modelBaseLabel.textContent = t.modelBaseLabel;
-  refs.modelMirrorLabel.textContent = t.modelMirrorLabel;
-  refs.modelMirrorInput.placeholder = t.modelMirrorPlaceholder;
-  refs.resetEndpointsBtn.textContent = t.resetEndpointsBtn;
-  refs.backendSelectLabel.textContent = t.backendSelectLabel;
-  refs.storageSelectLabel.textContent = t.storageSelectLabel;
-  refs.clearCacheBtn.textContent = t.clearCacheBtn;
-  refs.refSectionTitle.textContent = t.refSectionTitle;
-  refs.presetLabel.textContent = t.presetLabel;
-  refs.refTextInput.placeholder = t.refTextPlaceholder;
-  refs.micBtn.textContent = micRecorder.isRecording ? t.stopMicBtn : t.recordMicBtn;
-  refs.uploadBtnText.textContent = t.uploadAudioBtn;
-  refs.sampleUrlSummary.textContent = t.sampleUrlSummary;
-  refs.loadSampleUrlBtn.textContent = t.loadUrlBtn;
-  refs.refWaveLabel.textContent = t.refWaveLabel;
-  refs.autoTrimLabel.textContent = t.autoTrimLabel;
-  refs.trimStartLabel.textContent = t.trimStartLabel;
-  refs.trimEndLabel.textContent = t.trimEndLabel;
-  refs.synthSectionTitle.textContent = t.synthSectionTitle;
-  refs.targetLangLabel.textContent = t.targetLangLabel;
-  const autoOpt = refs.targetLangSelect.querySelector<HTMLOptionElement>('option[value="auto"]');
-  if (autoOpt) {
-    autoOpt.textContent = t.targetLangAuto;
-  }
-  refs.sampleEnBtn.textContent = t.enSampleBtn;
-  refs.sampleKoBtn.textContent = t.koSampleBtn;
-  refs.targetTextLabel.textContent = t.targetTextLabel;
-  refs.targetTextInput.placeholder = t.targetTextPlaceholder;
-  refs.advancedSummary.textContent = t.advancedSummary;
-  refs.tempLabel.textContent = t.tempLabel;
-  refs.topkLabel.textContent = t.topKLabel;
-  refs.seedLabel.textContent = t.seedLabel;
-  refs.maxFramesLabel.textContent = t.maxFramesLabel;
-  refs.greedyLabel.textContent = t.greedyLabel;
-  refs.cancelBtn.textContent = t.cancelBtn;
-  renderStageLabelsIdle();
-  refs.outputSectionTitle.textContent = t.outputSectionTitle;
-  refs.downloadWavBtn.textContent = t.downloadWavBtn;
-  refs.outWaveLabel.textContent = t.outWaveLabel;
-  refs.tLabelBackend.textContent = t.tBackend;
-  refs.tLabelSource.textContent = t.tSource;
-  refs.tLabelBreakdown.textContent = t.tBreakdown;
-  refs.tLabelFailovers.textContent = t.tFailovers;
-  refs.tLabelLoad.textContent = t.tLoad;
-  refs.tLabelCache.textContent = t.tCache;
-  refs.tLabelEncode.textContent = t.tEncode;
-  refs.tLabelLm.textContent = t.tLm;
-  refs.tLabelDecode.textContent = t.tDecode;
-  refs.tLabelRtf.textContent = t.tRtf;
-  refs.tLabelMem.textContent = t.tMem;
-  refs.tLabelSyncs.textContent = t.tSyncs;
-  refs.footerNote.textContent = t.footerNote;
-  refs.codecIdFooter.textContent = `12Hz codec: ${SHARED_CODEC_12HZ_SHA256.slice(0, 8)}…`;
-
-  renderQuickSampleToggle();
-  renderModelSelection();
-  renderBackendBadge();
-  renderCacheBadges();
-  renderVariantOptions();
-  updateButtons();
-  if (!state.loadStats && !state.loadingModel) {
-    refs.loadStatusText.textContent = t.loadStatusIdle;
-  } else if (state.loadStats) {
-    refs.loadStatusText.textContent = `${t.loadStatusDone} (${state.loadStats.backend}, ${state.loadStats.shardSource}, ${fmtMs(
-      state.loadStats.loadMs
-    )})`;
-  }
-  if (!state.synthesizing) {
-    if (state.lastTelemetry) {
-      refs.synthStatusText.textContent = `${t.synthDone} (${state.lastTelemetry.framesGenerated}f, ${fmtMs(
-        state.lastTelemetry.totalInferMs
-      )}, RTF ${state.lastTelemetry.rtf.toFixed(2)}×)`;
-    } else if (!state.modelLoaded || !state.refDecoded) {
-      refs.synthStatusText.textContent = t.synthIdle;
-    } else {
-      refs.synthStatusText.textContent = t.loadStatusDone;
-    }
-  }
-  if (!state.refDecoded) {
-    refs.refDurationLabel.textContent = t.noAudioLoaded;
-    drawEmptyWaveform(refs.refWaveformCanvas, t.noAudioLoaded);
-  }
-  if (state.outSamples.length === 0) {
-    drawEmptyWaveform(refs.outWaveformCanvas, "—");
-  }
-}
-
-function resetStageStepper(): void {
-  refs.stageEncoding.className = "stage-step";
-  refs.stageSv.className =
-    state.selectedModel === "gpt-sovits-v2proplus" ? "stage-step" : "stage-step hidden";
-  refs.stageGenerating.className = "stage-step";
-  refs.stageDecoding.className = "stage-step";
-  renderStageLabelsIdle();
+/** Technical stage list; `active` is an index into the four stages, or null when idle. */
+function renderStageStepper(active: number | null, event?: SynthProgressEvent): void {
+  const isGsv = state.selectedModel === GSV || Boolean(event?.subStage);
+  const steps = [refs.stageEncoding, refs.stageSv, refs.stageGenerating, refs.stageDecoding];
+  steps.forEach((node, i) => {
+    const phase = active === null ? "" : i < active ? " done" : i === active ? " active" : "";
+    node.className = `stage-step${phase}${i === 1 && !isGsv ? " hidden" : ""}`;
+  });
+  const frames = event?.framesGenerated
+    ? ` (${event.framesGenerated}${event.stage === "generating" ? `/${event.maxFrames}` : ""})`
+    : "";
+  refs.stageEncodingLabel.textContent = isGsv ? "cnhubert" : t("stageEncoding");
+  refs.stageSvLabel.textContent = "eres2netv2";
+  refs.stageGeneratingLabel.textContent = (isGsv ? "t2s" : t("stageGenerating")) + frames;
+  refs.stageDecodingLabel.textContent = isGsv ? "sovits" : t("stageDecoding");
 }
 
 function applyStageProgress(p: SynthProgressEvent): void {
-  const t = STRINGS[state.uiLang];
-  if (state.selectedModel === "gpt-sovits-v2proplus" || p.subStage) {
-    refs.stageStepper.classList.add("four-stages");
-    refs.stageSv.classList.remove("hidden");
-    const sub =
-      p.subStage ||
-      (p.stage === "encoding"
-        ? "cnhubert"
-        : p.stage === "generating"
-          ? "t2s"
-          : "sovits");
-    if (sub === "cnhubert") {
-      refs.stageEncoding.className = "stage-step active";
-      refs.stageSv.className = "stage-step";
-      refs.stageGenerating.className = "stage-step";
-      refs.stageDecoding.className = "stage-step";
-      refs.synthStatusText.textContent = `${t.stageGsvHubert}…`;
-    } else if (sub === "eres2netv2") {
-      refs.stageEncoding.className = "stage-step done";
-      refs.stageSv.className = "stage-step active";
-      refs.stageGenerating.className = "stage-step";
-      refs.stageDecoding.className = "stage-step";
-      refs.synthStatusText.textContent = `${t.stageGsvSv}…`;
-    } else if (sub === "t2s") {
-      refs.stageEncoding.className = "stage-step done";
-      refs.stageSv.className = "stage-step done";
-      refs.stageGenerating.className = "stage-step active";
-      refs.stageDecoding.className = "stage-step";
-      const label = `${t.stageGsvT2s} (${p.framesGenerated}/${p.maxFrames})`;
-      refs.stageGeneratingLabel.textContent = label;
-      refs.synthStatusText.textContent = `${label}${
-        typeof p.lmReadbacks === "number" ? ` · syncs: ${p.lmReadbacks}` : ""
-      }`;
-    } else {
-      refs.stageEncoding.className = "stage-step done";
-      refs.stageSv.className = "stage-step done";
-      refs.stageGenerating.className = "stage-step done";
-      refs.stageDecoding.className = "stage-step active";
-      refs.stageGeneratingLabel.textContent = `${t.stageGsvT2s} (${p.framesGenerated})`;
-      refs.synthStatusText.textContent = `${t.stageGsvSovits}…`;
-    }
+  const bySubStage: Record<string, number> = { cnhubert: 0, eres2netv2: 1, t2s: 2, sovits: 3 };
+  const byStage = { encoding: 0, generating: 2, decoding: 3 };
+  const active = (p.subStage ? bySubStage[p.subStage] : undefined) ?? byStage[p.stage];
+  renderStageStepper(active, p);
+  refs.synthStatusText.textContent = `${p.subStage ?? p.stage}…${
+    typeof p.lmReadbacks === "number" ? ` · syncs: ${p.lmReadbacks}` : ""
+  }`;
+}
+
+function renderSynthStatus(): void {
+  const m = state.lastTelemetry;
+  refs.synthStatusText.textContent = m
+    ? `${t("synthDone")} (${m.model}${m.mode ? ` · ${m.mode}` : ""}, ${m.framesGenerated}f, ${fmtMs(m.totalInferMs)}, RTF ${m.rtf.toFixed(2)}×)`
+    : t("synthIdle");
+}
+
+function renderLoadStatus(): void {
+  const s = state.loadStats;
+  refs.loadStatusText.textContent =
+    s && state.modelLoaded
+      ? `${t("loadStatusDone")} (${s.modelId}, ${s.backend}, ${s.activeSource || s.shardSource}, ${fmtMs(s.loadMs)})`
+      : t("loadStatusIdle");
+}
+
+function setLoadBar(percent: number): void {
+  refs.loadProgressBar.style.width = `${percent}%`;
+  refs.loadProgressTrack.setAttribute("aria-valuenow", String(percent));
+}
+
+/* ---------- navigation ---------- */
+
+function focusStepHeading(): void {
+  const heading = Array.from(
+    el(`step-${state.step}`).querySelectorAll<HTMLElement>(".h[tabindex]")
+  ).find((node) => node.offsetParent !== null);
+  heading?.focus({ preventScroll: true });
+}
+
+function goStep(step: StepNo, moveFocus = true): void {
+  if (step !== 1 && state.recording) {
+    void stopRecording(false);
+  }
+  const from = state.step;
+  player.stop();
+  state.step = step;
+  render();
+  if (from !== step) {
+    const section = el(`step-${step}`);
+    section.style.setProperty("--from", step > from ? "20px" : "-20px");
+    section.classList.remove("enter");
+    void section.offsetWidth;
+    section.classList.add("enter");
+    refs.main.scrollTop = 0;
+  }
+  if (moveFocus && !state.drawerOpen) {
+    focusStepHeading();
+  }
+  maybeWarmUp();
+}
+
+let drawerOpener: HTMLElement | null = null;
+
+function setDrawerTab(tab: DrawerTab): void {
+  state.drawerTab = tab;
+  for (const button of tabButtons) {
+    const on = button.dataset.tab === tab;
+    button.setAttribute("aria-selected", String(on));
+    button.tabIndex = on ? 0 : -1;
+  }
+  all("[data-pane]").forEach((pane) => {
+    pane.hidden = pane.dataset.pane !== tab;
+  });
+}
+
+function setDrawer(open: boolean, tab?: DrawerTab): void {
+  if (tab) {
+    setDrawerTab(tab);
+  }
+  if (open === state.drawerOpen) {
     return;
   }
-  if (p.stage === "encoding") {
-    refs.stageEncoding.className = "stage-step active";
-    refs.stageGenerating.className = "stage-step";
-    refs.stageDecoding.className = "stage-step";
-    refs.synthStatusText.textContent = `${t.stageEncoding}…`;
-  } else if (p.stage === "generating") {
-    refs.stageEncoding.className = "stage-step done";
-    refs.stageGenerating.className = "stage-step active";
-    refs.stageDecoding.className = "stage-step";
-    const label = `${t.stageGenerating} (${p.framesGenerated}/${p.maxFrames})`;
-    refs.stageGeneratingLabel.textContent = label;
-    refs.synthStatusText.textContent = `${label}${
-      typeof p.lmReadbacks === "number" ? ` · syncs: ${p.lmReadbacks}` : ""
-    }`;
-  } else if (p.stage === "decoding") {
-    refs.stageEncoding.className = "stage-step done";
-    refs.stageGenerating.className = "stage-step done";
-    refs.stageDecoding.className = "stage-step active";
-    refs.stageGeneratingLabel.textContent = `${t.stageGenerating} (${p.framesGenerated})`;
-    refs.synthStatusText.textContent = `${t.stageDecoding}…`;
+  state.drawerOpen = open;
+  if (open) {
+    drawerOpener = document.activeElement as HTMLElement | null;
+  }
+  refs.drawer.hidden = !open;
+  refs.shade.hidden = !open;
+  for (const region of [refs.topBar, refs.main, refs.bottomBar]) {
+    region.inert = open;
+  }
+  if (open) {
+    refs.clearCacheNote.textContent = "";
+    refs.advancedTitle.focus();
+  } else {
+    (drawerOpener?.offsetParent ? drawerOpener : refs.openAdvancedBtn).focus();
   }
 }
 
+/* ---------- voice source ---------- */
+
+function setTranscript(text: string): void {
+  refs.refTextInput.value = text;
+  refs.fileTranscript.value = text;
+}
+
+function stashClip(): void {
+  state.clips[state.source] = {
+    decoded: state.refDecoded,
+    trimStartSec: state.refTrimStartSec,
+    trimEndSec: state.refTrimEndSec,
+    autoTrim: refs.autoTrimCheckbox.checked,
+    transcript: refs.refTextInput.value,
+  };
+}
+
+/**
+ * Every source keeps its own clip and its own transcript, so switching voices can never leave the
+ * previous voice's words attached to the new audio.
+ */
+function setSource(source: VoiceSource): void {
+  if (source === state.source) {
+    return;
+  }
+  if (state.recording) {
+    void stopRecording(false);
+  }
+  if (state.source === "file" && state.wordsUnknown) {
+    setWordsUnknown(false);
+  }
+  player.stop();
+  stashClip();
+  state.source = source;
+  state.voiceProblem = null;
+  const clip = state.clips[source];
+  state.refDecoded = clip?.decoded ?? null;
+  state.refTrimStartSec = clip?.trimStartSec ?? 0;
+  state.refTrimEndSec = clip?.trimEndSec ?? 0;
+  refs.autoTrimCheckbox.checked = clip?.autoTrim ?? true;
+  setTranscript(
+    clip?.decoded
+      ? clip.transcript
+      : source === "sample"
+        ? BUILTIN_SAMPLES[state.quickSampleLang].refText
+        : source === "record"
+          ? currentPrompt().text
+          : ""
+  );
+  render();
+  if (state.refDecoded) {
+    updateReferencePreview();
+  }
+}
+
+function selectSample(lang: UiLang): void {
+  const changed = state.quickSampleLang !== lang;
+  state.quickSampleLang = lang;
+  if (state.source === "sample") {
+    if (changed) {
+      state.refDecoded = null;
+    }
+    setTranscript(BUILTIN_SAMPLES[lang].refText);
+  } else {
+    state.clips.sample = null;
+  }
+  render();
+}
+
+function setWordsUnknown(on: boolean): void {
+  if (state.wordsUnknown === on) {
+    return;
+  }
+  state.wordsUnknown = on;
+  if (on) {
+    // Only Qwen3 x-vector clones without knowing the words.
+    state.modelBeforeUnknown = { model: state.selectedModel, mode: state.selectedMode };
+    selectModel(QWEN);
+    state.selectedMode = "xvector";
+    refs.refTextInput.value = "";
+  } else {
+    refs.refTextInput.value = refs.fileTranscript.value;
+    const before = state.modelBeforeUnknown;
+    state.modelBeforeUnknown = null;
+    if (before) {
+      selectModel(before.model);
+      state.selectedMode = before.mode;
+    }
+  }
+  render();
+}
+
 function formatRefSourceInfo(dec: DecodedReferenceAudio): string {
-  return state.selectedModel === "gpt-sovits-v2proplus"
+  return state.selectedModel === GSV
     ? `src ${dec.sourceSampleRate} Hz · ${dec.sourceChannels}ch -> 32 kHz / 16 kHz SSL`
     : `src ${dec.sourceSampleRate} Hz · ${dec.sourceChannels}ch -> 24 kHz mono`;
+}
+
+function wavBlobUrl(bytes: Uint8Array): string {
+  return URL.createObjectURL(new Blob([bytes.slice()], { type: "audio/wav" }));
 }
 
 function updateReferencePreview(): void {
@@ -1018,40 +1482,26 @@ function updateReferencePreview(): void {
   const maxDur = dec.rawDurationSec;
   state.refTrimStartSec = Math.max(0, Math.min(state.refTrimStartSec, Math.max(0, maxDur - 0.1)));
   state.refTrimEndSec = Math.max(state.refTrimStartSec + 0.1, Math.min(state.refTrimEndSec, maxDur));
-
-  refs.trimStartRange.min = "0";
-  refs.trimStartRange.max = maxDur.toFixed(2);
-  refs.trimStartRange.value = state.refTrimStartSec.toFixed(2);
-  refs.trimStartRange.disabled = false;
-
-  refs.trimEndRange.min = "0";
-  refs.trimEndRange.max = maxDur.toFixed(2);
-  refs.trimEndRange.value = state.refTrimEndSec.toFixed(2);
-  refs.trimEndRange.disabled = false;
-
-  refs.trimStartVal.textContent = `${state.refTrimStartSec.toFixed(2)} s`;
-  refs.trimEndVal.textContent = `${state.refTrimEndSec.toFixed(2)} s`;
-
-  const activeDur = Math.max(0, state.refTrimEndSec - state.refTrimStartSec);
-  refs.refDurationLabel.textContent = `${activeDur.toFixed(2)} s / ${maxDur.toFixed(2)} s`;
-  refs.refSourceInfo.textContent = formatRefSourceInfo(dec);
-
-  drawReferenceWaveform(
-    refs.refWaveformCanvas,
-    dec.samples24k,
-    state.refTrimStartSec,
-    state.refTrimEndSec
-  );
-
+  for (const [range, value, label] of [
+    [refs.trimStartRange, state.refTrimStartSec, refs.trimStartVal],
+    [refs.trimEndRange, state.refTrimEndSec, refs.trimEndVal],
+  ] as const) {
+    range.max = maxDur.toFixed(2);
+    range.value = value.toFixed(2);
+    range.disabled = false;
+    label.textContent = `${value.toFixed(2)} s`;
+  }
+  state.refPeaks = computePeaks(dec.samples24k);
+  if (player.tag === "ref") {
+    player.stop();
+  }
   const sliced = sliceTrimmedSamples(dec.samples24k, state.refTrimStartSec, state.refTrimEndSec);
-  const previewWav = encodeMonoWavPcm16(sliced, TARGET_SAMPLE_RATE);
   if (state.refBlobUrl) {
     URL.revokeObjectURL(state.refBlobUrl);
   }
-  state.refBlobUrl = URL.createObjectURL(
-    new Blob([previewWav.slice()], { type: "audio/wav" })
-  );
+  state.refBlobUrl = wavBlobUrl(encodeMonoWavPcm16(sliced, TARGET_SAMPLE_RATE));
   refs.refAudio.src = state.refBlobUrl;
+  render();
 }
 
 async function applyDecodedReferenceBuffer(
@@ -1062,17 +1512,11 @@ async function applyDecodedReferenceBuffer(
   state.refDecoded = dec;
   if (preserveFullClip) {
     refs.autoTrimCheckbox.checked = false;
-    state.refTrimStartSec = 0;
-    state.refTrimEndSec = dec.rawDurationSec;
-  } else if (refs.autoTrimCheckbox.checked) {
-    state.refTrimStartSec = dec.autoTrimStartSec;
-    state.refTrimEndSec = dec.autoTrimEndSec;
-  } else {
-    state.refTrimStartSec = 0;
-    state.refTrimEndSec = dec.rawDurationSec;
   }
+  const trim = refs.autoTrimCheckbox.checked;
+  state.refTrimStartSec = trim ? dec.autoTrimStartSec : 0;
+  state.refTrimEndSec = trim ? dec.autoTrimEndSec : dec.rawDurationSec;
   updateReferencePreview();
-  updateButtons();
 }
 
 async function loadSampleRefUrl(
@@ -1087,33 +1531,239 @@ async function loadSampleRefUrl(
     throw new Error(`HTTP ${resp.status} loading reference audio from ${url}`);
   }
   const buf = await resp.arrayBuffer();
-  await applyDecodedReferenceBuffer(buf, preserveFullClip);
-  if (typeof transcript === "string" && transcript.length > 0) {
-    refs.refTextInput.value = transcript;
+  const builtin = Object.values(BUILTIN_SAMPLES).find(
+    (s) => new URL(s.url, window.location.href).href === resolved
+  );
+  const autoTrim = refs.autoTrimCheckbox.checked;
+  if (builtin) {
+    setSource("sample");
+    selectSample(builtin.lang);
+  } else {
+    setSource("file");
+    setWordsUnknown(false);
+    state.fileName = decodeURIComponent(new URL(resolved).pathname.split("/").pop() || url);
+    state.fileCapped = false;
   }
+  refs.autoTrimCheckbox.checked = autoTrim;
+  setTranscript(transcript || builtin?.refText || "");
+  await applyDecodedReferenceBuffer(buf, preserveFullClip);
+}
+
+/** The built-in clip is only fetched once it is really needed. */
+async function ensureReference(): Promise<void> {
+  if (state.source === "sample" && !state.refDecoded) {
+    const sample = BUILTIN_SAMPLES[state.quickSampleLang];
+    await loadSampleRefUrl(sample.url, sample.refText, true);
+  }
+}
+
+async function useFile(file: File): Promise<void> {
+  setError(null);
+  setSource("file");
+  setWordsUnknown(false);
+  state.voiceProblem = null;
+  // The old words belong to the old audio.
+  setTranscript("");
+  try {
+    refs.autoTrimCheckbox.checked = true;
+    await applyDecodedReferenceBuffer(await file.arrayBuffer());
+    state.fileName = file.name;
+    state.fileCapped = state.refTrimEndSec - state.refTrimStartSec > MAX_UPLOAD_REF_SEC + 0.5;
+    if (state.fileCapped) {
+      refs.autoTrimCheckbox.checked = false;
+      state.refTrimEndSec = state.refTrimStartSec + MAX_UPLOAD_REF_SEC;
+    }
+    updateReferencePreview();
+    refs.fileTranscript.focus({ preventScroll: true });
+    refs.fileWords.scrollIntoView({ block: "nearest" });
+  } catch (err) {
+    state.refDecoded = null;
+    state.fileName = null;
+    showVoiceProblem(classifyError(err, "audio"), err);
+  }
+}
+
+async function startRecording(): Promise<void> {
+  player.stop();
+  setError(null);
+  state.voiceProblem = null;
+  state.recordingText = currentPrompt().text;
+  state.liveLevels = new Array<number>(80).fill(0);
+  refs.micTimer.textContent = phrase().seconds("0.0");
+  refs.micBtn.disabled = true;
+  try {
+    await micRecorder.start(
+      (peak) => {
+        state.liveLevels.push(Math.min(1, peak * 1.6));
+        state.liveLevels.shift();
+        drawWaves();
+      },
+      (sec) => {
+        refs.micTimer.textContent = phrase().seconds(sec.toFixed(1));
+        if (sec >= MAX_RECORD_SEC && state.recording) {
+          void stopRecording(true);
+        }
+      }
+    );
+    state.recording = true;
+    if (state.source !== "record" || state.step !== 1) {
+      await stopRecording(false);
+    }
+  } catch (err) {
+    state.recordingText = null;
+    showVoiceProblem(classifyError(err, "mic"), err);
+  } finally {
+    refs.micBtn.disabled = false;
+    render();
+  }
+}
+
+async function stopRecording(keep: boolean): Promise<void> {
+  const words = state.recordingText ?? currentPrompt().text;
+  state.recording = false;
+  state.recordingText = null;
+  const buffer = await micRecorder.stop();
+  if (!keep || state.source !== "record") {
+    render();
+    return;
+  }
+  try {
+    refs.autoTrimCheckbox.checked = true;
+    await applyDecodedReferenceBuffer(buffer);
+    const peak = state.refDecoded!.samples24k.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    if (peak < QUIET_PEAK || state.refDecoded!.rawDurationSec < MIN_RECORD_SEC) {
+      state.refDecoded = null;
+      showVoiceProblem(peak < QUIET_PEAK ? "errTooQuiet" : "errTooShort");
+      return;
+    }
+    setTranscript(words);
+    render();
+    refs.playRefBtn.focus({ preventScroll: true });
+  } catch (err) {
+    state.refDecoded = null;
+    // An empty recording means the button was pressed twice in a row.
+    showVoiceProblem(buffer.byteLength < 1024 ? "errTooShort" : "errMicBusy", err);
+  }
+}
+
+/* ---------- model choice ---------- */
+
+const DEFAULTS: Record<string, { temp: string; topK: string; maxFrames: string }> = {
+  [M5]: { temp: "0.9", topK: "10", maxFrames: "400" },
+  [QWEN]: { temp: "0.9", topK: "50", maxFrames: "400" },
+  [GSV]: { temp: "1.0", topK: "15", maxFrames: "300" },
+};
+
+function selectModel(modelId: ModelId): void {
+  if (isBusy() || state.selectedModel === modelId) {
+    return;
+  }
+  if (state.warming) {
+    void cancelLoad();
+  }
+  // Values the user typed stay; untouched defaults follow the model.
+  const from = DEFAULTS[state.selectedModel];
+  const to = DEFAULTS[modelId];
+  if (Number(refs.tempInput.value) === Number(from.temp)) {
+    refs.tempInput.value = to.temp;
+  }
+  if (refs.topkInput.value === from.topK) {
+    refs.topkInput.value = to.topK;
+  }
+  if (refs.maxFramesInput.value === from.maxFrames) {
+    refs.maxFramesInput.value = to.maxFrames;
+  }
+  state.selectedModel = modelId;
+  state.modelLoaded = state.loadedModel === modelId;
+  renderVariantOptions();
+  renderStageStepper(null);
+  render();
+  maybeWarmUp();
+}
+
+function selectMode(mode: Qwen3CloneMode): void {
+  if (isBusy() || (mode === "icl" && state.wordsUnknown)) {
+    return;
+  }
+  state.selectedMode = mode;
+  selectModel(QWEN);
+  render();
+}
+
+function chooseModeFromMain(model: ModelId): void {
+  selectModel(model);
+  if (needsHeavyWarning()) {
+    refs.heavyWarning.scrollIntoView({ block: "nearest" });
+    refs.liveStatus.textContent = t("warnTitle");
+  }
+}
+
+const SUBPATHS: Record<string, { codec: string; lm: string }> = {
+  [M5]: { codec: "codec/", lm: "lm/" },
+  [QWEN]: { codec: "codec/", lm: "qwen3-tts-0.6b/lm/" },
+  [GSV]: { codec: "", lm: "gpt-sovits-v2proplus/" },
+};
+
+function variantsOf(model: ModelId): ProbedVariant[] {
+  const probed = state.allVariants[model];
+  if (probed.length > 0) {
+    return probed;
+  }
+  return (["q4", "q8", "f16"] as const).map((id) => ({
+    id,
+    available: id === "q4",
+    subpath: id === "q4" ? "" : `${id}/`,
+    codecSubPath: SUBPATHS[model].codec,
+    lmSubPath: SUBPATHS[model].lm,
+  }));
+}
+
+function chosenVariant(model: ModelId): ProbedVariant | null {
+  const list = variantsOf(model);
+  return (
+    list.find((v) => v.id === state.selectedVariant && v.available) ??
+    list.find((v) => v.available) ??
+    null
+  );
+}
+
+function renderVariantOptions(): void {
+  for (const [model, select] of [
+    [M5, refs.variantSelect],
+    [QWEN, refs.qwenVariantSelect],
+    [GSV, refs.sovitsVariantSelect],
+  ] as const) {
+    select.replaceChildren(
+      ...variantsOf(model).map((v) => {
+        const suffix = !v.available ? ` (${t("unavailableSuffix")})` : v.id === "q4" ? ` (${t("defaultSuffix")})` : "";
+        const option = new Option(`${v.id.toUpperCase()}${suffix}`, v.id);
+        option.disabled = !v.available;
+        return option;
+      })
+    );
+    select.value = chosenVariant(model)?.id ?? "q4";
+  }
+  state.variants = variantsOf(state.selectedModel);
+  state.selectedVariant = chosenVariant(state.selectedModel)?.id ?? "q4";
 }
 
 async function refreshVariants(): Promise<void> {
-  const rawPrimary = refs.modelBaseInput.value.trim() || envDefaultModelBase;
-  const rawMirror = refs.modelMirrorInput.value.trim();
-  state.allVariants = await probeAllModels(rawPrimary, rawMirror, fetchTimeoutMs);
+  state.allVariants = await probeAllModels(
+    refs.modelBaseInput.value.trim() || envDefaultModelBase,
+    refs.modelMirrorInput.value.trim(),
+    fetchTimeoutMs
+  );
   renderVariantOptions();
-}
-
-function resolveSelectedVariantMeta(): ProbedVariant | null {
-  const list = state.allVariants[state.selectedModel];
-  if (!list || list.length === 0) {
-    return null;
-  }
-  return list.find((v) => v.id === state.selectedVariant && v.available) ?? list.find((v) => v.available) ?? null;
+  render();
+  probeCache();
 }
 
 function resolveSelectedEndpointUrls(): string[] {
-  const chosen = resolveSelectedVariantMeta();
-  const subpath = chosen ? chosen.subpath : "";
-  const rawPrimary = refs.modelBaseInput.value.trim() || envDefaultModelBase;
-  const rawMirror = refs.modelMirrorInput.value.trim();
-  return resolveVariantEndpointUrls(rawPrimary, rawMirror, subpath);
+  return resolveVariantEndpointUrls(
+    refs.modelBaseInput.value.trim() || envDefaultModelBase,
+    refs.modelMirrorInput.value.trim(),
+    chosenVariant(state.selectedModel)?.subpath ?? ""
+  );
 }
 
 async function resetEndpointsToDefaults(): Promise<void> {
@@ -1122,92 +1772,184 @@ async function resetEndpointsToDefaults(): Promise<void> {
   await refreshVariants();
 }
 
-async function recycleWorkerIfNeeded(): Promise<void> {
-  if (!state.workerHasLoadedEngine) {
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    const timer = window.setTimeout(() => {
-      pendingUnload = null;
-      resolve();
-    }, 1500);
-    pendingUnload = {
-      resolve: () => {
-        window.clearTimeout(timer);
-        resolve();
-      },
-    };
-    try {
-      worker.postMessage({ type: "unload" } satisfies WorkerRequest);
-    } catch {
-      window.clearTimeout(timer);
-      pendingUnload = null;
-      resolve();
-    }
-  });
+/* ---------- worker: cache, load, cancel ---------- */
+
+function probeCache(): void {
+  cacheProbeId += 1;
+  worker.postMessage({
+    type: "probe_cache",
+    requestId: cacheProbeId,
+    models: [M5, QWEN, GSV].map((modelId) => {
+      const v = chosenVariant(modelId);
+      return {
+        modelId,
+        codecSubPath: v?.codecSubPath ?? SUBPATHS[modelId].codec,
+        lmSubPath: v?.lmSubPath ?? SUBPATHS[modelId].lm,
+      };
+    }),
+    modelBaseUrls: resolveSelectedEndpointUrls(),
+    fetchTimeoutMs,
+    storage: (refs.storageSelect.value || "auto") as StorageOption,
+  } satisfies WorkerRequest);
+}
+
+function respawnWorker(): void {
   worker.terminate();
   worker = spawnWorker();
   attachWorkerHandlers(worker);
   state.workerHasLoadedEngine = false;
   state.loadedModel = null;
+  state.loadedKey = null;
   state.modelLoaded = false;
+  state.engineSuspect = false;
   state.workerRecycleCount += 1;
 }
 
-async function unloadModel(): Promise<void> {
-  if (state.loadingModel || state.synthesizing) {
+async function recycleWorkerIfNeeded(): Promise<void> {
+  if (!state.workerHasLoadedEngine) {
     return;
   }
-  await recycleWorkerIfNeeded();
-  renderModelSelection();
-  updateButtons();
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      window.clearTimeout(timer);
+      pendingUnload = null;
+      resolve();
+    };
+    const timer = window.setTimeout(done, 1500);
+    pendingUnload = { resolve: done };
+    worker.postMessage({ type: "unload" } satisfies WorkerRequest);
+  });
+  respawnWorker();
 }
 
-async function loadModel(clearCache = false): Promise<LoadStats> {
-  if (pendingLoad) {
-    throw new Error("Model load already in progress.");
+async function unloadModel(): Promise<void> {
+  if (isBusy()) {
+    return;
   }
+  if (state.warming) {
+    await cancelLoad();
+  }
+  await recycleWorkerIfNeeded();
+  renderLoadStatus();
+  render();
+}
+
+async function loadModel(clearCacheFirst = false): Promise<LoadStats> {
+  if (cancellingLoad) {
+    await cancellingLoad;
+  }
+  if (pendingLoad) {
+    if (!state.warming) {
+      throw new Error("Model load already in progress.");
+    }
+    if (!clearCacheFirst && pendingLoad.key === configKey()) {
+      state.warming = false;
+      render();
+      return pendingLoad.promise;
+    }
+    await cancelLoad();
+  }
+  return startLoad(clearCacheFirst);
+}
+
+function startLoad(clearCacheFirst: boolean): Promise<LoadStats> {
   setError(null);
   state.loadingModel = true;
-  updateButtons();
-  const t = STRINGS[state.uiLang];
-  refs.loadStatusText.textContent = t.loadStatusInit;
-  refs.loadProgressBar.style.width = "2%";
-  refs.loadProgressTrack.setAttribute("aria-valuenow", "2");
+  state.loadProgress = null;
+  refs.loadStatusText.textContent = t("loadStatusInit");
+  setLoadBar(2);
 
-  // Free device buffers and terminate the old WASM linear memory before switching/reloading.
-  await recycleWorkerIfNeeded();
+  const model = state.selectedModel;
+  const variant = chosenVariant(model);
+  const request: WorkerRequest = {
+    type: "load_bundle",
+    modelId: model,
+    codecSubPath: variant?.codecSubPath ?? SUBPATHS[model].codec,
+    lmSubPath: variant?.lmSubPath ?? SUBPATHS[model].lm,
+    wasmUrl: new URL(wasmUrl, window.location.href).href,
+    modelBaseUrls: resolveSelectedEndpointUrls(),
+    fetchTimeoutMs,
+    backend: (refs.backendSelect.value || "auto") as BackendOption,
+    storage: (refs.storageSelect.value || "auto") as StorageOption,
+    clearCache: clearCacheFirst,
+  };
+  let resolve!: (s: LoadStats) => void;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<LoadStats>((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  const mine: PendingLoad = { key: configKey(), promise, resolve, reject };
+  pendingLoad = mine;
+  render();
+  // Free device buffers and the old WASM memory before loading into a fresh worker.
+  void recycleWorkerIfNeeded().then(() => {
+    if (pendingLoad === mine && !cancellingLoad) {
+      worker.postMessage(request);
+    }
+  });
+  return promise;
+}
 
-  const resolvedWasmUrl = new URL(wasmUrl, window.location.href).href;
-  const modelBaseUrls = resolveSelectedEndpointUrls();
-  const chosenMeta = resolveSelectedVariantMeta();
-  const backend = (refs.backendSelect.value || "auto") as BackendOption;
-  const storage = (refs.storageSelect.value || "auto") as StorageOption;
-  const targetModelId = state.selectedModel;
+/**
+ * Stops the in-flight fetch, then replaces the worker so nothing half-loaded stays in memory.
+ * Shards that were already verified are kept, so the next load continues from there.
+ */
+function cancelLoad(): Promise<void> {
+  if (!pendingLoad || cancellingLoad) {
+    return cancellingLoad ?? Promise.resolve();
+  }
+  const cancelled = pendingLoad;
+  cancellingLoad = (async () => {
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, 800);
+      onLoadCancelled = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      worker.postMessage({ type: "cancel_load" } satisfies WorkerRequest);
+    });
+    onLoadCancelled = null;
+    respawnWorker();
+    pendingLoad = null;
+    state.loadingModel = false;
+    state.warming = false;
+    state.loadProgress = null;
+    setLoadBar(0);
+    refs.loadStatusText.textContent = t("loadCancelled");
+    cancelled.reject(new LoadCancelledError());
+    cancellingLoad = null;
+    render();
+    probeCache();
+  })();
+  return cancellingLoad;
+}
 
-  return new Promise<LoadStats>((resolve, reject) => {
-    pendingLoad = { resolve, reject };
-    const msg: WorkerRequest = {
-      type: "load_bundle",
-      modelId: targetModelId,
-      codecSubPath:
-        chosenMeta?.codecSubPath ??
-        (targetModelId === "gpt-sovits-v2proplus" ? "" : "codec/"),
-      lmSubPath:
-        chosenMeta?.lmSubPath ??
-        (targetModelId === "qwen3-tts-0.6b"
-          ? "qwen3-tts-0.6b/lm/"
-          : targetModelId === "gpt-sovits-v2proplus"
-            ? "gpt-sovits-v2proplus/"
-            : "lm/"),
-      wasmUrl: resolvedWasmUrl,
-      modelBaseUrls,
-      fetchTimeoutMs,
-      backend,
-      storage,
-      clearCache,
-    };
-    worker.postMessage(msg);
+/** Return visits: open saved files while the user is still writing. */
+function maybeWarmUp(): void {
+  if (
+    isAutomated ||
+    state.step !== 2 ||
+    isBusy() ||
+    state.loadingModel ||
+    cancellingLoad ||
+    pendingClear ||
+    !state.cacheReport ||
+    missingBytes(state.selectedModel, state.cacheReport) > 0 ||
+    // Qwen3 needs gigabytes; never start it on a phone without being asked.
+    (state.selectedModel === QWEN && onPhone()) ||
+    !needsLoad() ||
+    state.warmFailedKey === configKey()
+  ) {
+    return;
+  }
+  const key = configKey();
+  state.warming = true;
+  void startLoad(false).catch((err) => {
+    if (!(err instanceof LoadCancelledError)) {
+      // The real run will retry and explain the problem if it is still there.
+      state.warmFailedKey = key;
+    }
   });
 }
 
@@ -1216,40 +1958,41 @@ function clearCache(): Promise<void> {
     return Promise.resolve();
   }
   setError(null);
-  const storage = (refs.storageSelect.value || "auto") as StorageOption;
   return new Promise<void>((resolve, reject) => {
     pendingClear = { resolve, reject };
-    worker.postMessage({ type: "clear_cache", storage } satisfies WorkerRequest);
+    worker.postMessage({
+      type: "clear_cache",
+      storage: (refs.storageSelect.value || "auto") as StorageOption,
+    } satisfies WorkerRequest);
+    render();
   });
 }
+
+/* ---------- synthesis ---------- */
 
 function buildSynthOptions(): SynthOptions {
   const target = refs.targetTextInput.value.trim();
   const selectedLang = refs.targetLangSelect.value as TargetLangOption;
   const hasHangul = /[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/.test(target);
   const lang =
-    selectedLang && selectedLang !== "auto"
-      ? selectedLang
-      : hasHangul
-        ? "Korean"
-        : "English";
-  const isQwen = state.selectedModel === "qwen3-tts-0.6b";
-  const isGsv = state.selectedModel === "gpt-sovits-v2proplus";
-  const defaultTopK = isQwen ? 50 : isGsv ? 15 : 10;
+    selectedLang && selectedLang !== "auto" ? selectedLang : hasHangul ? "Korean" : "English";
+  const isQwen = state.selectedModel === QWEN;
+  const isGsv = state.selectedModel === GSV;
+  const defaults = DEFAULTS[state.selectedModel];
   const options: SynthOptions = {
     mode: isQwen ? state.selectedMode : undefined,
     lang,
     refLang: isGsv ? "auto" : undefined,
     greedy: refs.greedyCheckbox.checked,
-    temperature: Number(refs.tempInput.value || (isGsv ? 1.0 : 0.9)),
-    topK: Math.max(1, Math.round(Number(refs.topkInput.value || defaultTopK))),
+    temperature: Number(refs.tempInput.value || defaults.temp),
+    topK: Math.max(1, Math.round(Number(refs.topkInput.value || defaults.topK))),
     topP: 1.0,
     repetitionPenalty: isGsv ? 1.35 : 1.05,
     noiseScale: isGsv ? 0.5 : undefined,
     speed: isGsv ? 1.0 : undefined,
     seed: Math.max(0, Math.round(Number(refs.seedInput.value || 42))),
     minFrames: isQwen ? 2 : 6,
-    maxFrames: Math.max(12, Math.round(Number(refs.maxFramesInput.value || (isGsv ? 300 : 400)))),
+    maxFrames: Math.max(12, Math.round(Number(refs.maxFramesInput.value || defaults.maxFrames))),
     trimRefSilence: false,
   };
   if (
@@ -1262,7 +2005,8 @@ function buildSynthOptions(): SynthOptions {
   return options;
 }
 
-function synthesize(): Promise<SynthTelemetry | null> {
+/** Runs the engine once. Throws if the model, the voice, or the text is missing. */
+function runEngine(): Promise<SynthTelemetry | null> {
   if (!state.modelLoaded || !state.refDecoded) {
     return Promise.reject(new Error("Load model and reference audio first."));
   }
@@ -1271,13 +2015,11 @@ function synthesize(): Promise<SynthTelemetry | null> {
   }
   const refText = refs.refTextInput.value.trim();
   const targetText = refs.targetTextInput.value.trim();
-  const refRequired =
-    state.selectedModel !== "qwen3-tts-0.6b" || state.selectedMode === "icl";
-  if ((refRequired && !refText) || !targetText) {
+  if ((!transcriptOptional() && !refText) || !targetText) {
     const err = new Error(
-      refRequired
-        ? "Both reference transcript and target text are required."
-        : "Target text is required."
+      transcriptOptional()
+        ? "Target text is required."
+        : "Both reference transcript and target text are required."
     );
     setError(err.message);
     return Promise.reject(err);
@@ -1285,68 +2027,178 @@ function synthesize(): Promise<SynthTelemetry | null> {
   setError(null);
   state.synthesizing = true;
   state.synthStages = [];
-  resetStageStepper();
-  updateButtons();
+  state.outText = targetText;
+  if (state.job) {
+    const speechSec = estimateSpeechSec(targetText);
+    state.job.phase = "synth";
+    state.job.synthStartedAt = performance.now();
+    state.job.expectedSec =
+      estimateRunSec(timingStore, state.selectedModel, backendForEstimate(), speechSec) ??
+      FALLBACK_RTF[state.selectedModel] * speechSec;
+  }
+  renderStageStepper(null);
+  render();
 
+  const { refDecoded: dec, refTrimStartSec: from, refTrimEndSec: to } = state;
+  const heard24k = sliceTrimmedSamples(dec.samples24k, from, to);
   const refWavBytes =
-    state.selectedModel === "gpt-sovits-v2proplus"
+    state.selectedModel === GSV
       ? encodeMonoWavPcm16(
-          sliceTrimmedSamplesAtRate(
-            state.refDecoded.monoNative,
-            state.refDecoded.sourceSampleRate,
-            state.refTrimStartSec,
-            state.refTrimEndSec
-          ),
-          state.refDecoded.sourceSampleRate
+          sliceTrimmedSamplesAtRate(dec.monoNative, dec.sourceSampleRate, from, to),
+          dec.sourceSampleRate
         )
-      : encodeMonoWavPcm16(
-          sliceTrimmedSamples(
-            state.refDecoded.samples24k,
-            state.refTrimStartSec,
-            state.refTrimEndSec
-          ),
-          TARGET_SAMPLE_RATE
-        );
-  const options = buildSynthOptions();
+      : encodeMonoWavPcm16(heard24k, TARGET_SAMPLE_RATE);
+
+  // Keep this run's own reference for the before/after comparison.
+  const refCopyUrl = wavBlobUrl(encodeMonoWavPcm16(heard24k, TARGET_SAMPLE_RATE));
+  const refCopyPeaks = computePeaks(heard24k);
 
   return new Promise<SynthTelemetry | null>((resolve, reject) => {
-    pendingSynth = { resolve, reject };
-    const req: WorkerRequest = {
-      type: "synthesize",
-      refWavBytes,
-      refText,
-      targetText,
-      options,
+    pendingSynth = {
+      resolve: (telemetry) => {
+        if (telemetry) {
+          if (state.outRefBlobUrl) {
+            URL.revokeObjectURL(state.outRefBlobUrl);
+          }
+          state.outRefBlobUrl = refCopyUrl;
+          state.outRefPeaks = refCopyPeaks;
+          compareAudio.src = refCopyUrl;
+        } else {
+          URL.revokeObjectURL(refCopyUrl);
+        }
+        resolve(telemetry);
+      },
+      reject: (err) => {
+        URL.revokeObjectURL(refCopyUrl);
+        reject(err);
+      },
     };
-    worker.postMessage(req, [refWavBytes.buffer]);
+    worker.postMessage(
+      {
+        type: "synthesize",
+        refWavBytes,
+        refText,
+        targetText,
+        options: buildSynthOptions(),
+      } satisfies WorkerRequest,
+      [refWavBytes.buffer]
+    );
   });
 }
 
+/** Shows step 3 while `work` runs and turns its outcome into the done, failed, or text view. */
+async function runJob(
+  work: () => Promise<SynthTelemetry | null>
+): Promise<SynthTelemetry | null> {
+  const needMb = missingMb(state.selectedModel, state.cacheReport);
+  const job: Job = {
+    phase: "load",
+    savedFiles: needMb === 0,
+    needMb,
+    synthStartedAt: 0,
+    expectedSec: 1,
+    cancelled: false,
+  };
+  state.job = job;
+  state.failure = null;
+  state.outText = refs.targetTextInput.value.trim();
+  goStep(3);
+  jobTicker = window.setInterval(() => {
+    if (state.step === 3 && state.job && !state.job.cancelled) {
+      renderWork();
+      renderBottomBar();
+    }
+  }, 200);
+  try {
+    const telemetry = await work();
+    state.job = null;
+    if (telemetry) {
+      state.compare = "out";
+      refs.outWave.classList.remove("land");
+      void refs.outWave.offsetWidth;
+      refs.outWave.classList.add("land");
+      refs.liveStatus.textContent = t("outputSectionTitle");
+      render();
+      if (state.step === 3) {
+        focusStepHeading();
+      }
+    } else if (!job.cancelled) {
+      goStep(2);
+    }
+    return telemetry;
+  } catch (err) {
+    state.job = null;
+    if (err instanceof LoadCancelledError) {
+      return null;
+    }
+    setError(errorText(err));
+    state.failure = classifyError(err, "run");
+    render();
+    focusStepHeading();
+    throw err;
+  } finally {
+    window.clearInterval(jobTicker);
+    state.job = null;
+    render();
+  }
+}
+
+/** `synthesize()` on the inspection hook: the model and the voice must already be loaded. */
+function synthesize(): Promise<SynthTelemetry | null> {
+  if (state.job || !state.modelLoaded || !state.refDecoded || pendingSynth) {
+    return runEngine();
+  }
+  return runJob(runEngine);
+}
+
+/** The main button: brings whatever is missing, then makes the voice and plays it. */
+async function makeVoice(): Promise<void> {
+  if (isBusy() || !voiceReady() || refs.targetTextInput.value.trim() === "") {
+    return;
+  }
+  if (needsHeavyWarning()) {
+    refs.heavyWarning.scrollIntoView({ block: "nearest" });
+    refs.heavyWarningTitle.focus({ preventScroll: true });
+    return;
+  }
+  try {
+    const telemetry = await runJob(async () => {
+      await ensureReference();
+      if (needsLoad()) {
+        await loadModel(false);
+      }
+      return runEngine();
+    });
+    if (telemetry && state.step === 3 && !state.drawerOpen) {
+      player.play(refs.outAudio, "out");
+    }
+  } catch {
+    // Already shown on step 3, with the raw message in the telemetry tab.
+  }
+}
+
 async function trySampleVoice(sampleLang?: UiLang): Promise<SynthTelemetry | null> {
-  if (state.loadingModel || state.synthesizing || state.runningSampleDemo) {
+  if (isBusy() || state.runningSampleDemo) {
     return null;
   }
   const lang = sampleLang ?? state.quickSampleLang;
-  state.quickSampleLang = lang;
-  renderQuickSampleToggle();
+  setSource("sample");
+  selectSample(lang);
+  refs.targetTextInput.value = BUILTIN_SAMPLES[lang].targetText;
   state.runningSampleDemo = true;
   setError(null);
-  updateButtons();
   try {
-    const sample = BUILTIN_SAMPLES[lang];
-    refs.refPresetSelect.value = sample.presetId;
-    refs.targetTextInput.value = sample.targetText;
-    await loadSampleRefUrl(sample.url, sample.refText, true);
-    if (!state.modelLoaded || state.loadedModel !== state.selectedModel) {
-      await loadModel(false);
-    }
-    return await synthesize();
-  } catch (err) {
-    setError(err instanceof Error ? err.message : String(err));
-    throw err;
+    return await runJob(async () => {
+      const sample = BUILTIN_SAMPLES[lang];
+      await loadSampleRefUrl(sample.url, sample.refText, true);
+      if (!state.modelLoaded || state.loadedModel !== state.selectedModel) {
+        await loadModel(false);
+      }
+      return runEngine();
+    });
   } finally {
     state.runningSampleDemo = false;
-    updateButtons();
+    render();
   }
 }
 
@@ -1357,6 +2209,43 @@ function cancelSynthesis(): void {
   state.cancelCount += 1;
   refs.cancelBtn.disabled = true;
   worker.postMessage({ type: "cancel" } satisfies WorkerRequest);
+  // The engine only looks for a cancel between frames. If it is deep in one long pass, replace it.
+  window.clearTimeout(hardCancelTimer);
+  hardCancelTimer = window.setTimeout(() => {
+    if (state.synthesizing) {
+      const frames = state.synthStages[state.synthStages.length - 1]?.framesGenerated ?? 0;
+      respawnWorker();
+      finishCancelledSynth(frames);
+      probeCache();
+    }
+  }, 4000);
+}
+
+function finishCancelledSynth(frames: number): void {
+  window.clearTimeout(hardCancelTimer);
+  state.synthesizing = false;
+  state.lastCancelFrames = frames;
+  renderStageStepper(null);
+  refs.synthStatusText.textContent = `${t("synthCancelled")} (${frames}f)`;
+  const pending = pendingSynth;
+  pendingSynth = null;
+  pending?.resolve(null);
+  render();
+}
+
+/** The Cancel button works in every phase and goes straight back to the sentence. */
+function cancelJob(): void {
+  if (!state.job) {
+    cancelSynthesis();
+    return;
+  }
+  state.job.cancelled = true;
+  if (state.synthesizing) {
+    cancelSynthesis();
+  } else {
+    void cancelLoad();
+  }
+  goStep(2);
 }
 
 function triggerDownload(): boolean {
@@ -1366,8 +2255,7 @@ function triggerDownload(): boolean {
   const srKhz = Math.round((state.lastTelemetry?.sampleRate || TARGET_SAMPLE_RATE) / 1000);
   const modelTag = state.lastTelemetry?.model || state.loadedModel || state.selectedModel;
   const filename = `voice-clone-${modelTag}-${srKhz}khz-${state.loadStats?.backend ?? "out"}-${Date.now()}.wav`;
-  const blob = new Blob([state.lastWavBytes.slice()], { type: "audio/wav" });
-  const url = URL.createObjectURL(blob);
+  const url = wavBlobUrl(state.lastWavBytes);
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
@@ -1379,427 +2267,599 @@ function triggerDownload(): boolean {
   return true;
 }
 
+/* ---------- worker messages ---------- */
+
+function failPendingWork(message: string): void {
+  const load = pendingLoad;
+  const synth = pendingSynth;
+  pendingLoad = null;
+  pendingSynth = null;
+  window.clearTimeout(hardCancelTimer);
+  state.loadingModel = false;
+  state.warming = false;
+  state.synthesizing = false;
+  load?.reject(new Error(message));
+  synth?.reject(new Error(message));
+  pendingClear?.reject(new Error(message));
+  pendingClear = null;
+}
+
 function attachWorkerHandlers(targetWorker: Worker): void {
+  targetWorker.onerror = (event) => {
+    event.preventDefault();
+    if (targetWorker !== worker) {
+      return;
+    }
+    const message = event.message || "Worker crashed";
+    setError(message);
+    respawnWorker();
+    failPendingWork(message);
+    render();
+  };
   targetWorker.onmessage = (event: MessageEvent<WorkerResponse>) => {
     const msg = event.data;
-    if (!msg) {
+    if (!msg || targetWorker !== worker) {
       return;
     }
+    switch (msg.type) {
+      case "unloaded":
+        pendingUnload?.resolve();
+        return;
 
-    if (msg.type === "unloaded") {
-      pendingUnload?.resolve();
-      pendingUnload = null;
-      return;
-    }
+      case "cache_report":
+        if (msg.requestId === cacheProbeId) {
+          state.cacheReport = msg.report;
+          render();
+          maybeWarmUp();
+        }
+        return;
 
-    if (msg.type === "load_progress") {
-      const p: LoadProgressEvent = msg.progress;
-      const pct =
-        p.totalBytes > 0
-          ? Math.min(100, Math.round(((p.downloadedBytes + p.cachedBytes) / p.totalBytes) * 100))
-          : p.overallTotalShards > 0
-            ? Math.round((p.overallShardsLoaded / p.overallTotalShards) * 100)
-            : 5;
-      refs.loadProgressBar.style.width = `${Math.max(4, pct)}%`;
-      refs.loadProgressTrack.setAttribute("aria-valuenow", String(pct));
-      refs.loadProgressDetail.textContent = `${p.overallShardsLoaded} / ${p.overallTotalShards} shards · ${fmtBytesMiB(
-        p.downloadedBytes + p.cachedBytes
-      )} / ${fmtBytesMiB(p.totalBytes)}${
-        p.downloadedBytes > 0 ? ` (${fmtBytesMiB(p.downloadedBytes)} net)` : ""
-      }`;
-      if (p.stage === "init") {
-        refs.loadStatusText.textContent = STRINGS[state.uiLang].loadStatusInit;
-      } else {
-        const src = p.source || (p.fromCache ? "Browser Cache" : "Primary (R2)");
-        const fo = p.failoverCount && p.failoverCount > 0 ? ` · ${p.failoverCount} failovers` : "";
-        refs.loadStatusText.textContent = `Loading ${p.stage} shard ${p.shardsLoaded ?? p.overallShardsLoaded}/${p.totalShards ?? p.overallTotalShards} (${src}${fo})…`;
+      case "load_cancelled":
+        onLoadCancelled?.();
+        return;
+
+      case "load_progress": {
+        const p = msg.progress;
+        state.loadProgress = p;
+        const got = p.downloadedBytes + p.cachedBytes + (p.inflightBytes ?? 0);
+        const pct = p.totalBytes > 0 ? Math.min(100, Math.round((got / p.totalBytes) * 100)) : 2;
+        setLoadBar(Math.max(2, pct));
+        refs.loadProgressDetail.textContent = `${p.overallShardsLoaded} / ${p.overallTotalShards} shards · ${fmtBytesMiB(got)} / ${fmtBytesMiB(p.totalBytes)}${
+          p.downloadedBytes > 0 ? ` (${fmtBytesMiB(p.downloadedBytes)} net)` : ""
+        }`;
+        refs.loadStatusText.textContent =
+          p.stage === "init"
+            ? t("loadStatusInit")
+            : `${p.stage} ${p.shardsLoaded ?? p.overallShardsLoaded}/${p.totalShards ?? p.overallTotalShards} (${p.source || (p.fromCache ? "Browser Cache" : "Primary (R2)")}${p.failoverCount ? ` · ${p.failoverCount} failovers` : ""})…`;
+        return;
       }
-      return;
-    }
 
-    if (msg.type === "bundle_loaded") {
-      state.loadingModel = false;
-      state.modelLoaded = true;
-      state.workerHasLoadedEngine = true;
-      state.loadedModel = msg.loadStats.modelId;
-      state.loadStats = msg.loadStats;
-      state.manifestSummary = msg.manifestSummary;
-      refs.loadProgressBar.style.width = "100%";
-      refs.loadProgressTrack.setAttribute("aria-valuenow", "100");
-      const activeSrc = msg.loadStats.activeSource || msg.loadStats.shardSource;
-      refs.loadProgressDetail.textContent = `${msg.loadStats.totalShards} / ${msg.loadStats.totalShards} shards · ${fmtBytesMiB(
-        msg.manifestSummary.totalBytes
-      )} (${msg.loadStats.cacheMisses === 0 ? "0 net" : `${msg.loadStats.cacheMisses} net`} · ${activeSrc})`;
-      refs.loadStatusText.textContent = `${STRINGS[state.uiLang].loadStatusDone} (${msg.loadStats.modelId}, ${msg.loadStats.backend}, ${activeSrc}, ${fmtMs(
-        msg.loadStats.loadMs
-      )})`;
-      renderModelSelection();
-      renderBackendBadge();
-      renderCacheBadges();
-      renderLoadTelemetry(msg.loadStats);
-      updateButtons();
-      if (state.refDecoded) {
-        refs.synthStatusText.textContent = STRINGS[state.uiLang].loadStatusDone;
-      }
-      pendingLoad?.resolve(msg.loadStats);
-      pendingLoad = null;
-      return;
-    }
-
-    if (msg.type === "cache_cleared") {
-      state.loadStats = null;
-      state.modelLoaded = false;
-      state.loadedModel = null;
-      state.manifestSummary = null;
-      refs.loadProgressBar.style.width = "0%";
-      refs.loadProgressTrack.setAttribute("aria-valuenow", "0");
-      refs.loadProgressDetail.textContent = "0 / 0 shards · 0.0 / 0.0 MiB";
-      refs.loadStatusText.textContent = STRINGS[state.uiLang].cacheCleared;
-      refs.tSource.textContent = "—";
-      refs.tBreakdown.textContent = "—";
-      refs.tFailovers.textContent = "—";
-      renderModelSelection();
-      renderBackendBadge();
-      renderCacheBadges();
-      updateButtons();
-      pendingClear?.resolve();
-      pendingClear = null;
-      return;
-    }
-
-    if (msg.type === "synth_progress") {
-      state.synthStages.push(msg.progress);
-      applyStageProgress(msg.progress);
-      return;
-    }
-
-    if (msg.type === "synth_done") {
-      state.synthesizing = false;
-      state.lastWavBytes = msg.wavBytes;
-      state.lastTelemetry = msg.telemetry;
-      state.outSamples = decodeOutputWavSamples(msg.wavBytes);
-
-      if (state.outBlobUrl) {
-        URL.revokeObjectURL(state.outBlobUrl);
-      }
-      state.outBlobUrl = URL.createObjectURL(
-        new Blob([msg.wavBytes.slice()], { type: "audio/wav" })
-      );
-      refs.outAudio.src = state.outBlobUrl;
-      const srKhz = Math.round((msg.telemetry.sampleRate || TARGET_SAMPLE_RATE) / 1000);
-      refs.outDurationLabel.textContent = `${msg.telemetry.audioDurationSec.toFixed(2)} s · ${srKhz} kHz`;
-      drawOutputWaveform(refs.outWaveformCanvas, state.outSamples);
-      renderTelemetry(msg.telemetry);
-
-      refs.stageEncoding.className = "stage-step done";
-      refs.stageSv.className =
-        msg.telemetry.model === "gpt-sovits-v2proplus" ? "stage-step done" : "stage-step hidden";
-      refs.stageGenerating.className = "stage-step done";
-      refs.stageDecoding.className = "stage-step done";
-      const modeTag = msg.telemetry.mode ? ` · ${msg.telemetry.mode}` : "";
-      refs.synthStatusText.textContent = `${STRINGS[state.uiLang].synthDone} (${msg.telemetry.model}${modeTag}, ${msg.telemetry.framesGenerated}f, ${fmtMs(
-        msg.telemetry.totalInferMs
-      )}, RTF ${msg.telemetry.rtf.toFixed(2)}×)`;
-      updateButtons();
-      pendingSynth?.resolve(msg.telemetry);
-      pendingSynth = null;
-      return;
-    }
-
-    if (msg.type === "synth_cancelled") {
-      state.synthesizing = false;
-      state.lastCancelFrames = msg.framesGenerated;
-      resetStageStepper();
-      refs.synthStatusText.textContent = `${STRINGS[state.uiLang].synthCancelled} (${msg.framesGenerated}f)`;
-      updateButtons();
-      pendingSynth?.resolve(null);
-      pendingSynth = null;
-      return;
-    }
-
-    if (msg.type === "error") {
-      setError(msg.message);
-      if (msg.scope === "load") {
-        state.loadingModel = false;
-        updateButtons();
-        pendingLoad?.reject(new Error(msg.message));
+      case "bundle_loaded": {
+        if (cancellingLoad) {
+          // Finished just as the user cancelled; the worker is about to be replaced.
+          onLoadCancelled?.();
+          return;
+        }
+        const load = pendingLoad;
         pendingLoad = null;
-      } else if (msg.scope === "cache") {
-        pendingClear?.reject(new Error(msg.message));
-        pendingClear = null;
-      } else {
-        state.synthesizing = false;
-        resetStageStepper();
-        updateButtons();
-        pendingSynth?.reject(new Error(msg.message));
-        pendingSynth = null;
+        state.loadingModel = false;
+        state.warming = false;
+        state.modelLoaded = msg.loadStats.modelId === state.selectedModel;
+        state.engineSuspect = false;
+        state.workerHasLoadedEngine = true;
+        state.loadedModel = msg.loadStats.modelId;
+        state.loadedKey = load?.key ?? null;
+        state.loadStats = msg.loadStats;
+        state.manifestSummary = msg.manifestSummary;
+        setLoadBar(100);
+        refs.loadProgressDetail.textContent = `${msg.loadStats.totalShards} / ${msg.loadStats.totalShards} shards · ${fmtBytesMiB(msg.manifestSummary.totalBytes)} (${msg.loadStats.cacheMisses} net)`;
+        renderLoadStatus();
+        renderBackendBadge();
+        renderCacheBadges();
+        renderLoadTelemetry(msg.loadStats);
+        render();
+        load?.resolve(msg.loadStats);
+        probeCache();
+        return;
       }
+
+      case "cache_cleared":
+        state.loadStats = null;
+        state.modelLoaded = false;
+        state.loadedModel = null;
+        state.loadedKey = null;
+        state.manifestSummary = null;
+        state.cacheReport = null;
+        setLoadBar(0);
+        refs.loadProgressDetail.textContent = "0 / 0 shards · 0.0 / 0.0 MiB";
+        refs.loadStatusText.textContent = t("cacheCleared");
+        refs.clearCacheNote.textContent = t("cacheCleared");
+        for (const cell of [refs.tSource, refs.tBreakdown, refs.tFailovers]) {
+          cell.textContent = "—";
+        }
+        pendingClear?.resolve();
+        pendingClear = null;
+        renderBackendBadge();
+        renderCacheBadges();
+        render();
+        probeCache();
+        return;
+
+      case "synth_progress":
+        state.synthStages.push(msg.progress);
+        applyStageProgress(msg.progress);
+        return;
+
+      case "synth_done": {
+        window.clearTimeout(hardCancelTimer);
+        const m = msg.telemetry;
+        const synth = pendingSynth;
+        pendingSynth = null;
+        state.synthesizing = false;
+        state.failure = null;
+        state.lastWavBytes = msg.wavBytes;
+        state.lastTelemetry = m;
+        state.outPeaks = computePeaks(decodeOutputWavSamples(msg.wavBytes));
+        if (state.outBlobUrl) {
+          URL.revokeObjectURL(state.outBlobUrl);
+        }
+        state.outBlobUrl = wavBlobUrl(msg.wavBytes);
+        refs.outAudio.src = state.outBlobUrl;
+        recordTiming(timingStore, m.model as ModelId, m.backend, m.rtf);
+        renderTelemetry(m);
+        renderStageStepper(4);
+        renderSynthStatus();
+        synth?.resolve(m);
+        render();
+        return;
+      }
+
+      case "synth_cancelled":
+        finishCancelledSynth(msg.framesGenerated);
+        return;
+
+      case "error":
+        setError(msg.message);
+        if (msg.scope === "load") {
+          if (cancellingLoad) {
+            onLoadCancelled?.();
+            return;
+          }
+          const load = pendingLoad;
+          pendingLoad = null;
+          state.loadingModel = false;
+          state.warming = false;
+          load?.reject(new Error(msg.message));
+        } else if (msg.scope === "cache") {
+          pendingClear?.reject(new Error(msg.message));
+          pendingClear = null;
+        } else {
+          window.clearTimeout(hardCancelTimer);
+          const synth = pendingSynth;
+          pendingSynth = null;
+          state.synthesizing = false;
+          // A trapped WASM instance or a lost GPU device cannot be reused.
+          state.engineSuspect = true;
+          renderStageStepper(null);
+          synth?.reject(new Error(msg.message));
+        }
+        render();
     }
   };
 }
 attachWorkerHandlers(worker);
 
+/* ---------- language and events ---------- */
+
+function applyLanguage(lang: UiLang): void {
+  const previous = state.uiLang;
+  state.uiLang = lang;
+  document.documentElement.lang = lang;
+  document.title = t("pageTitle");
+  all("[data-t]").forEach((node) => setText(node, t(node.dataset.t as StringKey)));
+  all("[data-ta]").forEach((node) => node.setAttribute("aria-label", t(node.dataset.ta as StringKey)));
+  all<HTMLTextAreaElement>("[data-tp]").forEach((node) => {
+    node.placeholder = t(node.dataset.tp as StringKey);
+  });
+  for (const [button, code] of [
+    [refs.langBtnEn, "en"],
+    [refs.langBtnKo, "ko"],
+  ] as const) {
+    button.classList.toggle("active", code === lang);
+    button.setAttribute("aria-pressed", String(code === lang));
+  }
+  // The greeting in the page's own language comes first.
+  refs.chips.prepend(lang === "ko" ? refs.sampleKoBtn : refs.sampleEnBtn);
+  refs.chips.append(lang === "ko" ? refs.sampleEnBtn : refs.sampleKoBtn);
+
+  if (previous !== lang) {
+    player.stop();
+    state.heard = false;
+    const chips = CHIP_TEXT[previous];
+    if ([TARGET_SAMPLES[previous], chips.birthday, chips.narration].includes(refs.targetTextInput.value)) {
+      refs.targetTextInput.value = TARGET_SAMPLES[lang];
+    }
+    if (state.quickSampleLang === previous && !isBusy()) {
+      selectSample(lang);
+    }
+    state.promptId = "";
+    if (state.source === "record" && !state.refDecoded && !state.recording) {
+      setTranscript(currentPrompt().text);
+    }
+  }
+  refs.speakLangSelect.replaceChildren(
+    ...Array.from(refs.targetLangSelect.options, (o) => new Option(o.textContent ?? "", o.value))
+  );
+  refs.refPresetSelect.value = currentPrompt().id;
+  refs.codecIdFooter.textContent = `sha256 ${SHARED_CODEC_12HZ_SHA256.slice(0, 8)}…`;
+  renderVariantOptions();
+  renderBackendBadge();
+  renderCacheBadges();
+  if (!state.loadingModel) {
+    renderLoadStatus();
+  }
+  if (!state.synthesizing) {
+    renderStageStepper(state.lastTelemetry ? 4 : null);
+    renderSynthStatus();
+  }
+  render();
+}
+
+function choosePrompt(id: string): void {
+  state.promptId = id;
+  refs.refPresetSelect.value = id;
+  // Only words that are about to be read may change; other clips keep their own transcript.
+  if (state.source === "record" && !state.refDecoded) {
+    setTranscript(currentPrompt().text);
+  }
+  render();
+}
+
+function togglePlay(audio: HTMLAudioElement, tag: string): void {
+  if (player.tag === tag) {
+    player.stop();
+  } else {
+    player.play(audio, tag);
+  }
+}
+
+function playClip(url: string, tag: string, onEnd?: () => void): void {
+  const resolved = new URL(url, window.location.href).href;
+  if (clipAudio.src !== resolved) {
+    clipAudio.src = resolved;
+  }
+  player.play(clipAudio, tag, onEnd);
+}
+
+function playPreview(): void {
+  if (player.tag?.startsWith("preview-")) {
+    player.stop();
+    return;
+  }
+  const lang = state.uiLang;
+  playClip(PREVIEWS[lang].refUrl, "preview-ref", () => {
+    if (state.uiLang === lang && state.step === 1) {
+      playClip(PREVIEWS[lang].cloneUrl, "preview-clone", () => {
+        state.heard = true;
+        renderPlayButtons();
+      });
+    }
+  });
+}
+
 function bindEvents(): void {
   refs.langBtnEn.addEventListener("click", () => applyLanguage("en"));
   refs.langBtnKo.addEventListener("click", () => applyLanguage("ko"));
+  all("[data-go]").forEach((node) =>
+    node.addEventListener("click", () => goStep(Number(node.dataset.go) as StepNo))
+  );
 
-  refs.quickSampleEnBtn.addEventListener("click", () => {
-    state.quickSampleLang = "en";
-    renderQuickSampleToggle();
-  });
-  refs.quickSampleKoBtn.addEventListener("click", () => {
-    state.quickSampleLang = "ko";
-    renderQuickSampleToggle();
-  });
-  refs.trySampleBtn.addEventListener("click", () => {
-    void trySampleVoice(state.quickSampleLang).catch(() => {});
-  });
-
-  refs.modelCardM5.addEventListener("click", (ev) => {
-    if ((ev.target as HTMLElement).closest("select,button")) {
-      return;
-    }
-    selectModel("m5-tts-50m");
-  });
-  refs.modelCardM5.addEventListener("keydown", (ev) => {
-    if (ev.target === refs.modelCardM5 && (ev.key === "Enter" || ev.key === " ")) {
-      ev.preventDefault();
-      selectModel("m5-tts-50m");
-    }
-  });
-  refs.modelCardQwen3.addEventListener("click", (ev) => {
-    if ((ev.target as HTMLElement).closest("select,button")) {
-      return;
-    }
-    selectModel("qwen3-tts-0.6b");
-  });
-  refs.modelCardQwen3.addEventListener("keydown", (ev) => {
-    if (ev.target === refs.modelCardQwen3 && (ev.key === "Enter" || ev.key === " ")) {
-      ev.preventDefault();
-      selectModel("qwen3-tts-0.6b");
-    }
-  });
-  refs.modelCardGsv.addEventListener("click", (ev) => {
-    if ((ev.target as HTMLElement).closest("select,button")) {
-      return;
-    }
-    selectModel("gpt-sovits-v2proplus");
-  });
-  refs.modelCardGsv.addEventListener("keydown", (ev) => {
-    if (ev.target === refs.modelCardGsv && (ev.key === "Enter" || ev.key === " ")) {
-      ev.preventDefault();
-      selectModel("gpt-sovits-v2proplus");
-    }
-  });
-  refs.qwenModeXvectorBtn.addEventListener("click", () => selectMode("xvector"));
-  refs.qwenModeIclBtn.addEventListener("click", () => selectMode("icl"));
-
-  refs.variantSelect.addEventListener("change", () => {
-    state.selectedModel = "m5-tts-50m";
-    state.selectedVariant = refs.variantSelect.value as ModelVariantId;
-    state.modelLoaded = false;
-    renderModelSelection();
-    updateButtons();
-  });
-  refs.qwenVariantSelect.addEventListener("change", () => {
-    state.selectedModel = "qwen3-tts-0.6b";
-    state.selectedVariant = refs.qwenVariantSelect.value as ModelVariantId;
-    state.modelLoaded = false;
-    renderModelSelection();
-    updateButtons();
-  });
-  refs.sovitsVariantSelect.addEventListener("change", () => {
-    state.selectedModel = "gpt-sovits-v2proplus";
-    state.selectedVariant = refs.sovitsVariantSelect.value as ModelVariantId;
-    state.modelLoaded = false;
-    renderModelSelection();
-    updateButtons();
-  });
-
-  refs.modelBaseInput.addEventListener("change", () => {
-    void refreshVariants();
-  });
-  refs.modelMirrorInput.addEventListener("change", () => {
-    void refreshVariants();
-  });
-  refs.resetEndpointsBtn.addEventListener("click", () => {
-    void resetEndpointsToDefaults();
-  });
-
-  refs.loadModelBtn.addEventListener("click", () => {
-    void loadModel(false).catch(() => {});
-  });
-
-  refs.clearCacheBtn.addEventListener("click", () => {
-    void clearCache().catch(() => {});
-  });
-
-  refs.refPresetSelect.addEventListener("change", () => {
-    const preset = REFERENCE_PRESETS.find((p) => p.id === refs.refPresetSelect.value);
-    if (preset) {
-      refs.refTextInput.value = preset.text;
-    }
-  });
-
-  refs.refFileInput.addEventListener("change", async () => {
-    const file = refs.refFileInput.files?.[0];
-    if (!file) {
-      return;
-    }
-    try {
-      setError(null);
-      await applyDecodedReferenceBuffer(await file.arrayBuffer());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  });
-
-  refs.loadSampleUrlBtn.addEventListener("click", () => {
-    const url = refs.sampleUrlInput.value.trim();
-    if (!url) {
-      return;
-    }
-    void loadSampleRefUrl(url).catch((err) => {
-      setError(err instanceof Error ? err.message : String(err));
-    });
-  });
-
-  refs.micBtn.addEventListener("click", async () => {
-    try {
-      setError(null);
-      if (micRecorder.isRecording) {
-        const recorded = await micRecorder.stop();
-        refs.micBtn.classList.remove("btn-recording");
-        refs.micBtn.textContent = STRINGS[state.uiLang].recordMicBtn;
-        refs.micTimer.classList.add("hidden");
-        if (recorded.byteLength > 0) {
-          await applyDecodedReferenceBuffer(recorded);
-        }
+  // Step 1
+  refs.previewPlayBtn.addEventListener("click", playPreview);
+  sourceButtons.forEach((b) =>
+    b.addEventListener("click", () => setSource(b.dataset.source as VoiceSource))
+  );
+  refs.quickSampleEnBtn.addEventListener("click", () => selectSample("en"));
+  refs.quickSampleKoBtn.addEventListener("click", () => selectSample("ko"));
+  for (const [button, lang] of [
+    [refs.playSampleKoBtn, "ko"],
+    [refs.playSampleEnBtn, "en"],
+  ] as const) {
+    button.addEventListener("click", () => {
+      if (player.tag === `sample-${lang}`) {
+        player.stop();
       } else {
-        refs.micTimer.textContent = "00:00.0";
-        refs.micTimer.classList.remove("hidden");
-        refs.micBtn.classList.add("btn-recording");
-        refs.micBtn.textContent = STRINGS[state.uiLang].stopMicBtn;
-        await micRecorder.start(refs.refWaveformCanvas, (sec) => {
-          refs.micTimer.textContent = fmtSec(sec);
-        });
+        playClip(PREVIEWS[lang].refUrl, `sample-${lang}`);
       }
-    } catch (err) {
-      refs.micBtn.classList.remove("btn-recording");
-      refs.micBtn.textContent = STRINGS[state.uiLang].recordMicBtn;
-      refs.micTimer.classList.add("hidden");
-      setError(err instanceof Error ? err.message : String(err));
+    });
+  }
+  refs.micBtn.addEventListener("click", () => {
+    if (state.source !== "record") {
+      setSource("record");
+    }
+    void (state.recording ? stopRecording(true) : startRecording());
+  });
+  refs.otherLineBtn.addEventListener("click", () => {
+    const prompts = promptsFor(state.uiLang);
+    const at = prompts.findIndex((p) => p.id === currentPrompt().id);
+    choosePrompt(prompts[(at + 1) % prompts.length].id);
+  });
+  refs.recordAgainBtn.addEventListener("click", () => {
+    player.stop();
+    state.refDecoded = null;
+    setTranscript(currentPrompt().text);
+    render();
+    refs.micBtn.focus({ preventScroll: true });
+  });
+  refs.chooseFileBtn.addEventListener("click", () => refs.refFileInput.click());
+  refs.refFileInput.addEventListener("change", () => {
+    const file = refs.refFileInput.files?.[0];
+    refs.refFileInput.value = "";
+    if (file) {
+      void useFile(file);
     }
   });
+  refs.fileTranscript.addEventListener("input", () => {
+    refs.refTextInput.value = refs.fileTranscript.value;
+    render();
+  });
+  refs.unknownWords.addEventListener("change", () => setWordsUnknown(refs.unknownWords.checked));
+  refs.playRefBtn.addEventListener("click", () => togglePlay(refs.refAudio, "ref"));
+  bindTrimming();
 
-  refs.autoTrimCheckbox.addEventListener("change", () => {
-    if (!state.refDecoded) {
-      return;
-    }
-    if (refs.autoTrimCheckbox.checked) {
-      state.refTrimStartSec = state.refDecoded.autoTrimStartSec;
-      state.refTrimEndSec = state.refDecoded.autoTrimEndSec;
+  // Step 2
+  refs.targetTextInput.addEventListener("input", render);
+  const chip = (button: HTMLButtonElement, text: () => string) =>
+    button.addEventListener("click", () => {
+      refs.targetTextInput.value = text();
+      render();
+    });
+  chip(refs.sampleEnBtn, () => TARGET_SAMPLES.en);
+  chip(refs.sampleKoBtn, () => TARGET_SAMPLES.ko);
+  chip(refs.chipBirthdayBtn, () => CHIP_TEXT[state.uiLang].birthday);
+  chip(refs.chipNarrationBtn, () => CHIP_TEXT[state.uiLang].narration);
+  modeButtons.forEach((b) =>
+    b.addEventListener("click", () => chooseModeFromMain(b.dataset.mode as ModelId))
+  );
+  refs.speakLangSelect.addEventListener("change", () => {
+    refs.targetLangSelect.value = refs.speakLangSelect.value;
+  });
+  refs.targetLangSelect.addEventListener("change", () => {
+    refs.speakLangSelect.value = refs.targetLangSelect.value;
+  });
+  refs.heavyWarningGoBtn.addEventListener("click", () => {
+    state.heavyAccepted = true;
+    render();
+    void makeVoice();
+  });
+  refs.heavyWarningFastBtn.addEventListener("click", () => {
+    selectModel(M5);
+    modeButtons.find((b) => b.dataset.mode === M5)?.focus({ preventScroll: true });
+  });
+
+  // Step 3 and the bottom bar
+  refs.playOutputBtn.addEventListener("click", () => {
+    if (player.tag === "out" || player.tag === "compare") {
+      player.stop();
+    } else if (state.compare === "ref") {
+      player.play(compareAudio, "compare");
     } else {
-      state.refTrimStartSec = 0;
-      state.refTrimEndSec = state.refDecoded.rawDurationSec;
+      player.play(refs.outAudio, "out");
     }
+  });
+  refs.compareRefBtn.addEventListener("click", () => {
+    state.compare = "ref";
+    render();
+    player.play(compareAudio, "compare");
+  });
+  refs.compareOutBtn.addEventListener("click", () => {
+    state.compare = "out";
+    render();
+    player.play(refs.outAudio, "out");
+  });
+  refs.downloadWavBtn.addEventListener("click", triggerDownload);
+  refs.retryBtn.addEventListener("click", () => {
+    if (needsHeavyWarning()) {
+      goStep(2);
+    } else {
+      void makeVoice();
+    }
+  });
+  refs.showLogBtn.addEventListener("click", () => setDrawer(true, "log"));
+  refs.nextBtn.addEventListener("click", () => goStep(2));
+  refs.backBtn.addEventListener("click", () => {
+    goStep(state.step === 3 && currentView() !== "done" ? 2 : 1);
+  });
+  refs.againBtn.addEventListener("click", () => goStep(2));
+  refs.synthesizeBtn.addEventListener("click", () => void makeVoice());
+  refs.cancelBtn.addEventListener("click", cancelJob);
+
+  bindDrawer();
+  bindKeyboard();
+  new ResizeObserver(() => {
+    renderTextStep();
+    renderBottomBar();
+    drawWaves();
+  }).observe(refs.app);
+}
+
+function bindTrimming(): void {
+  refs.autoTrimCheckbox.addEventListener("change", () => {
+    const dec = state.refDecoded;
+    if (!dec) {
+      return;
+    }
+    const auto = refs.autoTrimCheckbox.checked;
+    state.refTrimStartSec = auto ? dec.autoTrimStartSec : 0;
+    state.refTrimEndSec = auto ? dec.autoTrimEndSec : dec.rawDurationSec;
     updateReferencePreview();
   });
 
-  refs.trimStartRange.addEventListener("input", () => {
+  const setTrim = (handle: "start" | "end", sec: number) => {
     if (!state.refDecoded) {
       return;
     }
     refs.autoTrimCheckbox.checked = false;
-    state.refTrimStartSec = Number(refs.trimStartRange.value);
-    if (state.refTrimStartSec >= state.refTrimEndSec - 0.1) {
-      state.refTrimEndSec = Math.min(state.refDecoded.rawDurationSec, state.refTrimStartSec + 0.1);
-    }
-    updateReferencePreview();
-  });
-
-  refs.trimEndRange.addEventListener("input", () => {
-    if (!state.refDecoded) {
-      return;
-    }
-    refs.autoTrimCheckbox.checked = false;
-    state.refTrimEndSec = Number(refs.trimEndRange.value);
-    if (state.refTrimEndSec <= state.refTrimStartSec + 0.1) {
-      state.refTrimStartSec = Math.max(0, state.refTrimEndSec - 0.1);
-    }
-    updateReferencePreview();
-  });
-
-  // Pointer drag trimming on reference waveform canvas.
-  let dragHandle: "start" | "end" | null = null;
-  const setTrimFromPointer = (clientX: number) => {
-    if (!state.refDecoded || !dragHandle) {
-      return;
-    }
-    const rect = refs.refWaveformCanvas.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    const sec = frac * state.refDecoded.rawDurationSec;
-    refs.autoTrimCheckbox.checked = false;
-    if (dragHandle === "start") {
+    if (handle === "start") {
       state.refTrimStartSec = Math.min(sec, state.refTrimEndSec - 0.1);
     } else {
       state.refTrimEndSec = Math.max(sec, state.refTrimStartSec + 0.1);
     }
     updateReferencePreview();
   };
-  refs.refWaveformCanvas.addEventListener("pointerdown", (ev) => {
+  refs.trimStartRange.addEventListener("input", () =>
+    setTrim("start", Number(refs.trimStartRange.value))
+  );
+  refs.trimEndRange.addEventListener("input", () => setTrim("end", Number(refs.trimEndRange.value)));
+
+  let dragging: "start" | "end" | null = null;
+  const canvas = refs.refWaveformCanvas;
+  const secondsAt = (clientX: number): number => {
+    const rect = canvas.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return frac * (state.refDecoded?.rawDurationSec ?? 0);
+  };
+  canvas.addEventListener("pointerdown", (ev) => {
     if (!state.refDecoded) {
       return;
     }
-    const rect = refs.refWaveformCanvas.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
-    const sec = frac * state.refDecoded.rawDurationSec;
-    dragHandle =
+    const sec = secondsAt(ev.clientX);
+    dragging =
       Math.abs(sec - state.refTrimStartSec) <= Math.abs(sec - state.refTrimEndSec)
         ? "start"
         : "end";
-    refs.refWaveformCanvas.setPointerCapture(ev.pointerId);
-    setTrimFromPointer(ev.clientX);
+    canvas.setPointerCapture(ev.pointerId);
+    setTrim(dragging, sec);
   });
-  refs.refWaveformCanvas.addEventListener("pointermove", (ev) => {
-    if (dragHandle) {
-      setTrimFromPointer(ev.clientX);
+  canvas.addEventListener("pointermove", (ev) => {
+    if (dragging) {
+      setTrim(dragging, secondsAt(ev.clientX));
     }
   });
-  refs.refWaveformCanvas.addEventListener("pointerup", () => {
-    dragHandle = null;
-  });
+  for (const type of ["pointerup", "pointercancel"] as const) {
+    canvas.addEventListener(type, () => {
+      dragging = null;
+    });
+  }
+}
 
-  refs.sampleEnBtn.addEventListener("click", () => {
-    refs.targetTextInput.value = TARGET_SAMPLES.en;
+function bindDrawer(): void {
+  refs.openAdvancedBtn.addEventListener("click", () => setDrawer(true));
+  refs.closeAdvancedBtn.addEventListener("click", () => setDrawer(false));
+  refs.shade.addEventListener("click", () => setDrawer(false));
+  tabButtons.forEach((b) =>
+    b.addEventListener("click", () => setDrawerTab(b.dataset.tab as DrawerTab))
+  );
+  refs.modelCardM5.addEventListener("click", () => chooseFromDrawer(M5));
+  refs.modelCardQwen3.addEventListener("click", () => chooseFromDrawer(QWEN));
+  refs.modelCardGsv.addEventListener("click", () => chooseFromDrawer(GSV));
+  refs.qwenModeXvectorBtn.addEventListener("click", () => selectMode("xvector"));
+  refs.qwenModeIclBtn.addEventListener("click", () => selectMode("icl"));
+  for (const [model, select] of [
+    [M5, refs.variantSelect],
+    [QWEN, refs.qwenVariantSelect],
+    [GSV, refs.sovitsVariantSelect],
+  ] as const) {
+    select.addEventListener("change", () => {
+      state.selectedModel = model;
+      state.selectedVariant = select.value as ModelVariantId;
+      state.modelLoaded = false;
+      render();
+      probeCache();
+    });
+  }
+  refs.backendSelect.addEventListener("change", render);
+  refs.storageSelect.addEventListener("change", probeCache);
+  refs.loadModelBtn.addEventListener("click", () => void loadModel(false).catch(() => {}));
+  refs.unloadModelBtn.addEventListener("click", () => void unloadModel());
+  refs.trySampleBtn.addEventListener("click", () => {
+    setDrawer(false);
+    void trySampleVoice(state.quickSampleLang).catch(() => {});
   });
-  refs.sampleKoBtn.addEventListener("click", () => {
-    refs.targetTextInput.value = TARGET_SAMPLES.ko;
-  });
-
-  refs.synthesizeBtn.addEventListener("click", () => {
-    void synthesize().catch(() => {});
-  });
-  refs.cancelBtn.addEventListener("click", cancelSynthesis);
-  refs.downloadWavBtn.addEventListener("click", triggerDownload);
-
-  window.addEventListener("resize", () => {
-    if (state.refDecoded) {
-      drawReferenceWaveform(
-        refs.refWaveformCanvas,
-        state.refDecoded.samples24k,
-        state.refTrimStartSec,
-        state.refTrimEndSec
-      );
-    } else {
-      drawEmptyWaveform(refs.refWaveformCanvas, STRINGS[state.uiLang].noAudioLoaded);
+  refs.refTextInput.addEventListener("input", () => {
+    refs.fileTranscript.value = refs.refTextInput.value;
+    if (state.wordsUnknown && refs.refTextInput.value.trim()) {
+      setWordsUnknown(false);
     }
-    if (state.outSamples.length > 0) {
-      drawOutputWaveform(refs.outWaveformCanvas, state.outSamples);
-    } else {
-      drawEmptyWaveform(refs.outWaveformCanvas, "—");
-    }
+    render();
   });
+  refs.maxFramesInput.addEventListener("input", render);
+  refs.refPresetSelect.addEventListener("change", () => choosePrompt(refs.refPresetSelect.value));
+  refs.loadSampleUrlBtn.addEventListener("click", () => {
+    const url = refs.sampleUrlInput.value.trim();
+    if (!url) {
+      return;
+    }
+    void loadSampleRefUrl(url).then(
+      () => {
+        state.voiceProblem = null;
+        setDrawer(false);
+        goStep(1);
+      },
+      (err) => {
+        setError(errorText(err));
+        setDrawerTab("log");
+      }
+    );
+  });
+  refs.modelBaseInput.addEventListener("change", () => void refreshVariants());
+  refs.modelMirrorInput.addEventListener("change", () => void refreshVariants());
+  refs.resetEndpointsBtn.addEventListener("click", () => void resetEndpointsToDefaults());
+  refs.clearCacheBtn.addEventListener("click", () => {
+    void (async () => {
+      if (state.warming) {
+        await cancelLoad();
+      }
+      await clearCache();
+    })().catch(() => {});
+  });
+}
+
+function chooseFromDrawer(model: ModelId): void {
+  if (!(state.source === "file" && state.wordsUnknown)) {
+    selectModel(model);
+  }
+}
+
+function bindKeyboard(): void {
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.drawerOpen) {
+      setDrawer(false);
+      return;
+    }
+    const target = ev.target as HTMLElement;
+    const role = target.getAttribute?.("role");
+    if (!/^Arrow/.test(ev.key) || (role !== "radio" && role !== "tab")) {
+      return;
+    }
+    const group = target.closest('[role="radiogroup"], [role="tablist"]');
+    const items = Array.from(
+      group?.querySelectorAll<HTMLButtonElement>('[role="radio"], [role="tab"]') ?? []
+    ).filter((b) => !b.disabled);
+    const step = /Right|Down/.test(ev.key) ? 1 : -1;
+    const next = items[(items.indexOf(target as HTMLButtonElement) + step + items.length) % items.length];
+    ev.preventDefault();
+    next?.click();
+    next?.focus();
+  });
+}
+
+/** Ordered-dither fade between the yellow strip and the blue page. */
+function paintHearEdge(): void {
+  const tile = document.createElement("canvas");
+  tile.width = 8;
+  tile.height = 3;
+  const g = tile.getContext("2d");
+  if (!g) {
+    return;
+  }
+  g.fillStyle = "#07168a";
+  g.fillRect(0, 0, 8, 3);
+  g.fillStyle = COLOR.yellow;
+  [[0, 1, 2, 4, 5, 6], [0, 2, 4, 6], [1, 5]].forEach((row, y) =>
+    row.forEach((x) => g.fillRect(x, y, 1, 1))
+  );
+  el("hear-edge").style.backgroundImage = `url(${tile.toDataURL()})`;
 }
 
 async function maybeRunAutomation(): Promise<void> {
@@ -1879,7 +2939,7 @@ async function maybeRunAutomation(): Promise<void> {
         refs.storageSelect.value = step.storage;
       }
       refs.tempInput.value = String(step.temperature ?? 0.9);
-      const defaultTopK = state.selectedModel === "qwen3-tts-0.6b" ? 50 : 10;
+      const defaultTopK = state.selectedModel === QWEN ? 50 : 10;
       refs.topkInput.value = String(step.topK ?? defaultTopK);
       refs.seedInput.value = String(step.seed ?? 42);
       refs.maxFramesInput.value = String(step.maxFrames ?? 400);
@@ -2066,12 +3126,12 @@ async function initApp(): Promise<void> {
     refs.greedyCheckbox.checked = true;
   }
 
-  populatePresets();
-  const initialPreset =
-    REFERENCE_PRESETS.find((p) => p.id === refs.refPresetSelect.value) ?? REFERENCE_PRESETS[0];
-  refs.refTextInput.value = params.get("sampleTranscript") || initialPreset.text;
+  refs.refPresetSelect.replaceChildren(...REFERENCE_PRESETS.map((p) => new Option(p.label, p.id)));
+  setTranscript(params.get("sampleTranscript") || BUILTIN_SAMPLES[state.quickSampleLang].refText);
   refs.targetTextInput.value = params.get("targetText") || TARGET_SAMPLES[state.uiLang];
 
+  paintHearEdge();
+  setDrawerTab("model");
   applyLanguage(state.uiLang);
   bindEvents();
   exposeInspectionHook();
@@ -2082,7 +3142,7 @@ async function initApp(): Promise<void> {
   if (sampleRefUrl && !params.get("e2eSuite") && params.get("autorun") !== "1") {
     refs.sampleUrlInput.value = sampleRefUrl;
     await loadSampleRefUrl(sampleRefUrl, params.get("sampleTranscript") || undefined).catch(
-      (err) => setError(err instanceof Error ? err.message : String(err))
+      (err) => setError(errorText(err))
     );
   }
 

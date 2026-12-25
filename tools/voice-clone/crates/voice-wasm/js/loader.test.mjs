@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   SHARED_CODEC_12HZ_SHA256,
+  autoBackendPrefersCpu,
   createShardCacheStore,
+  inspectShardCache,
   loadVoiceCloneBundle,
   normalizeModelId,
   sha256HexBytes,
@@ -703,6 +705,165 @@ test("auto backend falls back to cpu when navigator.gpu.requestAdapter hangs", a
     assert.equal(loaded.loadStats.requestedBackend, "auto");
     assert.equal(loaded.loadStats.backend, "cpu");
     assert.equal(loaded.loadStats.fallbackReason, "webgpu_adapter_timeout_40ms");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origNavDesc) {
+      Object.defineProperty(globalThis, "navigator", origNavDesc);
+    }
+  }
+});
+
+const PROBE_MODELS = [
+  { modelId: "m5-tts-50m", codecSubPath: "codec/", lmSubPath: "lm/" },
+  { modelId: "qwen3-tts-0.6b", codecSubPath: "codec/", lmSubPath: "qwen3-tts-0.6b/lm/" },
+];
+
+test("inspectShardCache reports cached shards without downloading weights", async () => {
+  const { files } = await buildFixtures();
+  const store = await createShardCacheStore("auto");
+  const origFetch = globalThis.fetch;
+  const fetchedPaths = [];
+  globalThis.fetch = async (url) => {
+    const rel = new URL(url).pathname.replace(/^\/primary\//, "");
+    fetchedPaths.push(rel);
+    const data = files.get(rel);
+    return data ? new Response(data.slice(), { status: 200 }) : new Response("nf", { status: 404 });
+  };
+  const probe = () =>
+    inspectShardCache({
+      models: PROBE_MODELS,
+      modelBaseUrl: "https://mock.local/primary/",
+      cacheStore: store,
+    });
+  try {
+    const cold = await probe();
+    assert.equal(cold.codec.cachedShards, 0);
+    assert.equal(cold.codec.totalShards, 6);
+    assert.equal(cold.models["m5-tts-50m"].cachedShards, 0);
+
+    await loadVoiceCloneBundle({
+      wasmModule: makeFakeWasm([]),
+      modelId: "m5-tts-50m",
+      modelBaseUrl: "https://mock.local/primary/",
+      backend: "cpu",
+      cacheStore: store,
+    });
+    fetchedPaths.length = 0;
+    const warm = await probe();
+    assert.equal(warm.codec.cachedShards, 6);
+    assert.equal(warm.models["m5-tts-50m"].cachedShards, 5);
+    assert.equal(warm.models["m5-tts-50m"].cachedBytes, warm.models["m5-tts-50m"].totalBytes);
+    assert.equal(warm.models["qwen3-tts-0.6b"].cachedShards, 0);
+    assert.ok(fetchedPaths.every((p) => p.endsWith("manifest.json")), fetchedPaths.join());
+
+    files.delete("qwen3-tts-0.6b/lm/manifest.json");
+    const unknown = await probe();
+    assert.equal(unknown.models["qwen3-tts-0.6b"], null);
+    assert.equal(unknown.models["m5-tts-50m"].cachedShards, 5);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("aborting a load stops the in-flight fetch, frees the engine, and keeps verified shards", async () => {
+  const { files } = await buildFixtures();
+  const store = await createShardCacheStore("auto");
+  const events = [];
+  const abort = new AbortController();
+  const origFetch = globalThis.fetch;
+  const urls = [];
+  let shardFetches = 0;
+  let inflightAborted = false;
+  globalThis.fetch = async (url, init) => {
+    urls.push(String(url));
+    const rel = new URL(url).pathname.replace(/^\/(primary|mirror)\//, "");
+    if (rel.includes("/shards/")) {
+      shardFetches += 1;
+      if (shardFetches === 3) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () => {
+            inflightAborted = true;
+            reject(new DOMException("aborted", "AbortError"));
+          });
+          setTimeout(() => abort.abort(), 5);
+        });
+      }
+    }
+    const data = files.get(rel);
+    return data ? new Response(data.slice(), { status: 200 }) : new Response("nf", { status: 404 });
+  };
+  const opts = {
+    wasmModule: makeFakeWasm(events),
+    modelId: "m5-tts-50m",
+    modelBaseUrl: "https://mock.local/primary/",
+    modelMirrorUrl: "https://mock.local/mirror/",
+    backend: "cpu",
+    cacheStore: store,
+  };
+  try {
+    await assert.rejects(loadVoiceCloneBundle({ ...opts, signal: abort.signal }), {
+      name: "AbortError",
+    });
+    assert.equal(inflightAborted, true);
+    assert.ok(urls.every((u) => !u.includes("/mirror/")), "an abort must not fail over");
+    assert.ok(events.includes("free"), "the partially loaded engine must be freed");
+
+    const resumed = await loadVoiceCloneBundle(opts);
+    assert.equal(resumed.loadStats.codecShardsCached, 2);
+    assert.equal(resumed.loadStats.codecShardsNetwork, 4);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("auto backend prefers cpu on Firefox while an explicit webgpu request is honoured", async () => {
+  const firefox = "Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0";
+  const chrome =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+  const firefoxIos =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/140.0 Mobile/15E148 Safari/605.1.15";
+  assert.equal(autoBackendPrefersCpu(firefox), true);
+  assert.equal(autoBackendPrefersCpu(chrome), false);
+  assert.equal(autoBackendPrefersCpu(firefoxIos), false);
+  assert.equal(autoBackendPrefersCpu(undefined), false);
+
+  const { files } = await buildFixtures();
+  const origFetch = globalThis.fetch;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let adapterRequests = 0;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      userAgent: firefox,
+      gpu: {
+        requestAdapter: async () => {
+          adapterRequests += 1;
+          return {};
+        },
+      },
+    },
+  });
+  globalThis.fetch = async (url) => {
+    const data = files.get(new URL(url).pathname.replace(/^\/primary\//, ""));
+    return data ? new Response(data.slice(), { status: 200 }) : new Response("nf", { status: 404 });
+  };
+  const load = async (backend) => {
+    const events = [];
+    const loaded = await loadVoiceCloneBundle({
+      wasmModule: makeFakeWasm(events),
+      modelId: "m5-tts-50m",
+      modelBaseUrl: "https://mock.local/primary/",
+      backend,
+      cacheStore: await createShardCacheStore("auto"),
+    });
+    return { created: events[0], stats: loaded.loadStats };
+  };
+  try {
+    const auto = await load("auto");
+    assert.equal(auto.created, "create:cpu");
+    assert.equal(auto.stats.fallbackReason, "firefox_webgpu_slower_than_cpu");
+    assert.equal(adapterRequests, 0);
+    assert.equal((await load("webgpu")).created, "create:webgpu");
   } finally {
     globalThis.fetch = origFetch;
     if (origNavDesc) {

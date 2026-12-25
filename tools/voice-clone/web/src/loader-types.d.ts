@@ -1,8 +1,10 @@
 import type {
+  CacheProbeModel,
   LoadStats,
   ManifestSummary,
   ModelEndpoint,
   ModelId,
+  ShardCacheReport,
   SynthOptions,
   SynthProgressEvent,
   SynthTelemetry,
@@ -35,6 +37,7 @@ export interface RawLoadProgress {
   overallShardsLoaded?: number;
   overallTotalShards?: number;
   downloadedBytes?: number;
+  inflightBytes?: number;
   cachedBytes?: number;
   totalBytes?: number;
   codecShardsCached?: number;
@@ -64,6 +67,15 @@ export function fetchJsonWithFailover<T = unknown>(
     validateJson?: (json: unknown) => string | null;
   }
 ): Promise<{ text: string; json: T; endpoint: ModelEndpoint }>;
+export function autoBackendPrefersCpu(userAgent: string | null | undefined): boolean;
+export function inspectShardCache(opts: {
+  models: CacheProbeModel[];
+  modelBaseUrls?: Array<string | Partial<ModelEndpoint>>;
+  modelBaseUrl?: string | string[];
+  modelMirrorUrl?: string;
+  fetchTimeoutMs?: number;
+  storage?: string;
+}): Promise<ShardCacheReport>;
 export function clearVoiceCloneCache(mode?: string): Promise<void>;
 export function loadVoiceCloneBundle(opts: {
   wasmModule: unknown;
@@ -78,6 +90,7 @@ export function loadVoiceCloneBundle(opts: {
   backend?: string;
   storage?: string;
   clearCache?: boolean;
+  signal?: AbortSignal | null;
   onProgress?: ((p: RawLoadProgress) => void) | null;
 }): Promise<LoadedBundleHandle>;
 export function requestEngineCancel(loaded: LoadedBundleHandle | null): void;

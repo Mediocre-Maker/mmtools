@@ -33,8 +33,9 @@ cache/
 .hf-cache/
 **/shards/
 
-# Web app dependencies, static build output, and bundled CC-BY-4.0 sample WAVs
+# Web app dependencies, static build output, and bundled CC-BY-4.0 sample clips
 web/node_modules/
 web/dist/
 !web/public/samples/
 !web/public/samples/*.wav
+!web/public/samples/*.mp3

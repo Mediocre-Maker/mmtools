@@ -1,10 +1,10 @@
 # Third-Party Notices
 
-This directory (`tools/voice-clone/`) is released under the repository's [MIT License](../../LICENSE). This document records attribution and license details for bundled sample reference audio clips, externally hosted pretrained model weights, and build dependencies.
+This directory (`tools/voice-clone/`) is released under the repository's [MIT License](../../LICENSE). This document records attribution and license details for bundled sample audio clips, the bundled heading font, externally hosted pretrained model weights, and build dependencies.
 
 ## 1. Bundled Sample Reference Audio Clips
 
-Two short, clean real-speech reference clips are bundled under `web/public/samples/` to power the one-click browser demo without requiring microphone access. Both clips are strictly permissive (`CC-BY-4.0`) and are unmodified in spoken content.
+Two short, clean real-speech reference clips, and preview clips made from them, are bundled under `web/public/samples/` to power the one-click browser demo without requiring microphone access. Both clips are strictly permissive (`CC-BY-4.0`) and are unmodified in spoken content.
 
 ### `web/public/samples/en-sample-ref.wav`
 
@@ -27,6 +27,19 @@ Two short, clean real-speech reference clips are bundled under `web/public/sampl
 - **Modifications**: Polyphase resampled from `16,000 Hz` to `24,000 Hz` mono 16-bit PCM WAV and trimmed leading/trailing silence (`0.76 s`–`5.44 s`, `20 ms` RMS window, `RMS > 0.01`, `80 ms` pad)
 - **File Details**: `4.68 s` (`112,320` samples, `24,000 Hz`, mono `PCM_16`), `224,684` bytes, RMS `-17.83 dBFS`, peak `-0.05 dBFS`, `0` clipping samples
 - **SHA-256**: `4f5cdc84a90451f22fed14be2b231482aa5168cda2d6325d5b4c9596d6df9d7f`
+
+### `web/public/samples/{ko,en}-preview-{ref,clone}.mp3`
+
+Compact clips for the "Hear it first" strip (mono, `24,000 Hz`, `64 kbps` MP3). Both derive from the two `CC-BY-4.0` references above and keep the same attribution.
+
+| File | Content | Bytes | SHA-256 |
+| --- | --- | --- | --- |
+| `ko-preview-ref.mp3` | `ko-sample-ref.wav`, gain adjusted | `38,036` | `f97e502ff8d349baca98deb503116a91ee29ead63495a4965cf729155908c080` |
+| `ko-preview-clone.mp3` | Synthetic speech: `"안녕하세요. 이 문장은 제가 직접 말한 적이 없어요."` (seed `42`) | `29,396` | `edf4ba97d7dc69f088a31e99c7b513cf8034cebd149f1f371786bb6e2be37dc6` |
+| `en-preview-ref.mp3` | `en-sample-ref.wav`, gain adjusted | `32,084` | `ab52fa65a267087cf8f8ae1058b14b4ba6a6eeed01d6046bf4d74822c88c25da` |
+| `en-preview-clone.mp3` | Synthetic speech: `"Hello. I have never actually said this sentence out loud."` (seed `7`) | `29,396` | `33d2a013d0400c4c7aacf50bbfb6aa2077c54a1b9800245c6f880518f68f1f39` |
+
+The clone clips were generated with `voice-cli` and M5-TTS-50M Q4 (`Apache-2.0`) on CPU at temperature `0.9`, top-k `10`. The original speakers never said these sentences, and the UI labels the clips as newly made.
 
 ## 2. Externally Hosted Pretrained Model Weights & Tokenizer
 
@@ -53,6 +66,7 @@ No pretrained model weights are committed to Git. Converted/quantized shards are
 
 ## 3. Software Dependencies & Bundled Data
 
+- **NeoDunggeunmo Pro `v1.020` (`web/public/fonts/NeoDunggeunmoPro-Regular.woff2`)**: **SIL Open Font License 1.1**, Copyright (c) 2022, Eunbin Jeong (Dalgona.), Reserved Font Name "NeoDunggeunmo Pro". Unmodified file from <https://github.com/neodgm/neodgm-pro/releases/tag/v1.020> (`38,144` bytes, SHA-256 `b6b28ef07a91a889587b3f2485ad77d3cd116456f8bfbc50a271cbe90b39535d`). The full license text ships with the web bundle in `licenses.html`.
 - **Rust workspace (`Cargo.lock`)**: Strictly permissive dependencies (MIT / Apache-2.0 / BSD / ISC / Unicode / MPL-2.0 dual-licensed where applicable); `0` GPL/LGPL/AGPL-only crates.
 - **Bundled CMUdict lexicon (`crates/voice-ko-g2p/src/cmudict_lexicon.txt`)**: Compact lossless inflection-pruned subset of Carnegie Mellon University Pronouncing Dictionary (`cmudict-0.7b`, **BSD-2-Clause**, Copyright (C) 1993-2015 Carnegie Mellon University; full notice preserved in file header).
 - **Web frontend (`web/package-lock.json`)**: Strictly permissive dependencies (`typescript` Apache-2.0, `vite` and transitive packages MIT / ISC / BSD-3-Clause); `0` GPL/LGPL/AGPL-only packages.

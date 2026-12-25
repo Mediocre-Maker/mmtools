@@ -276,7 +276,19 @@ function makeTimeoutError(timeoutMs, url) {
   return err;
 }
 
-async function readResponseBytesWithTimeout(resp, timeoutMs, url, controller) {
+function makeAbortError() {
+  const err = new Error("Model load cancelled");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal) {
+  if (signal && signal.aborted) {
+    throw makeAbortError();
+  }
+}
+
+async function readResponseBytesWithTimeout(resp, timeoutMs, url, controller, onBytes = null) {
   const reader = resp.body && typeof resp.body.getReader === "function" ? resp.body.getReader() : null;
   if (!reader) {
     let timer = null;
@@ -329,6 +341,9 @@ async function readResponseBytesWithTimeout(resp, timeoutMs, url, controller) {
     if (res.value && res.value.byteLength > 0) {
       chunks.push(res.value);
       total += res.value.byteLength;
+      if (onBytes) {
+        onBytes(total);
+      }
     }
   }
 
@@ -341,27 +356,42 @@ async function readResponseBytesWithTimeout(resp, timeoutMs, url, controller) {
   return merged;
 }
 
-async function fetchUrlBytesWithTimeout(url, timeoutMs) {
+async function fetchUrlBytesWithTimeout(url, timeoutMs, { signal = null, onBytes = null } = {}) {
+  throwIfAborted(signal);
   const controller = new AbortController();
-  let timer = setTimeout(() => controller.abort(), timeoutMs);
-  let resp;
+  const forwardAbort = () => controller.abort();
+  if (signal) {
+    signal.addEventListener("abort", forwardAbort, { once: true });
+  }
   try {
-    resp = await fetch(url, { cache: "no-store", signal: controller.signal });
-  } catch (err) {
-    clearTimeout(timer);
-    if (err && err.name === "AbortError") {
-      throw makeTimeoutError(timeoutMs, url);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let resp;
+    try {
+      resp = await fetch(url, { cache: "no-store", signal: controller.signal });
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw makeTimeoutError(timeoutMs, url);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
+
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, bytes: null };
+    }
+
+    const bytes = await readResponseBytesWithTimeout(resp, timeoutMs, url, controller, onBytes);
+    return { ok: true, status: resp.status, bytes };
+  } catch (err) {
+    // A caller abort must not look like a timeout, or the next endpoint would be tried.
+    throwIfAborted(signal);
     throw err;
+  } finally {
+    if (signal) {
+      signal.removeEventListener("abort", forwardAbort);
+    }
   }
-  clearTimeout(timer);
-
-  if (!resp.ok) {
-    return { ok: false, status: resp.status, bytes: null };
-  }
-
-  const bytes = await readResponseBytesWithTimeout(resp, timeoutMs, url, controller);
-  return { ok: true, status: resp.status, bytes };
 }
 
 function recordFailover(stats, kind, relPath, fromLabel, reason) {
@@ -389,6 +419,8 @@ async function fetchWithFailover({
   kind,
   stats = null,
   validate = null,
+  signal = null,
+  onBytes = null,
 }) {
   const errors = [];
   for (let i = 0; i < endpoints.length; i += 1) {
@@ -397,8 +429,9 @@ async function fetchWithFailover({
     const url = `${ep.url}${relPath}`;
     let fetched;
     try {
-      fetched = await fetchUrlBytesWithTimeout(url, timeoutMs);
+      fetched = await fetchUrlBytesWithTimeout(url, timeoutMs, { signal, onBytes });
     } catch (err) {
+      throwIfAborted(signal);
       const reason = err && err.name === "TimeoutError" ? "timeout" : "network_error";
       const detail = err instanceof Error ? err.message : String(err);
       errors.push(`${ep.label}: ${detail}`);
@@ -456,6 +489,7 @@ export async function fetchJsonWithFailover(endpointsInput, relPath, opts = {}) 
     timeoutMs,
     kind: opts.kind || "manifest",
     stats: opts.stats || null,
+    signal: opts.signal || null,
     validate: async (bytes) => {
       const text = decoder.decode(bytes);
       let parsed;
@@ -507,6 +541,9 @@ class MemoryStore {
     const hit = this.map.get(key);
     return hit ? new Uint8Array(hit) : null;
   }
+  async has(key) {
+    return this.map.has(key);
+  }
   async put(key, bytes) {
     this.map.set(key, bytes.slice());
   }
@@ -531,6 +568,10 @@ class CacheApiStore {
     }
     const buf = await resp.arrayBuffer();
     return new Uint8Array(buf);
+  }
+  async has(key) {
+    const cache = await this.cachePromise;
+    return Boolean(await cache.match(this.toRequestUrl(key)));
   }
   async put(key, bytes) {
     const cache = await this.cachePromise;
@@ -569,6 +610,15 @@ class IndexedDbStore {
         }
       };
       req.onerror = () => reject(req.error || new Error("IndexedDB get failed"));
+    });
+  }
+  async has(key) {
+    const db = await this.dbPromise;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).count(key);
+      req.onsuccess = () => resolve(req.result > 0);
+      req.onerror = () => reject(req.error || new Error("IndexedDB lookup failed"));
     });
   }
   async put(key, bytes) {
@@ -689,6 +739,74 @@ function trackSourceHit(bucket, endpointId) {
   }
 }
 
+/**
+ * Re-emits the latest shard-level progress with bytes received so far, at most every 200 ms,
+ * so a 16-32 MiB shard on a slow connection still shows movement.
+ */
+function makeInflightReporter(onProgress, baseEvent) {
+  if (!onProgress) {
+    return null;
+  }
+  let lastAt = nowMs();
+  return (inflightBytes) => {
+    const at = nowMs();
+    if (at - lastAt < 200) {
+      return;
+    }
+    lastAt = at;
+    onProgress({ ...baseEvent(), inflightBytes });
+  };
+}
+
+async function countCachedShards(store, manifest, keyForShard) {
+  const out = { cachedShards: 0, totalShards: 0, cachedBytes: 0, totalBytes: 0 };
+  for (const shard of manifest.shards) {
+    out.totalShards += 1;
+    out.totalBytes += shard.bytes;
+    if (await store.has(keyForShard(manifest, shard))) {
+      out.cachedShards += 1;
+      out.cachedBytes += shard.bytes;
+    }
+  }
+  return out;
+}
+
+/**
+ * Reports which model shards are already stored on this device without reading or loading them.
+ * A package whose manifest cannot be fetched is reported as `null` (unknown), never as cached.
+ */
+export async function inspectShardCache(opts) {
+  const endpoints = normalizeModelEndpoints(opts);
+  const timeoutMs = normalizeTimeoutMs(opts.fetchTimeoutMs);
+  const store = opts.cacheStore || (await createShardCacheStore(opts.storage || "auto"));
+  const inspect = async (subPath, keyForShard, validateJson) => {
+    try {
+      const { json } = await fetchJsonWithFailover(
+        endpoints,
+        `${ensureTrailingSlash(subPath.replace(/^\/+/, ""))}manifest.json`,
+        { fetchTimeoutMs: timeoutMs, kind: "manifest", validateJson }
+      );
+      return await countCachedShards(store, json, keyForShard);
+    } catch (_err) {
+      return null;
+    }
+  };
+
+  const result = { storageBackend: store.kind, codec: null, models: {} };
+  for (const entry of opts.models || []) {
+    const modelId = normalizeModelId(entry.modelId);
+    if (modelId !== "gpt-sovits-v2proplus" && !result.codec) {
+      result.codec = await inspect(entry.codecSubPath || "codec/", deriveCodecShardCacheKey, (m) =>
+        validatePackageManifest(m, "codec", true)
+      );
+    }
+    result.models[modelId] = await inspect(entry.lmSubPath, deriveLmShardCacheKey, (m) =>
+      validatePackageManifest(m, modelId, false, expectedPackageKindForModel(modelId))
+    );
+  }
+  return result;
+}
+
 async function streamPackageShards({
   endpoints,
   pkgSubPath,
@@ -703,9 +821,11 @@ async function streamPackageShards({
   onProgress,
   stageLabel,
   progressState,
+  signal = null,
 }) {
   const pkgPrefix = pkgSubPath ? ensureTrailingSlash(pkgSubPath.replace(/^\/+/, "")) : "";
   for (const shard of manifest.shards) {
+    throwIfAborted(signal);
     const expectedSha = shard.sha256.toLowerCase();
     const cacheKey = keyForShard(manifest, shard);
     let shardBytes = await store.get(cacheKey);
@@ -742,6 +862,17 @@ async function streamPackageShards({
         timeoutMs,
         kind: "shard",
         stats,
+        signal,
+        onBytes: makeInflightReporter(onProgress, () => ({
+          stage: stageLabel,
+          shardIndex: shard.index,
+          overallShardsLoaded: progressState.overallShardsLoaded,
+          overallTotalShards: progressState.overallTotalShards,
+          downloadedBytes: progressState.downloadedBytes,
+          cachedBytes: progressState.cachedBytes,
+          totalBytes: progressState.totalBytes,
+          failoverCount: stats.failoverCount,
+        })),
         validate: async (bytes) => {
           if (bytes.byteLength !== shard.bytes) {
             return {
@@ -847,7 +978,7 @@ function resolveShardSourceLabel(stats, totalShards) {
   );
 }
 
-async function resolveLmManifest(endpoints, modelId, explicitLmSubPath, timeoutMs, stats) {
+async function resolveLmManifest(endpoints, modelId, explicitLmSubPath, timeoutMs, stats, signal = null) {
   const expectedKind = expectedPackageKindForModel(modelId);
   const candidates = explicitLmSubPath
     ? [ensureTrailingSlash(explicitLmSubPath.replace(/^\/+/, ""))]
@@ -870,6 +1001,7 @@ async function resolveLmManifest(endpoints, modelId, explicitLmSubPath, timeoutM
         fetchTimeoutMs: timeoutMs,
         kind: "manifest",
         stats,
+        signal,
         validateJson: (m) => validatePackageManifest(m, "lm", false, expectedKind),
       });
       return { lmPrefix, res };
@@ -911,7 +1043,7 @@ function validateGsvManifest(manifest) {
   return null;
 }
 
-async function resolveGsvManifest(endpoints, explicitSubPath, timeoutMs, stats) {
+async function resolveGsvManifest(endpoints, explicitSubPath, timeoutMs, stats, signal = null) {
   const candidates = explicitSubPath
     ? [ensureTrailingSlash(explicitSubPath.replace(/^\/+/, ""))]
     : ["gpt-sovits-v2proplus/", ""];
@@ -931,6 +1063,7 @@ async function resolveGsvManifest(endpoints, explicitSubPath, timeoutMs, stats) 
         fetchTimeoutMs: timeoutMs,
         kind: "manifest",
         stats,
+        signal,
         validateJson: validateGsvManifest,
       });
       return { gsvPrefix: prefix, res };
@@ -963,6 +1096,7 @@ async function loadGsvBundle({
   timeoutMs,
   onProgress,
   tStart,
+  signal = null,
 }) {
   if (typeof engine.configure_gptsovits !== "function") {
     throw new Error("WASM build does not expose configure_gptsovits");
@@ -971,7 +1105,8 @@ async function loadGsvBundle({
     endpoints,
     lmSubPath,
     timeoutMs,
-    stats
+    stats,
+    signal
   );
   const gsvManifestText = gsvManifestRes.text;
   const gsvManifest = gsvManifestRes.json;
@@ -979,6 +1114,7 @@ async function loadGsvBundle({
     fetchTimeoutMs: timeoutMs,
     kind: "config",
     stats,
+    signal,
   });
   const manifestSource =
     gsvManifestRes.endpoint.id === "mirror" || gsvConfigRes.endpoint.id === "mirror"
@@ -1001,6 +1137,7 @@ async function loadGsvBundle({
   // Pre-fetch, SHA-256 verify, and cache every shard one at a time WITHOUT keeping
   // all stages resident in WASM linear memory (each stage loads on demand during synthesis).
   for (let i = 0; i < shards.length; i += 1) {
+    throwIfAborted(signal);
     const shard = shards[i];
     const expectedSha = shard.sha256.toLowerCase();
     const cacheKey = deriveLmShardCacheKey(gsvManifest, shard);
@@ -1032,6 +1169,18 @@ async function loadGsvBundle({
         timeoutMs,
         kind: "shard",
         stats,
+        signal,
+        onBytes: makeInflightReporter(onProgress, () => ({
+          stage: "lm",
+          shardStage: shard.stage || "lm",
+          shardIndex: shard.index,
+          overallShardsLoaded: progressState.overallShardsLoaded,
+          overallTotalShards: progressState.overallTotalShards,
+          downloadedBytes: progressState.downloadedBytes,
+          cachedBytes: progressState.cachedBytes,
+          totalBytes: progressState.totalBytes,
+          failoverCount: stats.failoverCount,
+        })),
         validate: async (bytes) => {
           if (bytes.byteLength !== shard.bytes) {
             return {
@@ -1186,10 +1335,29 @@ async function loadGsvBundle({
   };
 }
 
+/**
+ * On Firefox, `auto` picks the WASM CPU backend instead of WebGPU. M5-TTS-50M Q4 on one host:
+ * Firefox WebGPU took 128 s for 6.6 s of English and 138 s for 6.8 s of Korean (RTF 19.5x and 20.3x),
+ * nearly all of it in the LM loop. Firefox CPU took 18 s for 3.6 s of Korean (RTF 5.0x) while the host
+ * was busy with other work, in line with Chromium CPU (RTF 2.9-4.7x). The two backends were measured
+ * in separate sessions. An explicit `webgpu` request is still honoured. Firefox for iOS ("FxiOS")
+ * runs on WebKit and is not matched.
+ */
+export function autoBackendPrefersCpu(userAgent) {
+  return /\bFirefox\/\d/.test(String(userAgent || ""));
+}
+
 async function resolveEffectiveBackend(requestedBackend, probeTimeoutMs = 2500) {
   const norm = String(requestedBackend || "auto").trim().toLowerCase();
   if (norm !== "auto") {
     return { effectiveBackend: requestedBackend, requestedBackend: norm, fallbackReason: null };
+  }
+  if (autoBackendPrefersCpu(globalThis.navigator && globalThis.navigator.userAgent)) {
+    return {
+      effectiveBackend: "cpu",
+      requestedBackend: "auto",
+      fallbackReason: "firefox_webgpu_slower_than_cpu",
+    };
   }
   const gpu = globalThis.navigator && globalThis.navigator.gpu;
   if (!gpu || typeof gpu.requestAdapter !== "function") {
@@ -1245,6 +1413,7 @@ export async function loadVoiceCloneBundle(opts) {
     cacheStore = null,
     previousLoaded = null,
     gpuProbeTimeoutMs = 2500,
+    signal = null,
   } = opts;
 
   const modelId = normalizeModelId(opts.modelId);
@@ -1268,7 +1437,47 @@ export async function loadVoiceCloneBundle(opts) {
     onProgress({ stage: "init", backend, modelId });
   }
   const probe = await resolveEffectiveBackend(backend, gpuProbeTimeoutMs);
+  throwIfAborted(signal);
   const engine = await wasmModule.WasmVoiceEngine.create(probe.effectiveBackend);
+  try {
+    return await loadIntoEngine({
+      ...opts,
+      engine,
+      probe,
+      store,
+      modelId,
+      codecPrefix,
+      endpoints,
+      timeoutMs,
+      onProgress,
+      signal,
+      tStart,
+    });
+  } catch (err) {
+    // A failed or cancelled load must not leave a half-filled engine in WASM memory.
+    try {
+      unloadLoadedBundle({ engine });
+    } catch (_unloadErr) {
+      // The original failure matters more; a trapped WASM instance cannot be freed anyway.
+    }
+    throw err;
+  }
+}
+
+async function loadIntoEngine(opts) {
+  const {
+    wasmModule,
+    engine,
+    probe,
+    store,
+    modelId,
+    codecPrefix,
+    endpoints,
+    timeoutMs,
+    onProgress,
+    signal,
+    tStart,
+  } = opts;
   const rawRuntimeInfo = engine.runtime_info();
   const runtimeInfo = probe.fallbackReason
     ? {
@@ -1315,6 +1524,7 @@ export async function loadVoiceCloneBundle(opts) {
       timeoutMs,
       onProgress,
       tStart,
+      signal,
     });
   }
 
@@ -1323,6 +1533,7 @@ export async function loadVoiceCloneBundle(opts) {
     fetchTimeoutMs: timeoutMs,
     kind: "manifest",
     stats,
+    signal,
     validateJson: (m) => validatePackageManifest(m, "codec", true),
   });
   const codecManifestText = codecManifestRes.text;
@@ -1333,7 +1544,8 @@ export async function loadVoiceCloneBundle(opts) {
     modelId,
     opts.lmSubPath,
     timeoutMs,
-    stats
+    stats,
+    signal
   );
   const lmManifestText = lmManifestRes.text;
   const lmManifest = lmManifestRes.json;
@@ -1373,6 +1585,7 @@ export async function loadVoiceCloneBundle(opts) {
     onProgress,
     stageLabel: "codec",
     progressState,
+    signal,
   });
   const codecReady = engine.finish_codec_load();
   stats.peakWasmBytes = Math.max(stats.peakWasmBytes, codecReady.wasmMemoryBytes || 0);
@@ -1384,6 +1597,7 @@ export async function loadVoiceCloneBundle(opts) {
     timeoutMs,
     kind: "config",
     stats,
+    signal,
     validate: async (bytes) => {
       try {
         JSON.parse(new TextDecoder().decode(bytes));
@@ -1407,6 +1621,7 @@ export async function loadVoiceCloneBundle(opts) {
         fetchTimeoutMs: timeoutMs,
         kind: "config",
         stats,
+        signal,
       }),
       tokenizerFetch,
     ]);
@@ -1419,11 +1634,13 @@ export async function loadVoiceCloneBundle(opts) {
         fetchTimeoutMs: timeoutMs,
         kind: "config",
         stats,
+        signal,
       }),
       fetchJsonWithFailover(endpoints, `${lmPrefix}conditioning.json`, {
         fetchTimeoutMs: timeoutMs,
         kind: "config",
         stats,
+        signal,
       }),
       tokenizerFetch,
     ]);
@@ -1446,6 +1663,7 @@ export async function loadVoiceCloneBundle(opts) {
     onProgress,
     stageLabel: "lm",
     progressState,
+    signal,
   });
   const lmReady = engine.finish_lm_load();
   stats.peakWasmBytes = Math.max(stats.peakWasmBytes, lmReady.wasmMemoryBytes || 0);

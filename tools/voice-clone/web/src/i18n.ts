@@ -70,8 +70,8 @@ export const REFERENCE_PRESETS: PromptPreset[] = [
 ];
 
 export const TARGET_SAMPLES: Record<UiLang, string> = {
-  en: "Hello, today we are testing real time voice cloning quality on local hardware.",
-  ko: "안녕하세요. 오늘은 로컬 음성 복제 모델의 한국어 품질을 테스트하고 있습니다.",
+  en: "Hello. I have never actually said this sentence out loud.",
+  ko: "안녕하세요. 이 문장은 제가 직접 말한 적이 없어요.",
 };
 
 export const BUILTIN_SAMPLES: Record<UiLang, BuiltinSampleSpec> = {
@@ -93,360 +93,510 @@ export const BUILTIN_SAMPLES: Record<UiLang, BuiltinSampleSpec> = {
   },
 };
 
-export interface UiStrings {
-  appTitle: string;
-  appSubtitle: string;
-  backendIdle: string;
-  quickTryTitle: string;
-  quickTryDesc: string;
-  quickSampleEn: string;
-  quickSampleKo: string;
-  trySampleBtn: string;
-  trySampleRunningBtn: string;
-  loadPrivacyNote: string;
-  modelSectionTitle: string;
-  modelSectionDesc: string;
-  cacheNotLoaded: string;
-  codecPending: string;
-  sourcePending: string;
-  sourceLabelPrefix: string;
-  m5Meta: string;
-  statusActive: string;
-  variantLabel: string;
-  qwenMeta: string;
-  qwenNote: string;
-  qwenModeXvector: string;
-  qwenModeIcl: string;
-  qwenModeHintXvector: string;
-  qwenModeHintIcl: string;
-  statusUpcoming: string;
-  statusSelected: string;
-  statusSelectedLoaded: string;
-  statusAvailableSwitch: string;
-  loadPrivacyNoteQwen3: string;
-  loadPrivacyNoteGsv: string;
-  sovitsMeta: string;
-  sovitsNote: string;
-  refTextRequiredGsv: string;
-  stageGsvHubert: string;
-  stageGsvSv: string;
-  stageGsvT2s: string;
-  stageGsvSovits: string;
-  targetLangLabel: string;
-  targetLangAuto: string;
-  refTextRequiredIcl: string;
-  refTextOptionalXvec: string;
-  sharedCodecBannerIdle: string;
-  endpointSettingsSummary: string;
-  modelBaseLabel: string;
-  modelMirrorLabel: string;
-  modelMirrorPlaceholder: string;
-  resetEndpointsBtn: string;
-  backendSelectLabel: string;
-  storageSelectLabel: string;
-  loadModelBtn: string;
-  loadingModelBtn: string;
-  clearCacheBtn: string;
-  loadStatusIdle: string;
-  loadStatusInit: string;
-  loadStatusDone: string;
-  cacheCleared: string;
-  refSectionTitle: string;
-  presetLabel: string;
-  refTextLabel: string;
-  refTextPlaceholder: string;
-  recordMicBtn: string;
-  stopMicBtn: string;
-  uploadAudioBtn: string;
-  sampleUrlSummary: string;
-  loadUrlBtn: string;
-  refWaveLabel: string;
-  noAudioLoaded: string;
-  autoTrimLabel: string;
-  trimStartLabel: string;
-  trimEndLabel: string;
-  synthSectionTitle: string;
-  enSampleBtn: string;
-  koSampleBtn: string;
-  targetTextLabel: string;
-  targetTextPlaceholder: string;
-  advancedSummary: string;
-  tempLabel: string;
-  topKLabel: string;
-  seedLabel: string;
-  maxFramesLabel: string;
-  greedyLabel: string;
-  synthesizeBtn: string;
-  synthesizingBtn: string;
-  cancelBtn: string;
-  stageEncoding: string;
-  stageGenerating: string;
-  stageDecoding: string;
-  synthIdle: string;
-  synthCancelled: string;
-  synthDone: string;
-  outputSectionTitle: string;
-  downloadWavBtn: string;
-  outWaveLabel: string;
-  tBackend: string;
-  tLoad: string;
-  tCache: string;
-  tSource: string;
-  tBreakdown: string;
-  tFailovers: string;
-  tEncode: string;
-  tLm: string;
-  tDecode: string;
-  tRtf: string;
-  tMem: string;
-  tSyncs: string;
-  footerNote: string;
-  unavailableSuffix: string;
-  defaultSuffix: string;
-  cacheHitLabel: string;
-  coldLoadLabel: string;
-  sharedCodecLabel: string;
-}
-
-export const STRINGS: Record<UiLang, UiStrings> = {
-  en: {
-    appTitle: "Voice Clone Studio",
-    appSubtitle: "Local browser zero-shot TTS via Rust + Burn WebGPU & WASM",
-    backendIdle: "Backend: Idle",
-    quickTryTitle: "Instant Demo (No Microphone Needed)",
-    quickTryDesc: "Clone a built-in CC-BY-4.0 English or Korean clip and synthesize immediately.",
-    quickSampleEn: "EN Sample Voice (3.9s)",
-    quickSampleKo: "KO Sample Voice (4.7s)",
-    trySampleBtn: "Try with Sample Voice (No Mic Needed)",
-    trySampleRunningBtn: "Running Sample Demo…",
-    loadPrivacyNote:
-      "~261 MiB one-time download · cached in your browser · 100% local, your voice is never uploaded",
-    modelSectionTitle: "Model & Runtime",
-    modelSectionDesc:
-      "Stream SHA-256 verified shards once with automatic R2 -> Hugging Face failover and shared 12Hz codec reuse.",
-    cacheNotLoaded: "Cache: Not loaded",
-    codecPending: "12Hz Codec: Pending",
-    sourcePending: "Source: Not loaded",
-    sourceLabelPrefix: "Source",
-    m5Meta: "50M params · 24 kHz · EN / KO · WebGPU & CPU",
-    statusActive: "Active",
-    variantLabel: "Precision",
-    qwenMeta: "600M params · 24 kHz · 10 langs · x-vector & ICL",
-    qwenNote: "Shares the exact 12Hz audio codec cache (0 B codec re-download).",
-    qwenModeXvector: "x-vector",
-    qwenModeIcl: "ICL",
-    qwenModeHintXvector: "x-vector: Speaker embedding only (transcript optional).",
-    qwenModeHintIcl: "ICL: Reference audio + prefilled transcript (higher fidelity).",
-    statusUpcoming: "Upcoming",
-    statusSelected: "Selected",
-    statusSelectedLoaded: "Selected · Loaded",
-    statusAvailableSwitch: "Available · Switch",
-    loadPrivacyNoteQwen3:
-      "~766 MiB total (~619 MiB delta if 12Hz codec cached) · 100% local, your voice is never uploaded",
-    loadPrivacyNoteGsv:
-      "~229 MiB one-time download (10 Q4 shards · 32 kHz staged < 4 GiB) · 100% local, your voice is never uploaded",
-    sovitsMeta: "303M params · 32 kHz · EN / KO · MIT",
-    sovitsNote: "Stage-by-stage < 4 GiB runtime (cnhubert -> eres2netv2 -> t2s -> sovits · 10 shards · ~229 MiB).",
-    refTextRequiredGsv: "Reference Transcript (Required for GPT-SoVITS)",
-    stageGsvHubert: "1. cnhubert (SSL)",
-    stageGsvSv: "2. eres2netv2 (SV)",
-    stageGsvT2s: "3. t2s (GPT AR)",
-    stageGsvSovits: "4. sovits (32 kHz)",
-    targetLangLabel: "Language",
-    targetLangAuto: "Auto (EN / KO)",
-    refTextRequiredIcl: "Reference Transcript (Required for ICL)",
-    refTextOptionalXvec: "Reference Transcript (Optional in x-vector)",
-    sharedCodecBannerIdle:
-      "Shared 12Hz Codec: Pending · Load M5-TTS-50M or Qwen3-TTS-0.6B once to reuse all 6 shards (147.3 MiB) with 0 B re-download.",
-    endpointSettingsSummary: "Endpoint & Failover Settings (R2 + Hugging Face)",
-    modelBaseLabel: "Primary Base URL (Cloudflare R2)",
-    modelMirrorLabel: "Mirror Fallback URL (Hugging Face Hub)",
-    modelMirrorPlaceholder: "Leave empty to disable mirror failover",
-    resetEndpointsBtn: "Reset to Defaults",
-    backendSelectLabel: "Backend",
-    storageSelectLabel: "Cache Store",
-    loadModelBtn: "Load Model",
-    loadingModelBtn: "Loading…",
-    clearCacheBtn: "Clear Cache",
-    loadStatusIdle: "Model not loaded yet.",
-    loadStatusInit: "Initializing WebAssembly runtime & GPU adapter…",
-    loadStatusDone: "Ready for local synthesis.",
-    cacheCleared: "Local shard cache cleared.",
-    refSectionTitle: "Reference Voice",
-    presetLabel: "Reading Prompt Preset (3–10 s)",
-    refTextLabel: "Reference Transcript",
-    refTextPlaceholder: "Exact words spoken in the reference clip.",
-    recordMicBtn: "Record Mic",
-    stopMicBtn: "Stop Recording",
-    uploadAudioBtn: "Upload Audio",
-    sampleUrlSummary: "Load reference from URL",
-    loadUrlBtn: "Load URL",
-    refWaveLabel: "Reference Waveform",
-    noAudioLoaded: "No audio loaded",
-    autoTrimLabel: "Auto-trim silence",
-    trimStartLabel: "Trim Start",
-    trimEndLabel: "Trim End",
-    synthSectionTitle: "Target Synthesis",
-    enSampleBtn: "EN Sample",
-    koSampleBtn: "KO Sample",
-    targetTextLabel: "Target Text (English or Korean)",
-    targetTextPlaceholder: "Type English or Korean speech to synthesize.",
-    advancedSummary: "Advanced sampling controls",
-    tempLabel: "Temperature",
-    topKLabel: "Top-K",
-    seedLabel: "Seed",
-    maxFramesLabel: "Max Frames",
-    greedyLabel: "Greedy argmax",
-    synthesizeBtn: "Synthesize Cloned Speech",
-    synthesizingBtn: "Synthesizing…",
-    cancelBtn: "Cancel / Reset",
-    stageEncoding: "Encoding reference",
-    stageGenerating: "Generating tokens",
-    stageDecoding: "Decoding 24 kHz audio",
-    synthIdle: "Load the model and reference audio to begin.",
-    synthCancelled: "Synthesis cancelled cleanly. Ready to run again.",
-    synthDone: "Synthesis complete.",
-    outputSectionTitle: "Cloned Output & Telemetry",
-    downloadWavBtn: "Download WAV",
-    outWaveLabel: "Output Waveform",
-    tBackend: "Backend",
-    tLoad: "Load",
-    tCache: "Cache / 12Hz Codec",
-    tSource: "Shard Source",
-    tBreakdown: "Source Breakdown",
-    tFailovers: "Failovers",
-    tEncode: "Encode",
-    tLm: "LM",
-    tDecode: "Decode",
-    tRtf: "RTF",
-    tMem: "Peak WASM",
-    tSyncs: "LM Syncs",
-    footerNote:
-      "All audio processing and inference run locally in your browser. Only clone voices you own or have permission to use.",
-    unavailableSuffix: "unavailable",
-    defaultSuffix: "default",
-    cacheHitLabel: "Cache Hit",
-    coldLoadLabel: "Cold Load",
-    sharedCodecLabel: "12Hz Codec Reused",
-  },
+/** Sentences offered as one-tap chips next to the built-in KO/EN target samples. */
+export const CHIP_TEXT: Record<UiLang, { birthday: string; narration: string }> = {
   ko: {
-    appTitle: "음성 복제 스튜디오",
-    appSubtitle: "Rust + Burn WebGPU 및 WASM 기반 로컬 브라우저 제로샷 TTS",
-    backendIdle: "백엔드: 대기",
-    quickTryTitle: "바로 체험하기 (마이크 불필요)",
-    quickTryDesc: "내장된 CC-BY-4.0 영어 또는 한국어 샘플 음성으로 즉시 복제 합성을 실행합니다.",
-    quickSampleEn: "영어 샘플 음성 (3.9초)",
-    quickSampleKo: "한국어 샘플 음성 (4.7초)",
-    trySampleBtn: "샘플 음성으로 바로 체험 (마이크 불필요)",
-    trySampleRunningBtn: "샘플 데모 실행 중…",
-    loadPrivacyNote:
-      "약 261 MiB 최초 1회 다운로드 · 브라우저에 캐시 저장 · 100% 로컬 실행, 음성은 절대 업로드되지 않습니다",
-    modelSectionTitle: "모델 및 런타임",
-    modelSectionDesc:
-      "SHA-256 검증 샤드를 R2 -> Hugging Face 자동 페일오버로 한 번만 받아 공유 12Hz 코덱을 재사용합니다.",
-    cacheNotLoaded: "캐시: 미로드",
-    codecPending: "12Hz 코덱: 대기",
-    sourcePending: "소스: 미로드",
-    sourceLabelPrefix: "소스",
-    m5Meta: "50M 파라미터 · 24 kHz · 영어 / 한국어 · WebGPU & CPU",
-    statusActive: "사용 가능",
-    variantLabel: "양자화",
-    qwenMeta: "600M 파라미터 · 24 kHz · 10개 언어 · x-vector & ICL",
-    qwenNote: "동일한 12Hz 오디오 코덱 캐시를 공유합니다 (코덱 재다운로드 0 B).",
-    qwenModeXvector: "x-vector",
-    qwenModeIcl: "ICL",
-    qwenModeHintXvector: "x-vector: 화자 임베딩만 사용 (대본 선택 사항).",
-    qwenModeHintIcl: "ICL: 참조 오디오 + 대본 자동 입력 (높은 유사도).",
-    statusUpcoming: "예정",
-    statusSelected: "선택됨",
-    statusSelectedLoaded: "선택됨 · 로드됨",
-    statusAvailableSwitch: "전환 가능",
-    loadPrivacyNoteQwen3:
-      "총 약 766 MiB (12Hz 코덱 캐시 시 약 619 MiB 추가) · 100% 로컬 실행, 음성은 절대 업로드되지 않습니다",
-    loadPrivacyNoteGsv:
-      "약 229 MiB 최초 1회 다운로드 (Q4 10개 샤드 · 32 kHz 단계별 < 4 GiB) · 100% 로컬 실행, 음성은 절대 업로드되지 않습니다",
-    sovitsMeta: "303M 파라미터 · 32 kHz · 영어 / 한국어 · MIT",
-    sovitsNote: "단계별 < 4 GiB 저메모리 실행 (cnhubert -> eres2netv2 -> t2s -> sovits · 10개 샤드 · ~229 MiB).",
-    refTextRequiredGsv: "참조 음성 대본 (GPT-SoVITS 필수)",
-    stageGsvHubert: "1. cnhubert (SSL)",
-    stageGsvSv: "2. eres2netv2 (화자)",
-    stageGsvT2s: "3. t2s (토큰 생성)",
-    stageGsvSovits: "4. sovits (32 kHz)",
-    targetLangLabel: "언어",
-    targetLangAuto: "자동 (EN / KO)",
-    refTextRequiredIcl: "참조 음성 대본 (ICL 필수)",
-    refTextOptionalXvec: "참조 음성 대본 (x-vector 선택)",
-    sharedCodecBannerIdle:
-      "공유 12Hz 코덱: 대기 중 · M5-TTS-50M 또는 Qwen3-TTS-0.6B 로드 시 6개 샤드(147.3 MiB)를 0 B 재다운로드로 공유합니다.",
-    endpointSettingsSummary: "엔드포인트 및 페일오버 설정 (R2 + Hugging Face)",
-    modelBaseLabel: "기본 모델 URL (Cloudflare R2)",
-    modelMirrorLabel: "미러 폴백 URL (Hugging Face Hub)",
-    modelMirrorPlaceholder: "비워 두면 미러 폴백 비활성화",
-    resetEndpointsBtn: "기본값 복원",
-    backendSelectLabel: "실행 백엔드",
-    storageSelectLabel: "캐시 저장소",
-    loadModelBtn: "모델 로드",
-    loadingModelBtn: "로딩 중…",
-    clearCacheBtn: "캐시 비우기",
-    loadStatusIdle: "아직 모델이 로드되지 않았습니다.",
-    loadStatusInit: "WebAssembly 런타임 및 GPU 어댑터 초기화 중…",
-    loadStatusDone: "로컬 음성 합성 준비 완료.",
-    cacheCleared: "로컬 샤드 캐시를 비웠습니다.",
-    refSectionTitle: "참조 음성",
-    presetLabel: "읽기 문장 프리셋 (3–10초)",
-    refTextLabel: "참조 음성 대본",
-    refTextPlaceholder: "참조 오디오에서 실제로 말한 문장을 입력하세요.",
-    recordMicBtn: "마이크 녹음",
-    stopMicBtn: "녹음 중지",
-    uploadAudioBtn: "오디오 업로드",
-    sampleUrlSummary: "URL에서 참조 오디오 불러오기",
-    loadUrlBtn: "불러오기",
-    refWaveLabel: "참조 파형",
-    noAudioLoaded: "오디오 없음",
-    autoTrimLabel: "무음 자동 자르기",
-    trimStartLabel: "시작 지점",
-    trimEndLabel: "끝 지점",
-    synthSectionTitle: "음성 합성",
-    enSampleBtn: "영어 예시",
-    koSampleBtn: "한국어 예시",
-    targetTextLabel: "합성할 텍스트 (한국어 또는 영어)",
-    targetTextPlaceholder: "합성할 한국어 또는 영어 문장을 입력하세요.",
-    advancedSummary: "고급 샘플링 설정",
-    tempLabel: "Temperature",
-    topKLabel: "Top-K",
-    seedLabel: "시드",
-    maxFramesLabel: "최대 프레임",
-    greedyLabel: "그리디 argmax",
-    synthesizeBtn: "복제 음성 합성",
-    synthesizingBtn: "합성 중…",
-    cancelBtn: "취소 / 초기화",
-    stageEncoding: "참조 인코딩",
-    stageGenerating: "토큰 생성",
-    stageDecoding: "24 kHz 디코딩",
-    synthIdle: "모델과 참조 음성을 먼저 준비하세요.",
-    synthCancelled: "합성이 안전하게 취소되었습니다. 다시 실행할 수 있습니다.",
-    synthDone: "음성 합성이 완료되었습니다.",
-    outputSectionTitle: "합성 결과 및 측정치",
-    downloadWavBtn: "WAV 다운로드",
-    outWaveLabel: "출력 파형",
-    tBackend: "백엔드",
-    tLoad: "로드",
-    tCache: "캐시 / 12Hz 코덱",
-    tSource: "샤드 소스",
-    tBreakdown: "소스 내역",
-    tFailovers: "페일오버",
-    tEncode: "인코딩",
-    tLm: "LM",
-    tDecode: "디코딩",
-    tRtf: "RTF",
-    tMem: "최대 WASM",
-    tSyncs: "LM 동기화",
-    footerNote:
-      "모든 오디오 처리와 추론은 브라우저 로컬에서 실행됩니다. 본인 소유이거나 허가받은 음성만 복제하세요.",
-    unavailableSuffix: "없음",
-    defaultSuffix: "기본",
-    cacheHitLabel: "캐시 적중",
-    coldLoadLabel: "신규 로드",
-    sharedCodecLabel: "12Hz 코덱 재사용",
+    birthday: "생일 축하해요. 오늘은 좋은 일만 있으면 좋겠어요.",
+    narration: "오늘은 작은 로봇을 하나 만들어 볼게요. 준비물은 세 가지예요.",
+  },
+  en: {
+    birthday: "Happy birthday. I hope today is full of good things.",
+    narration: "Today we are building a small robot. You need three things.",
   },
 };
+
+/** Sentences that need a number or a name filled in. */
+export const PHRASES: Record<
+  UiLang,
+  {
+    seconds: (n: string) => string;
+    firstDownload: (mb: number) => string;
+    moreDownload: (mb: number) => string;
+    noteDownload: (mb: number) => string;
+    noteResume: (mb: number) => string;
+    estimate: (time: string) => string;
+    speechLength: (sec: number) => string;
+    tooLong: (sec: number) => string;
+    warnDownload: (mb: number) => string;
+    warnDownloadFirst: (mb: number, withM5: number) => string;
+    received: (done: number, total: number) => string;
+    elapsed: (sec: number) => string;
+    doneMeta: (sec: string, khz: number, took: string) => string;
+    clearSaved: (mib: string) => string;
+  }
+> = {
+  ko: {
+    seconds: (n) => `${n}초`,
+    firstDownload: (mb) => `처음에 ${mb}MB 받기`,
+    moreDownload: (mb) => `${mb}MB 더 받기`,
+    noteDownload: (mb) =>
+      `처음 한 번만 ${mb}MB를 받아요. 다음부터는 받지 않아요. 데이터 요금이 걱정되면 Wi-Fi를 써 주세요.`,
+    noteResume: (mb) => `${mb}MB만 더 받으면 돼요. 데이터 요금이 걱정되면 Wi-Fi를 써 주세요.`,
+    estimate: (time) => `이 기기에서는 ${time}쯤 걸려요.`,
+    speechLength: (sec) => `약 ${sec}초 길이`,
+    tooLong: (sec) => `너무 길어요. ${sec}초까지만 만들어요`,
+    warnDownload: (mb) => `약 ${mb}MB를 받아요.`,
+    warnDownloadFirst: (mb, withM5) => `약 ${mb}MB를 받아요 (‘빠르게’를 받아 뒀다면 ${withM5}MB).`,
+    received: (done, total) => `${total}MB 중 ${done}MB`,
+    elapsed: (sec) => `${sec}초 지남`,
+    doneMeta: (sec, khz, took) => `${sec}초 길이 · ${khz}kHz · 만드는 데 ${took}`,
+    clearSaved: (mib) => `받아 둔 파일 지우기 (${mib} MiB)`,
+  },
+  en: {
+    seconds: (n) => `${n} s`,
+    firstDownload: (mb) => `${mb} MB the first time`,
+    moreDownload: (mb) => `${mb} MB more`,
+    noteDownload: (mb) =>
+      `Downloads ${mb} MB once, then never again. Use Wi-Fi if mobile data is a concern.`,
+    noteResume: (mb) => `Only ${mb} MB left to download. Use Wi-Fi if mobile data is a concern.`,
+    estimate: (time) => `Takes about ${time} on this device.`,
+    speechLength: (sec) => `About ${sec} s`,
+    tooLong: (sec) => `Too long. Only the first ${sec} s will be made`,
+    warnDownload: (mb) => `Downloads about ${mb} MB.`,
+    warnDownloadFirst: (mb, withM5) => `Downloads about ${mb} MB (${withM5} MB if you already have Fast).`,
+    received: (done, total) => `${done} of ${total} MB`,
+    elapsed: (sec) => `${sec} s so far`,
+    doneMeta: (sec, khz, took) => `${sec} s long · ${khz} kHz · made in ${took}`,
+    clearSaved: (mib) => `Clear saved files (${mib} MiB)`,
+  },
+};
+
+const EN = {
+  appTitle: "Made a Voice",
+  pageTitle: "Made a Voice — voice cloning that stays on your device",
+  appSubtitle: "Local inference with Rust + Burn on WebGPU / WASM",
+  stepsLabel: "Steps",
+  step1: "Voice",
+  step2: "Text",
+  step3: "Listen",
+  langLabel: "Language",
+  advanced: "Advanced",
+  close: "Close",
+  hearTitle: "Hear it first",
+  hearDesc: "The original voice, then the one we made from it.",
+  hearOriginal: "Original voice",
+  hearMade: "New voice",
+  hearNowOriginal: "Original",
+  hearNowMade: "New voice",
+  heardTitle: "How was it?",
+  heardDesc: "The speaker never said that second sentence.",
+  hearPlay: "Play sample",
+  stop: "Stop",
+  play: "Play",
+  refSectionTitle: "Pick a voice",
+  waySample: "Sample voice",
+  waySampleDesc: "No microphone needed",
+  wayRecord: "Record mine",
+  wayRecordDesc: "One sentence, about 5 s",
+  wayFile: "Upload a file",
+  wayFileDesc: "A 3–10 s recording",
+  sampleKo: "Korean sample",
+  sampleKoDesc: "4.7 s",
+  sampleEn: "English sample",
+  sampleEnDesc: "3.9 s",
+  playSampleKo: "Play Korean sample",
+  playSampleEn: "Play English sample",
+  sampleCredit: "Samples: Zeroth-Korean, LibriSpeech (CC BY 4.0)",
+  readThis: "Read this sentence out loud.",
+  recordStart: "Start recording",
+  recordStop: "Stop recording",
+  recordAgain: "Record again",
+  otherLine: "Another sentence",
+  playTake: "Play this voice",
+  trimStart: "Trim start",
+  trimEnd: "Trim end",
+  chooseFile: "Choose a file",
+  fileHint: "WAV, MP3, M4A and more",
+  fileTranscript: "Type exactly what is said in the file",
+  fileUnknown: "I’m not sure what it says",
+  fileLong: "Only 10 s are used. Type just the words in that part.",
+  next: "Next",
+  noteLocal: "Your voice never leaves this device. Only use your own voice or one you have permission to use.",
+  noteNeedRecord: "Finish a recording to go on. Your voice never leaves this device.",
+  noteNeedFile: "Choose a file to go on. It never leaves this device.",
+  noteNeedText: "Type what the file says, or mark that you’re not sure.",
+  synthSectionTitle: "What should it say?",
+  targetTextPlaceholder: "Type a sentence here.",
+  sampleKoBtn: "In Korean",
+  sampleEnBtn: "Hello",
+  chipBirthday: "Birthday",
+  chipNarration: "Narration",
+  howLabel: "How to make it",
+  modeM5: "Fast",
+  modeM5Desc: "Start here",
+  modeQwen: "Natural",
+  modeQwenDesc: "10 languages, over a minute",
+  modeGsv: "High quality",
+  modeGsvDesc: "32 kHz, takes a bit longer",
+  sizeSaved: "Already saved",
+  sizeNeedsText: "Needs the words in your file",
+  speakLang: "Language",
+  back: "Back",
+  synthesizeBtn: "Make the voice",
+  warnTitle: "This is heavy for this device",
+  warnBody: "It can use about 3.8 GB of memory and takes over a minute. The page may reload partway through.",
+  warnGo: "Make it anyway",
+  warnFast: "Use Fast instead",
+  noteHave: "Uses the files you already have. Nothing new to download.",
+  noteWarming: "Getting ready while you write.",
+  noteReady: "Ready to go.",
+  noteCancelling: "Stopping…",
+  noteWarn: "Please read the note above before you go on.",
+  workLoad: "Downloading what it needs",
+  workOpen: "Opening your saved files",
+  workMake: "Making the voice",
+  phaseGet: "Download",
+  phaseOpen: "Open files",
+  phaseLearn: "Learn the voice",
+  phaseSay: "Build the sentence",
+  phaseSound: "Turn into sound",
+  progressLabel: "Progress",
+  noteStop: "If you cancel, finished files stay saved and the download picks up from there.",
+  noteWork: "Running on this device. Keep the screen on.",
+  cancelBtn: "Cancel",
+  outputSectionTitle: "Done",
+  compareLabel: "Compare",
+  compareRef: "Original voice",
+  compareOut: "New voice",
+  downloadWavBtn: "Save as WAV",
+  outWaveLabel: "Waveform of the new voice",
+  changeVoice: "Change voice",
+  changeText: "Try another sentence",
+  noteDone: "This audio was made by AI. Please don’t use it to pass as someone else.",
+  emptyTitle: "Nothing here yet",
+  emptyDesc: "Write a sentence and make a voice, then listen to it here.",
+  writeSentence: "Write a sentence",
+  failTitle: "That didn’t work",
+  retry: "Try again",
+  showLog: "Show details",
+  errMicDenied: "The microphone is blocked. Allow it in your browser, then try again.",
+  errMicMissing: "No microphone found. Check the connection or upload a file.",
+  errMicBusy: "The microphone didn’t start. Check whether another app is using it.",
+  errTooShort: "Too short. Read the whole sentence.",
+  errTooQuiet: "It’s almost silent. Move a little closer to the microphone.",
+  errAudioFile: "This file can’t be opened. Try a WAV, MP3 or M4A file.",
+  errNetwork: "The download didn’t finish. Check your connection and try again. Finished files are still saved.",
+  errStorage: "There isn’t enough storage. Free some space and try again.",
+  errMemory: "There isn’t enough memory. Close other tabs or switch to Fast.",
+  errGpu: "The graphics device had a problem. Switch the backend to CPU in Advanced.",
+  errGeneric: "Something went wrong. Try again, or check Telemetry in Advanced if it keeps happening.",
+  tabModel: "Model",
+  tabGen: "Generation",
+  tabStore: "Storage",
+  tabLog: "Telemetry",
+  modelSectionTitle: "Model",
+  modelSectionDesc: "SHA-256 verified shards come from R2 and fail over to Hugging Face.",
+  m5Meta: "50M · 24 kHz · 261 MiB · Apache-2.0",
+  qwenMeta: "600M · 24 kHz · 766 MiB · Apache-2.0",
+  sovitsMeta: "303M · 32 kHz · 229 MiB · MIT",
+  qwenNote: "Shares the 12Hz codec with M5, so the codec is never downloaded twice.",
+  sovitsNote: "Runs cnhubert → eres2netv2 → t2s → sovits one stage at a time (under 4 GiB).",
+  variantLabel: "Precision",
+  cloneMode: "Clone mode",
+  qwenModeXvector: "x-vector",
+  qwenModeIcl: "ICL",
+  qwenModeHintXvector: "Qwen3 only. Speaker embedding alone, transcript optional.",
+  qwenModeHintIcl: "Qwen3 only. Reference audio plus transcript. Transcript required.",
+  backendSelectLabel: "Backend",
+  backendAuto: "Auto",
+  backendHint: "Auto checks WebGPU first and falls back to CPU.",
+  backendHintFirefox: "CPU is much faster in Firefox, so Auto picks CPU here. You can still choose WebGPU.",
+  codecLabel: "Shared 12Hz codec",
+  codecIdle: "Not loaded yet",
+  codecUnused: "Not used (integrated 32 kHz)",
+  loadLabel: "Load",
+  loadModelBtn: "Load now",
+  loadingModelBtn: "Loading…",
+  unloadBtn: "Unload",
+  trySampleBtn: "Run the sample end to end",
+  trySampleRunningBtn: "Running the sample…",
+  loadStatusIdle: "Not loaded yet.",
+  loadStatusInit: "Starting WASM and the backend…",
+  loadStatusDone: "Ready.",
+  loadCancelled: "Cancelled. Finished shards are still saved.",
+  statusSelected: "Selected",
+  statusLoaded: "Selected · loaded",
+  statusAvailable: "Switch",
+  presetLabel: "Reading prompt",
+  refTextLabel: "Reference transcript",
+  refTextOptional: "Reference transcript (optional for x-vector)",
+  refTextPlaceholder: "The exact words in the reference clip",
+  autoTrimLabel: "Auto-trim silence",
+  refWaveLabel: "Reference audio",
+  noAudioLoaded: "None yet",
+  sampleUrlSummary: "Reference URL",
+  loadUrlBtn: "Load",
+  targetLangLabel: "Target language",
+  targetLangAuto: "Auto (Korean / English)",
+  advancedSummary: "Sampling",
+  tempLabel: "Temperature",
+  topKLabel: "Top-K",
+  seedLabel: "Seed",
+  maxFramesLabel: "Max frames",
+  greedyLabel: "Greedy argmax",
+  storageSelectLabel: "Cache store",
+  storageAuto: "Auto",
+  savedFiles: "Saved files",
+  savedUnknown: "Unknown",
+  clearCacheBtn: "Clear saved files",
+  cacheCleared: "Cleared. Files will download again next time.",
+  endpointSettingsSummary: "Download URLs",
+  modelBaseLabel: "Primary URL (Cloudflare R2)",
+  modelMirrorLabel: "Mirror URL (Hugging Face)",
+  modelMirrorPlaceholder: "Leave empty to disable the mirror",
+  resetEndpointsBtn: "Reset URLs",
+  failoverHint: "If the primary fails, the mirror takes over automatically.",
+  stagesLabel: "Stages",
+  stageEncoding: "encoding",
+  stageGenerating: "generating",
+  stageDecoding: "decoding",
+  synthIdle: "Not run yet.",
+  synthCancelled: "Cancelled",
+  synthDone: "Done",
+  errorLabel: "Last error (raw)",
+  noError: "None",
+  tBackend: "Backend",
+  tSource: "Shard source",
+  tBreakdown: "R2 / HF / cache",
+  tFailovers: "Failovers",
+  tLoad: "Load",
+  tCache: "Cache / 12Hz codec",
+  tEncode: "Encode",
+  tLm: "LM",
+  tDecode: "Decode",
+  tRtf: "RTF",
+  tMem: "Peak WASM",
+  tSyncs: "LM syncs",
+  footerNote: "Everything runs locally in this browser. Only clone voices you own or have permission to use.",
+  backendIdle: "Idle",
+  cacheNotLoaded: "Cache: not loaded",
+  codecPending: "12Hz codec: pending",
+  sourcePending: "Source: not loaded",
+  sourceLabelPrefix: "Source",
+  unavailableSuffix: "unavailable",
+  defaultSuffix: "default",
+  cacheHitLabel: "Cache hit",
+  coldLoadLabel: "Cold load",
+};
+
+export type StringKey = keyof typeof EN;
+
+const KO: Record<StringKey, string> = {
+  appTitle: "목소리를 만들었음",
+  pageTitle: "목소리를 만들었음 - 이 기기 안에서 만드는 내 목소리",
+  appSubtitle: "Rust + Burn, WebGPU / WASM 로컬 추론",
+  stepsLabel: "진행 단계",
+  step1: "목소리",
+  step2: "문장",
+  step3: "듣기",
+  langLabel: "언어",
+  advanced: "고급 설정",
+  close: "닫기",
+  hearTitle: "먼저 들어 보세요",
+  hearDesc: "원래 목소리 다음에, 새로 만든 목소리가 나와요.",
+  hearOriginal: "원래 목소리",
+  hearMade: "새로 만든 목소리",
+  hearNowOriginal: "원래 목소리",
+  hearNowMade: "만든 목소리",
+  heardTitle: "어땠나요?",
+  heardDesc: "뒤쪽 문장은 이 사람이 말한 적 없는 말이에요.",
+  hearPlay: "샘플 듣기",
+  stop: "멈추기",
+  play: "재생",
+  refSectionTitle: "어떤 목소리로 할까요?",
+  waySample: "샘플 목소리",
+  waySampleDesc: "마이크 없이 바로",
+  wayRecord: "내 목소리 녹음",
+  wayRecordDesc: "문장 하나, 5초쯤",
+  wayFile: "파일 올리기",
+  wayFileDesc: "3~10초 녹음 파일",
+  sampleKo: "한국어 샘플",
+  sampleKoDesc: "4.7초",
+  sampleEn: "영어 샘플",
+  sampleEnDesc: "3.9초",
+  playSampleKo: "한국어 샘플 듣기",
+  playSampleEn: "영어 샘플 듣기",
+  sampleCredit: "샘플: Zeroth-Korean, LibriSpeech (CC BY 4.0)",
+  readThis: "이 문장을 소리 내어 읽어 주세요.",
+  recordStart: "녹음 시작",
+  recordStop: "녹음 끝내기",
+  recordAgain: "다시 녹음",
+  otherLine: "다른 문장",
+  playTake: "고른 목소리 듣기",
+  trimStart: "앞 자르기",
+  trimEnd: "뒤 자르기",
+  chooseFile: "파일 고르기",
+  fileHint: "WAV, MP3, M4A 등",
+  fileTranscript: "파일에서 한 말을 그대로 적어 주세요",
+  fileUnknown: "무슨 말인지 잘 모르겠어요",
+  fileLong: "10초까지만 써요. 그 안에서 한 말만 적어 주세요.",
+  next: "다음",
+  noteLocal: "목소리는 이 기기 밖으로 나가지 않아요. 내 목소리나 허락받은 목소리만 써 주세요.",
+  noteNeedRecord: "녹음을 마치면 다음으로 갈 수 있어요. 목소리는 이 기기 밖으로 나가지 않아요.",
+  noteNeedFile: "파일을 고르면 다음으로 갈 수 있어요. 파일은 이 기기 밖으로 나가지 않아요.",
+  noteNeedText: "파일에서 한 말을 적거나, 잘 모르겠다고 표시해 주세요.",
+  synthSectionTitle: "무슨 말을 할까요?",
+  targetTextPlaceholder: "여기에 문장을 써 주세요.",
+  sampleKoBtn: "인사",
+  sampleEnBtn: "영어로",
+  chipBirthday: "생일 축하",
+  chipNarration: "내레이션",
+  howLabel: "만드는 방식",
+  modeM5: "빠르게",
+  modeM5Desc: "처음이면 이걸로",
+  modeQwen: "자연스럽게",
+  modeQwenDesc: "10개 언어, 1분 넘게 걸려요",
+  modeGsv: "고음질",
+  modeGsvDesc: "32kHz, 조금 더 걸려요",
+  sizeSaved: "받아 둠",
+  sizeNeedsText: "파일에서 한 말을 적어야 해요",
+  speakLang: "말할 언어",
+  back: "이전",
+  synthesizeBtn: "목소리 만들기",
+  warnTitle: "이 기기에는 조금 무거워요",
+  warnBody: "메모리를 최대 약 3.8GB 쓰고 1분 넘게 걸려요. 도중에 화면이 새로 고쳐질 수도 있어요.",
+  warnGo: "그래도 만들기",
+  warnFast: "빠르게로 바꾸기",
+  noteHave: "받아 둔 파일로 만들어요. 새로 받을 것은 없어요.",
+  noteWarming: "문장을 쓰는 동안 미리 준비하고 있어요.",
+  noteReady: "바로 만들 수 있어요.",
+  noteCancelling: "그만두고 있어요…",
+  noteWarn: "위 안내를 먼저 확인해 주세요.",
+  workLoad: "필요한 파일을 받고 있어요",
+  workOpen: "받아 둔 파일을 열고 있어요",
+  workMake: "목소리를 만들고 있어요",
+  phaseGet: "파일 받기",
+  phaseOpen: "파일 열기",
+  phaseLearn: "목소리 익히기",
+  phaseSay: "문장 만들기",
+  phaseSound: "소리로 바꾸기",
+  progressLabel: "진행률",
+  noteStop: "그만둬도 받은 만큼은 남아서, 다음에 이어서 받아요.",
+  noteWork: "이 기기에서 만들고 있어요. 화면을 켜 두세요.",
+  cancelBtn: "그만두기",
+  outputSectionTitle: "다 됐어요",
+  compareLabel: "비교해서 듣기",
+  compareRef: "원래 목소리",
+  compareOut: "만든 목소리",
+  downloadWavBtn: "WAV로 저장",
+  outWaveLabel: "만든 목소리 파형",
+  changeVoice: "목소리 바꾸기",
+  changeText: "문장 바꿔 다시",
+  noteDone: "이 소리는 AI가 만들었어요. 다른 사람인 척하는 데 쓰지 말아 주세요.",
+  emptyTitle: "아직 만든 목소리가 없어요",
+  emptyDesc: "문장을 쓰고 만들기를 누르면 여기서 들을 수 있어요.",
+  writeSentence: "문장 쓰러 가기",
+  failTitle: "이번에는 만들지 못했어요",
+  retry: "다시 해 보기",
+  showLog: "자세히 보기",
+  errMicDenied: "마이크를 쓸 수 없어요. 브라우저에서 마이크를 허용한 뒤 다시 눌러 주세요.",
+  errMicMissing: "마이크를 찾지 못했어요. 연결을 확인하거나 파일을 올려 주세요.",
+  errMicBusy: "마이크를 켜지 못했어요. 다른 앱이 쓰고 있는지 확인해 주세요.",
+  errTooShort: "너무 짧아요. 문장을 끝까지 읽어 주세요.",
+  errTooQuiet: "소리가 거의 안 들려요. 마이크에 조금 더 가까이서 말해 주세요.",
+  errAudioFile: "이 파일은 열 수 없어요. WAV, MP3, M4A 파일로 다시 골라 주세요.",
+  errNetwork: "파일을 받지 못했어요. 인터넷 연결을 확인하고 다시 해 보세요. 받은 만큼은 남아 있어요.",
+  errStorage: "저장 공간이 모자라요. 공간을 비운 뒤 다시 해 보세요.",
+  errMemory: "메모리가 모자라요. 다른 탭을 닫거나 ‘빠르게’로 바꿔 보세요.",
+  errGpu: "그래픽 장치에서 문제가 생겼어요. 고급 설정에서 실행 장치를 CPU로 바꿔 보세요.",
+  errGeneric: "문제가 생겼어요. 다시 해 보고, 계속 안 되면 고급 설정의 측정 기록을 봐 주세요.",
+  tabModel: "모델·실행",
+  tabGen: "생성",
+  tabStore: "저장·주소",
+  tabLog: "측정 기록",
+  modelSectionTitle: "모델",
+  modelSectionDesc: "SHA-256을 확인한 샤드를 R2에서 받고, 막히면 Hugging Face로 바꿔요.",
+  m5Meta: "50M · 24 kHz · 261 MiB · Apache-2.0",
+  qwenMeta: "600M · 24 kHz · 766 MiB · Apache-2.0",
+  sovitsMeta: "303M · 32 kHz · 229 MiB · MIT",
+  qwenNote: "M5와 같은 12Hz 코덱을 써서, 코덱은 다시 받지 않아요.",
+  sovitsNote: "cnhubert → eres2netv2 → t2s → sovits를 한 단계씩 올려요 (4 GiB 미만).",
+  variantLabel: "양자화",
+  cloneMode: "복제 방식",
+  qwenModeXvector: "x-vector",
+  qwenModeIcl: "ICL",
+  qwenModeHintXvector: "Qwen3 전용. 화자 임베딩만 써서 대본이 없어도 돼요.",
+  qwenModeHintIcl: "Qwen3 전용. 참조 음성과 대본을 함께 써요. 대본이 필요해요.",
+  backendSelectLabel: "실행 장치",
+  backendAuto: "자동",
+  backendHint: "자동은 WebGPU를 먼저 확인하고, 없으면 CPU를 써요.",
+  backendHintFirefox: "Firefox에서는 CPU가 훨씬 빨라서 자동이 CPU를 골라요. WebGPU는 직접 고를 수 있어요.",
+  codecLabel: "공유 12Hz 코덱",
+  codecIdle: "아직 불러오지 않음",
+  codecUnused: "쓰지 않음 (32 kHz 통합형)",
+  loadLabel: "불러오기",
+  loadModelBtn: "지금 불러오기",
+  loadingModelBtn: "불러오는 중…",
+  unloadBtn: "메모리에서 내리기",
+  trySampleBtn: "샘플로 한 번에 실행",
+  trySampleRunningBtn: "샘플 실행 중…",
+  loadStatusIdle: "아직 불러오지 않았어요.",
+  loadStatusInit: "WASM과 실행 장치를 준비하고 있어요…",
+  loadStatusDone: "준비됐어요.",
+  loadCancelled: "그만뒀어요. 받은 샤드는 남아 있어요.",
+  statusSelected: "선택",
+  statusLoaded: "선택 · 로드됨",
+  statusAvailable: "전환",
+  presetLabel: "녹음용 문장",
+  refTextLabel: "참조 음성 대본",
+  refTextOptional: "참조 음성 대본 (x-vector는 없어도 됨)",
+  refTextPlaceholder: "참조 음성에서 실제로 한 말",
+  autoTrimLabel: "무음 자동 자르기",
+  refWaveLabel: "참조 음성",
+  noAudioLoaded: "아직 없음",
+  sampleUrlSummary: "참조 음성 URL",
+  loadUrlBtn: "불러오기",
+  targetLangLabel: "말할 언어",
+  targetLangAuto: "자동 (한국어 / 영어)",
+  advancedSummary: "샘플링",
+  tempLabel: "Temperature",
+  topKLabel: "Top-K",
+  seedLabel: "시드",
+  maxFramesLabel: "최대 프레임",
+  greedyLabel: "Greedy argmax",
+  storageSelectLabel: "저장 위치",
+  storageAuto: "자동",
+  savedFiles: "받아 둔 파일",
+  savedUnknown: "확인 안 됨",
+  clearCacheBtn: "받아 둔 파일 지우기",
+  cacheCleared: "지웠어요. 다음에는 다시 받아요.",
+  endpointSettingsSummary: "받는 주소",
+  modelBaseLabel: "기본 주소 (Cloudflare R2)",
+  modelMirrorLabel: "예비 주소 (Hugging Face)",
+  modelMirrorPlaceholder: "비워 두면 예비 주소를 쓰지 않아요",
+  resetEndpointsBtn: "주소 되돌리기",
+  failoverHint: "기본 주소가 막히면 예비 주소로 자동 전환해요.",
+  stagesLabel: "단계",
+  stageEncoding: "encoding",
+  stageGenerating: "generating",
+  stageDecoding: "decoding",
+  synthIdle: "아직 실행하지 않았어요.",
+  synthCancelled: "그만뒀어요",
+  synthDone: "완료",
+  errorLabel: "마지막 오류 원문",
+  noError: "없음",
+  tBackend: "실행 장치",
+  tSource: "파일 출처",
+  tBreakdown: "R2 / HF / 캐시",
+  tFailovers: "주소 전환",
+  tLoad: "불러오기",
+  tCache: "캐시 / 12Hz 코덱",
+  tEncode: "인코딩",
+  tLm: "LM",
+  tDecode: "디코딩",
+  tRtf: "RTF",
+  tMem: "최대 WASM",
+  tSyncs: "LM 동기화",
+  footerNote: "모든 계산은 이 브라우저 안에서 해요. 내 목소리나 허락받은 목소리만 복제해 주세요.",
+  backendIdle: "대기",
+  cacheNotLoaded: "캐시: 아직 없음",
+  codecPending: "12Hz 코덱: 대기",
+  sourcePending: "출처: 아직 없음",
+  sourceLabelPrefix: "출처",
+  unavailableSuffix: "아직 없음",
+  defaultSuffix: "기본",
+  cacheHitLabel: "캐시 적중",
+  coldLoadLabel: "새로 받음",
+};
+
+export const STRINGS: Record<UiLang, Record<StringKey, string>> = { en: EN, ko: KO };

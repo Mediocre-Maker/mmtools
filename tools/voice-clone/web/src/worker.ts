@@ -1,6 +1,7 @@
 import init, * as voiceWasm from "../../crates/voice-wasm/pkg/voice_wasm.js";
 import {
   clearVoiceCloneCache,
+  inspectShardCache,
   isSynthesisCancelled,
   loadVoiceCloneBundle,
   requestEngineCancel,
@@ -12,6 +13,7 @@ import type { SynthProgressEvent, WorkerRequest, WorkerResponse } from "./types.
 
 let wasmInitialized = false;
 let activeLoaded: LoadedBundleHandle | null = null;
+let activeLoadAbort: AbortController | null = null;
 
 function post(msg: WorkerResponse, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) {
@@ -40,6 +42,26 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     return;
   }
 
+  if (msg.type === "cancel_load") {
+    activeLoadAbort?.abort();
+    return;
+  }
+
+  if (msg.type === "probe_cache") {
+    try {
+      const report = await inspectShardCache({
+        models: msg.models,
+        modelBaseUrls: msg.modelBaseUrls,
+        fetchTimeoutMs: msg.fetchTimeoutMs,
+        storage: msg.storage,
+      });
+      post({ type: "cache_report", requestId: msg.requestId, report });
+    } catch {
+      post({ type: "cache_report", requestId: msg.requestId, report: null });
+    }
+    return;
+  }
+
   if (msg.type === "unload") {
     unloadLoadedBundle(activeLoaded);
     activeLoaded = null;
@@ -65,6 +87,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   }
 
   if (msg.type === "load_bundle") {
+    const abort = new AbortController();
+    activeLoadAbort = abort;
     try {
       await ensureWasm(msg.wasmUrl);
       const prev = activeLoaded;
@@ -81,6 +105,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         backend: msg.backend,
         storage: msg.storage,
         clearCache: msg.clearCache,
+        signal: abort.signal,
         onProgress: (p) => {
           post({
             type: "load_progress",
@@ -94,6 +119,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
               overallShardsLoaded: p.overallShardsLoaded ?? 0,
               overallTotalShards: p.overallTotalShards ?? 0,
               downloadedBytes: p.downloadedBytes ?? 0,
+              inflightBytes: p.inflightBytes ?? 0,
               cachedBytes: p.cachedBytes ?? 0,
               totalBytes: p.totalBytes ?? 0,
               codecShardsCached: p.codecShardsCached,
@@ -117,11 +143,19 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         manifestSummary: loaded.manifestSummary,
       });
     } catch (err) {
+      if (abort.signal.aborted) {
+        post({ type: "load_cancelled" });
+        return;
+      }
       post({
         type: "error",
         scope: "load",
         message: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (activeLoadAbort === abort) {
+        activeLoadAbort = null;
+      }
     }
     return;
   }

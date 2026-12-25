@@ -12,7 +12,7 @@ Clean-room MIT Rust + Burn `0.22.1` workspace for zero-shot TTS voice cloning (`
 - `crates/voice-wasm/`: Browser `wasm-bindgen` bindings for all three models (`M5-TTS-50M`, `Qwen3-TTS-0.6B` in `x-vector`/`ICL` modes, and staged `GPT-SoVITS v2ProPlus` at 32 kHz) — `burn-wgpu` WebGPU primary with `burn-flex` CPU fallback, GPU-resident token selection & batched `into_data_async()` readbacks, stage progress callbacks, cooperative cancellation, incremental `push_*_shard` / stage-scoped `gsv_*` loading, clean `unload_lm`/`unload_all` teardown, and `js/loader.js` Web Worker-friendly Cache API / IndexedDB deduplicating loader with R2 -> HF failover and shared 12Hz codec telemetry.
 - `patches/gemm-f16/`: Clean-room MIT `gemm-f16 0.19.0` shim delegating to `gemm-f32`, avoiding missing `#[target_feature(enable = "fp16")]` annotations in upstream `gemm-common 0.19.0` on aarch64 under Rust 1.99+ without requiring global `+fp16`.
 - `scripts/`: Clean-room MIT Python (`uv`) baseline, Golden Test fixture exporter, and zero-dependency `scripts/wasm-smoke/` browser E2E verification harness.
-- `web/`: Embed-ready Vite + TypeScript + Web Worker interactive 3-model browser demo (`M5-TTS-50M` 24 kHz <-> `Qwen3-TTS-0.6B` 24 kHz <-> `GPT-SoVITS v2ProPlus` 32 kHz model switcher, `x-vector` / `ICL` mode toggle with prefilled reference transcript, 4-stage `cnhubert -> eres2netv2 -> t2s -> sovits` progress stepper & native-SR reference WAV encoding for GPT-SoVITS, language selector, `EN`/`KO` UI toggle, 1-click CC-BY-4.0 sample voice across all three models, mic recording/upload/URL reference loader, auto/manual waveform trim, prominent Shared 12Hz Codec `6/6` cache-hit telemetry, live stage progress, cooperative cancel, 24 kHz/32 kHz WAV download, Worker recycling on switch).
+- `web/`: Embed-ready Vite + TypeScript + Web Worker demo laid out as three steps (**Voice -> Text -> Listen**) with a "Hear it first" strip that plays a real before/after pair without downloading a model, plus an **Advanced** drawer (Model, Generation, Storage, Telemetry) holding every engineering control: 3-model switcher (`M5-TTS-50M` 24 kHz, `Qwen3-TTS-0.6B` 24 kHz, `GPT-SoVITS v2ProPlus` 32 kHz), `x-vector` / `ICL`, backend, cache store, endpoints, sampling, reference URL and transcript, shared-codec status, and stage telemetry. English and Korean UI.
 
 ## Quantized Chunked Packaging (`schema_version = 2`)
 
@@ -113,7 +113,8 @@ cargo run --release -p voice-cli -- verify-golden \
 
 ```bash
 cd tools/voice-clone/crates/voice-wasm
-wasm-pack build --target web --release
+# The remap keeps local home paths out of panic messages in the public binary.
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" wasm-pack build --target web --release
 
 # Serve the built pkg/, JS streaming loader, exported Q4 bundle, and reference clips locally
 python3 ../../scripts/wasm-smoke/server.py \
@@ -132,7 +133,8 @@ Open `http://127.0.0.1:8765/?backend=auto&storage=auto&lang=en&seed=42&autorun=1
 ```bash
 # 1. Build the WebAssembly package (ignored by git)
 cd tools/voice-clone/crates/voice-wasm
-wasm-pack build --target web --release
+# The remap keeps local home paths out of panic messages in the public binary.
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" wasm-pack build --target web --release
 
 # 2. Prepare a Q4 model bundle (e.g. served under /model/q4/)
 cd ../..
@@ -156,10 +158,21 @@ npm run build
 
 Useful URL query overrides: `?model=m5-tts-50m|qwen3-tts-0.6b|gpt-sovits-v2proplus`, `?mode=xvector|icl`, `?modelBase=<url>`, `?modelMirror=<url>` (pass empty `?modelMirror=` to disable mirror failover), `?fetchTimeoutMs=<ms>`, `?variant=q4|q8|f16`, `?backend=auto|webgpu|cpu`, `?storage=auto|cache-api|indexeddb`, `?lang=en|ko`, `?sampleRefUrl=<url>&sampleTranscript=<text>`, and `?targetText=<text>`.
 
-### Instant Sample Voice & Failover Publishing
+### How the demo behaves
 
-- **One-click sample UX**: Bundles trimmed CC-BY-4.0 English (`3.92 s`) and Korean (`4.68 s`) reference clips under `web/public/samples/` powering **"Try with Sample Voice (No Mic Needed)"** without microphone permissions. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for full attribution, transcripts, and SHA-256 digests.
-- **R2 + Hugging Face failover**: `crates/voice-wasm/js/loader.js` automatically fails over from Primary (Cloudflare R2) to Mirror (Hugging Face Hub) on network errors, `AbortController` timeouts (`15 s` default), HTTP `403`/`408`/`429`/`5xx`, invalid manifests, or SHA-256 mismatches, while caching strictly by content hash. Both URLs can be overridden or reset to defaults inside the UI's Endpoint & Failover Settings drawer.
+- **Hear it first**: `web/public/samples/*-preview-*.mp3` (about 60-70 kB per language) hold the built-in reference and an M5-TTS-50M clone of it. No model, WASM, or microphone is needed to play them.
+- **Transcripts follow the voice**: a recording takes the exact line shown on screen, an uploaded file starts with an empty transcript, and "I'm not sure what it says" switches to Qwen3 `x-vector`, which needs none. A voice never keeps another voice's words.
+- **Downloads**: nothing is fetched until the user asks. The worker reports which shards are already saved (`probe_cache`), Cancel aborts the in-flight request and restarts the worker (`cancel_load`), and verified shards are kept so the next attempt resumes. On return visits, saved files are opened while the user writes.
+- **Qwen3 on phones** is allowed after an inline notice about download size, memory (about 3.8 GB at peak), and time. The app never uses `alert`, `confirm`, or `window.open`, which sandboxed embeds block.
+- **`auto` backend**: WebGPU first, then CPU. Firefox is the exception: M5-TTS-50M measured RTF 19.5-20.3x on Firefox WebGPU against 5.0x on Firefox CPU (separate sessions on one host), so `auto` picks CPU there. WebGPU can still be selected by hand.
+- **Time estimates** come from this device's own past runs, kept in `localStorage`. Failures show a plain message; the raw error stays in Advanced -> Telemetry.
+
+Run the web tests (no browser or weights needed) with `npm test` in `web/`.
+
+### Sample Voice & Failover Publishing
+
+- **Built-in sample voices**: Bundles trimmed CC-BY-4.0 English (`3.92 s`) and Korean (`4.68 s`) reference clips under `web/public/samples/`, so the whole flow works without microphone permissions. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for full attribution, transcripts, and SHA-256 digests.
+- **R2 + Hugging Face failover**: `crates/voice-wasm/js/loader.js` automatically fails over from Primary (Cloudflare R2) to Mirror (Hugging Face Hub) on network errors, `AbortController` timeouts (`15 s` default), HTTP `403`/`408`/`429`/`5xx`, invalid manifests, or SHA-256 mismatches, while caching strictly by content hash. Both URLs can be overridden or reset to defaults in the UI under Advanced -> Storage.
 - **Secret-free publishing & ops guide**: Use `scripts/publish_r2.py`, `scripts/publish_hf.py` (both support credential-free `--dry-run`), and `scripts/r2-cors.json` as documented in [DEPLOYMENT.md](./DEPLOYMENT.md).
 
 ## Build & Target Verification
@@ -167,7 +180,7 @@ Useful URL query overrides: `?model=m5-tts-50m|qwen3-tts-0.6b|gpt-sovits-v2propl
 ```bash
 RUSTFLAGS="-D warnings" cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cd crates/voice-wasm && wasm-pack build --target web --release
+cd crates/voice-wasm && RUSTFLAGS="--remap-path-prefix=$HOME=/build" wasm-pack build --target web --release
 ```
 
 Model weights, binary shards, `pkg/`, `.wasm` outputs, and synthesized audio files are excluded by `.gitignore`. Only clone voices you own or have explicit permission to use.

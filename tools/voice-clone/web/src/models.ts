@@ -3,6 +3,7 @@ import {
   DEFAULT_MIRROR_MODEL_URL,
   DEFAULT_PRIMARY_MODEL_URL,
   SHARED_CODEC_12HZ_SHA256,
+  autoBackendPrefersCpu,
   fetchJsonWithFailover,
   normalizeModelEndpoints,
 } from "voice-clone-loader";
@@ -13,6 +14,7 @@ export {
   DEFAULT_MIRROR_MODEL_URL,
   DEFAULT_PRIMARY_MODEL_URL,
   SHARED_CODEC_12HZ_SHA256,
+  autoBackendPrefersCpu,
 };
 
 export interface ModelRegistryEntry {

@@ -2,549 +2,351 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Voice Clone Studio — Local WebGPU &amp; WASM</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#020629" />
+    <meta name="color-scheme" content="dark" />
+    <title>Made a Voice</title>
+    <link
+      rel="preload"
+      href="/fonts/NeoDunggeunmoPro-Regular.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
     <link rel="stylesheet" href="./src/styles.css" />
   </head>
   <body>
-    <div class="app-shell">
-      <header class="topbar">
-        <div class="brand-group">
-          <div class="brand-mark" aria-hidden="true">
-            <span></span><span></span><span></span><span></span><span></span>
+    <svg width="0" height="0" class="sprite" aria-hidden="true" shape-rendering="crispEdges">
+      <symbol id="i-play" viewBox="0 0 8 8"><path d="M2 0h2v1h1v1h1v1h1v2H6v1H5v1H4v1H2z" /></symbol>
+      <symbol id="i-stop" viewBox="0 0 8 8"><path d="M1 1h2v6H1zM5 1h2v6H5z" /></symbol>
+      <symbol id="i-voice" viewBox="0 0 16 16"><path d="M1 6h2v4H1zM4 4h2v8H4zM7 1h2v14H7zM10 5h2v6h-2zM13 7h2v2h-2z" /></symbol>
+      <symbol id="i-mic" viewBox="0 0 16 16"><path d="M6 1h4v1h1v7h-1v1H6V9H5V2h1zM3 7h1v3h1v1h1v1h4v-1h1v-1h1V7h1v4h-1v1h-1v1H9v1h2v1H5v-1h2v-1H5v-1H4v-1H3z" /></symbol>
+      <symbol id="i-file" viewBox="0 0 16 16"><path d="M3 1h7v1h1v1h1v1h1v11H3zM7 5v1H6v1H5v1h2v4h2V8h2V7h-1V6H9V5z" fill-rule="evenodd" /></symbol>
+      <symbol id="i-gear" viewBox="0 0 16 16"><path d="M1 3h8V2h3v1h3v2h-3v1H9V5H1zM1 11h3v-1h3v1h8v2H7v1H4v-1H1z" /></symbol>
+      <symbol id="i-check" viewBox="0 0 8 8"><path d="M6 1h1v2H6v1H5v1H4v1H3v1H2V6H1V4h1v1h1V4h1V3h1V2h1z" /></symbol>
+    </svg>
+
+    <div class="app" id="app">
+      <header class="top" id="top-bar">
+        <h1 class="brand" id="app-title" data-t="appTitle"></h1>
+        <nav data-ta="stepsLabel">
+          <ol class="steps" id="steps">
+            <li><button type="button" data-go="1"><b>1</b><span data-t="step1"></span></button></li>
+            <li><button type="button" data-go="2"><b>2</b><span data-t="step2"></span></button></li>
+            <li><button type="button" data-go="3"><b>3</b><span data-t="step3"></span></button></li>
+          </ol>
+        </nav>
+        <div class="tools">
+          <div class="lang" role="group" data-ta="langLabel">
+            <button type="button" id="lang-btn-ko" lang="ko">한국어</button>
+            <button type="button" id="lang-btn-en" lang="en">EN</button>
           </div>
-          <div class="brand-copy">
-            <h1 id="app-title">Voice Clone Studio</h1>
-            <p id="app-subtitle" class="subtitle">
-              Local browser zero-shot TTS via Rust + Burn WebGPU &amp; WASM
-            </p>
-          </div>
-        </div>
-        <div class="topbar-actions">
-          <span id="backend-badge" class="pill pill-idle">Backend: Idle</span>
-          <div class="lang-toggle" role="group" aria-label="UI language">
-            <button id="lang-btn-en" class="lang-btn active" type="button" data-ui-lang="en">
-              EN
-            </button>
-            <button id="lang-btn-ko" class="lang-btn" type="button" data-ui-lang="ko">
-              한국어
-            </button>
-          </div>
+          <button type="button" class="gear" id="open-advanced-btn" aria-haspopup="dialog" data-ta="advanced">
+            <svg aria-hidden="true"><use href="#i-gear" /></svg><span data-t="advanced"></span>
+          </button>
         </div>
       </header>
 
-      <section class="card quick-try-card" aria-labelledby="quick-try-title">
-        <div class="quick-try-head">
-          <div class="quick-try-copy">
-            <h2 id="quick-try-title">Instant Demo (No Microphone Needed)</h2>
-            <p id="quick-try-desc" class="muted">
-              Clone a built-in CC-BY-4.0 English or Korean clip and synthesize immediately.
-            </p>
-          </div>
-          <div class="quick-try-controls">
-            <div class="sample-selector" role="group" aria-label="Built-in sample voice">
-              <button id="quick-sample-en-btn" class="lang-btn active" type="button" data-sample-lang="en">
-                EN Sample Voice (3.9s)
-              </button>
-              <button id="quick-sample-ko-btn" class="lang-btn" type="button" data-sample-lang="ko">
-                KO Sample Voice (4.7s)
-              </button>
-            </div>
-            <button id="try-sample-btn" class="btn btn-cta btn-lg" type="button">
-              Try with Sample Voice (No Mic Needed)
-            </button>
-          </div>
-        </div>
-        <p id="load-privacy-note" class="privacy-note">
-          ~261 MiB one-time download · cached in your browser · 100% local, your voice is never uploaded
-        </p>
-      </section>
-
-      <section class="card model-panel" aria-labelledby="model-section-title">
-        <div class="section-head">
+      <main id="main">
+        <!-- 1. Voice -->
+        <section class="step" id="step-1" aria-labelledby="ref-section-title">
           <div>
-            <h2 id="model-section-title">Model &amp; Runtime</h2>
-            <p id="model-section-desc" class="muted">
-              Stream SHA-256 verified shards once with automatic R2 -&gt; Hugging Face failover and shared 12Hz codec reuse.
-            </p>
-          </div>
-          <div id="cache-badges" class="badge-row">
-            <span id="shard-source-badge" class="pill pill-neutral">Source: Not loaded</span>
-            <span id="cache-hit-badge" class="pill pill-neutral">Cache: Not loaded</span>
-            <span id="shared-codec-badge" class="pill pill-neutral">12Hz Codec: Pending</span>
-          </div>
-        </div>
-
-        <div id="model-grid" class="model-grid" role="list">
-          <article
-            id="model-card-m5"
-            class="model-card selectable active selected"
-            role="button"
-            tabindex="0"
-            aria-pressed="true"
-            data-model-id="m5-tts-50m"
-          >
-            <div class="model-card-top">
-              <div>
-                <h3 class="model-name">M5-TTS-50M-VoiceClone</h3>
-                <p id="m5-meta" class="model-meta">50M params · EN / KO · WebGPU &amp; CPU</p>
+            <div class="hear">
+              <button type="button" class="play" id="preview-play-btn"><svg aria-hidden="true"><use href="#i-play" /></svg></button>
+              <div class="hear-copy">
+                <h2 class="h" id="quick-try-title"></h2>
+                <p id="quick-try-desc"></p>
               </div>
-              <span id="m5-status-pill" class="pill pill-ok">Selected</span>
-            </div>
-            <div class="variant-row">
-              <label id="variant-label" for="variant-select">Precision</label>
-              <select id="variant-select" class="select-input">
-                <option value="q4">Q4 (default)</option>
-                <option value="q8" disabled>Q8 (unavailable)</option>
-                <option value="f16" disabled>F16 (unavailable)</option>
-              </select>
-            </div>
-          </article>
-
-          <article
-            id="model-card-qwen3"
-            class="model-card selectable"
-            role="button"
-            tabindex="0"
-            aria-pressed="false"
-            data-model-id="qwen3-tts-0.6b"
-          >
-            <div class="model-card-top">
-              <div>
-                <h3 class="model-name">Qwen3-TTS-12Hz-0.6B-Base</h3>
-                <p id="qwen-meta" class="model-meta">600M params · 10 langs · x-vector &amp; ICL</p>
+              <div class="duo">
+                <figure><figcaption data-t="hearOriginal"></figcaption><div class="wave"><canvas id="preview-ref-canvas" aria-hidden="true"></canvas></div></figure>
+                <figure><figcaption data-t="hearMade"></figcaption><div class="wave"><canvas id="preview-clone-canvas" aria-hidden="true"></canvas></div></figure>
               </div>
-              <span id="qwen-status-pill" class="pill pill-accent">Available · Switch</span>
             </div>
-            <div class="qwen-controls-row">
-              <div class="mode-toggle" role="group" aria-label="Qwen3 cloning mode">
-                <button
-                  id="qwen-mode-xvector-btn"
-                  class="lang-btn active"
-                  type="button"
-                  data-clone-mode="xvector"
-                >
-                  x-vector
-                </button>
-                <button
-                  id="qwen-mode-icl-btn"
-                  class="lang-btn"
-                  type="button"
-                  data-clone-mode="icl"
-                >
-                  ICL
-                </button>
-              </div>
-              <select id="qwen-variant-select" class="select-input compact-select" aria-label="Qwen3 precision">
-                <option value="q4">Q4 (default)</option>
-                <option value="q8" disabled>Q8 (unavailable)</option>
-                <option value="f16" disabled>F16 (unavailable)</option>
-              </select>
-            </div>
-            <p id="qwen-mode-hint" class="model-note">
-              x-vector: Speaker embedding only (transcript optional).
-            </p>
-            <p id="qwen-note" class="model-note">
-              Shares the exact 12Hz audio codec cache (0 B codec re-download).
-            </p>
-          </article>
-
-          <article
-            id="model-card-gptsovits"
-            class="model-card selectable"
-            role="button"
-            tabindex="0"
-            aria-pressed="false"
-            data-model-id="gpt-sovits-v2proplus"
-          >
-            <div class="model-card-top">
-              <div>
-                <h3 class="model-name">GPT-SoVITS v2ProPlus</h3>
-                <p id="sovits-meta" class="model-meta">303M params · 32 kHz · EN / KO · MIT</p>
-              </div>
-              <span id="sovits-status-pill" class="pill pill-accent">Available · Switch</span>
-            </div>
-            <div class="variant-row">
-              <label id="sovits-variant-label" for="sovits-variant-select">Precision</label>
-              <select id="sovits-variant-select" class="select-input compact-select" aria-label="GPT-SoVITS precision">
-                <option value="q4">Q4 (default)</option>
-                <option value="q8" disabled>Q8 (unavailable)</option>
-                <option value="f16" disabled>F16 (unavailable)</option>
-              </select>
-            </div>
-            <p id="sovits-note" class="model-note">
-              Stage-by-stage &lt; 4 GiB runtime (cnhubert -&gt; eres2netv2 -&gt; t2s -&gt; sovits · 10 shards · ~229 MiB).
-            </p>
-          </article>
-        </div>
-
-        <div id="shared-codec-banner" class="shared-codec-banner pending" role="status" aria-live="polite">
-          <span id="shared-codec-banner-text">
-            Shared 12Hz Codec: Pending · Load M5-TTS-50M or Qwen3-TTS-0.6B once to reuse all 6 shards (147.3 MiB) with 0 B re-download.
-          </span>
-          <span id="shared-codec-banner-detail" class="mono muted">codec_id: qwen3-tts-tokenizer-12hz-v2</span>
-        </div>
-
-        <div class="loader-controls">
-          <div class="field">
-            <label id="backend-select-label" for="backend-select">Backend</label>
-            <select id="backend-select" class="select-input">
-              <option value="auto">Auto (WebGPU -&gt; CPU)</option>
-              <option value="webgpu">WebGPU</option>
-              <option value="cpu">CPU (WASM)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label id="storage-select-label" for="storage-select">Cache Store</label>
-            <select id="storage-select" class="select-input">
-              <option value="auto">Auto (Cache API -&gt; IDB)</option>
-              <option value="cache-api">Cache API</option>
-              <option value="indexeddb">IndexedDB</option>
-            </select>
-          </div>
-          <div class="loader-buttons">
-            <button id="load-model-btn" class="btn btn-primary" type="button">
-              Load Model
-            </button>
-            <button id="clear-cache-btn" class="btn btn-secondary" type="button">
-              Clear Cache
-            </button>
-          </div>
-          <p id="loader-privacy-copy" class="privacy-inline muted">
-            ~261 MiB one-time download · cached in your browser · 100% local, your voice is never uploaded
-          </p>
-        </div>
-
-        <details class="collapsible settings-details" id="endpoint-settings-details">
-          <summary id="endpoint-settings-summary">Endpoint &amp; Failover Settings (R2 + Hugging Face)</summary>
-          <div class="endpoint-grid">
-            <div class="field">
-              <label id="model-base-label" for="model-base-input">Primary Base URL (Cloudflare R2)</label>
-              <input
-                id="model-base-input"
-                class="text-input mono"
-                type="text"
-                spellcheck="false"
-                placeholder="https://models.mediocremaker.org/voice-clone"
-              />
-            </div>
-            <div class="field">
-              <label id="model-mirror-label" for="model-mirror-input">Mirror Fallback URL (Hugging Face Hub)</label>
-              <input
-                id="model-mirror-input"
-                class="text-input mono"
-                type="text"
-                spellcheck="false"
-                placeholder="Leave empty to disable mirror failover"
-              />
-            </div>
-            <div class="endpoint-actions">
-              <button id="reset-endpoints-btn" class="btn btn-secondary" type="button">
-                Reset to Defaults
-              </button>
-            </div>
-          </div>
-        </details>
-
-        <div class="progress-panel">
-          <div class="progress-meta">
-            <span id="load-status-text">Model not loaded yet.</span>
-            <span id="load-progress-detail" class="mono muted">0 / 0 shards · 0.0 / 0.0 MiB</span>
-          </div>
-          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="load-progress-track">
-            <div id="load-progress-bar" class="progress-fill" style="width: 0%"></div>
-          </div>
-        </div>
-        <div id="error-banner" class="error-banner hidden" role="alert"></div>
-      </section>
-
-      <main class="studio-grid">
-        <section class="card" aria-labelledby="ref-section-title">
-          <div class="section-head">
-            <div>
-              <span class="step-tag">01</span>
-              <h2 id="ref-section-title">Reference Voice</h2>
-            </div>
-            <span id="ref-format-badge" class="pill pill-neutral mono">24 kHz · Mono</span>
+            <div class="edge" id="hear-edge" aria-hidden="true"></div>
           </div>
 
-          <div class="field">
-            <label id="preset-label" for="ref-preset-select">Reading Prompt Preset (3–10 s)</label>
-            <select id="ref-preset-select" class="select-input"></select>
-          </div>
-
-          <div class="field">
-            <label id="ref-text-label" for="ref-text-input">Reference Transcript</label>
-            <textarea
-              id="ref-text-input"
-              class="textarea-input"
-              rows="2"
-              placeholder="Exact words spoken in the reference clip."
-            ></textarea>
-          </div>
-
-          <div class="ref-actions">
-            <button id="mic-btn" class="btn btn-secondary" type="button">
-              Record Mic
-            </button>
-            <span id="mic-timer" class="mono muted hidden">00:00.0</span>
-            <label class="btn btn-secondary file-label" for="ref-file-input">
-              <span id="upload-btn-text">Upload Audio</span>
-              <input
-                id="ref-file-input"
-                type="file"
-                accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac,.webm"
-                class="sr-only"
-              />
-            </label>
-          </div>
-
-          <details class="collapsible sample-url-details">
-            <summary id="sample-url-summary">Load reference from URL</summary>
-            <div class="sample-url-row">
-              <input
-                id="sample-url-input"
-                class="text-input"
-                type="text"
-                spellcheck="false"
-                placeholder="https://example.com/ref.wav"
-              />
-              <button id="load-sample-url-btn" class="btn btn-secondary" type="button">
-                Load URL
-              </button>
+          <div class="pick">
+            <h2 class="h" id="ref-section-title" tabindex="-1" data-t="refSectionTitle"></h2>
+            <div class="ways" role="radiogroup" aria-labelledby="ref-section-title">
+              <button type="button" class="way" role="radio" id="source-sample-btn" data-source="sample"><svg aria-hidden="true"><use href="#i-voice" /></svg><strong data-t="waySample"></strong><span data-t="waySampleDesc"></span></button>
+              <button type="button" class="way" role="radio" id="source-record-btn" data-source="record"><svg aria-hidden="true"><use href="#i-mic" /></svg><strong data-t="wayRecord"></strong><span data-t="wayRecordDesc"></span></button>
+              <button type="button" class="way" role="radio" id="source-file-btn" data-source="file"><svg aria-hidden="true"><use href="#i-file" /></svg><strong data-t="wayFile"></strong><span data-t="wayFileDesc"></span></button>
             </div>
-          </details>
 
-          <div class="waveform-card">
-            <div class="waveform-head">
-              <span id="ref-wave-label" class="muted">Reference Waveform</span>
-              <span id="ref-duration-label" class="mono muted">No audio loaded</span>
-            </div>
-            <div class="canvas-wrap">
-              <canvas id="ref-waveform-canvas" height="88"></canvas>
-            </div>
-            <div class="trim-controls">
-              <label class="checkbox-label">
-                <input id="auto-trim-checkbox" type="checkbox" checked />
-                <span id="auto-trim-label">Auto-trim silence</span>
-              </label>
-              <span id="ref-source-info" class="mono muted"></span>
-            </div>
-            <div class="trim-sliders">
-              <div class="slider-field">
-                <div class="slider-label-row">
-                  <label id="trim-start-label" for="trim-start-range">Trim Start</label>
-                  <span id="trim-start-val" class="mono">0.00 s</span>
+            <div class="panel" id="source-panel">
+              <div class="voices" data-panel="sample" role="radiogroup" data-ta="waySample">
+                <div class="voice">
+                  <button type="button" class="mini" id="play-sample-ko-btn" data-play-sample="ko" data-ta="playSampleKo"><svg aria-hidden="true"><use href="#i-play" /></svg></button>
+                  <button type="button" class="choose" role="radio" id="quick-sample-ko-btn"><span><strong data-t="sampleKo"></strong><small data-t="sampleKoDesc"></small></span><span class="wave"><canvas id="sample-ko-canvas" aria-hidden="true"></canvas></span><i class="dot"></i></button>
                 </div>
-                <input
-                  id="trim-start-range"
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  value="0"
-                  disabled
-                />
-              </div>
-              <div class="slider-field">
-                <div class="slider-label-row">
-                  <label id="trim-end-label" for="trim-end-range">Trim End</label>
-                  <span id="trim-end-val" class="mono">0.00 s</span>
+                <div class="voice">
+                  <button type="button" class="mini" id="play-sample-en-btn" data-play-sample="en" data-ta="playSampleEn"><svg aria-hidden="true"><use href="#i-play" /></svg></button>
+                  <button type="button" class="choose" role="radio" id="quick-sample-en-btn"><span><strong data-t="sampleEn"></strong><small data-t="sampleEnDesc"></small></span><span class="wave"><canvas id="sample-en-canvas" aria-hidden="true"></canvas></span><i class="dot"></i></button>
                 </div>
-                <input
-                  id="trim-end-range"
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  value="1"
-                  disabled
-                />
               </div>
+              <p class="credit" data-panel="sample" data-t="sampleCredit"></p>
+
+              <div data-panel="record" id="record-ask">
+                <p class="sub" data-t="readThis"></p>
+                <p class="say" id="record-line"></p>
+              </div>
+              <div class="row" data-panel="record" id="record-controls">
+                <button type="button" class="key" id="mic-btn"><i class="rec-dot"></i><span id="mic-btn-text"></span></button>
+                <button type="button" class="quiet" id="other-line-btn" data-t="otherLine"></button>
+                <span class="time hidden" id="mic-timer">0.0</span>
+                <div class="wave live-wave hidden" id="live-wave"><canvas id="live-canvas" aria-hidden="true"></canvas></div>
+              </div>
+
+              <div class="row" data-panel="file">
+                <button type="button" class="key" id="choose-file-btn"><span id="upload-btn-text" data-t="chooseFile"></span></button>
+                <input id="ref-file-input" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac,.webm" hidden />
+                <span class="sub file-name" id="file-name"></span>
+              </div>
+
+              <div id="take" class="take-box" hidden>
+                <div class="take">
+                  <button type="button" class="mini" id="play-ref-btn"><svg aria-hidden="true"><use href="#i-play" /></svg></button>
+                  <div class="wave" id="ref-wave"><canvas id="ref-waveform-canvas" aria-hidden="true"></canvas></div>
+                  <span class="time" id="ref-duration-label"></span>
+                </div>
+                <div class="trim">
+                  <label><span id="trim-start-label" data-t="trimStart"></span><input id="trim-start-range" type="range" min="0" max="1" step="0.01" value="0" disabled /><output id="trim-start-val" class="time">0.00 s</output></label>
+                  <label><span id="trim-end-label" data-t="trimEnd"></span><input id="trim-end-range" type="range" min="0" max="1" step="0.01" value="1" disabled /><output id="trim-end-val" class="time">0.00 s</output></label>
+                  <button type="button" class="quiet" id="record-again-btn" data-t="recordAgain"></button>
+                </div>
+                <audio id="ref-audio" preload="metadata"></audio>
+              </div>
+
+              <div data-panel="file" id="file-words" hidden>
+                <label class="lab" for="file-transcript" data-t="fileTranscript"></label>
+                <textarea class="well" id="file-transcript" rows="2"></textarea>
+                <p class="sub small" id="file-long-note" data-t="fileLong" hidden></p>
+                <label class="check"><input type="checkbox" id="unknown-words-checkbox" /><span data-t="fileUnknown"></span></label>
+              </div>
+
+              <p class="problem" id="voice-problem" role="alert" hidden></p>
             </div>
-            <audio id="ref-audio" class="audio-player" controls preload="metadata"></audio>
           </div>
         </section>
 
-        <div class="right-column">
-          <section class="card" aria-labelledby="synth-section-title">
-            <div class="section-head">
-              <div>
-                <span class="step-tag">02</span>
-                <h2 id="synth-section-title">Target Synthesis</h2>
+        <!-- 2. Text -->
+        <section class="step" id="step-2" aria-labelledby="synth-section-title" hidden>
+          <div class="write">
+            <h2 class="h" id="synth-section-title" tabindex="-1" data-t="synthSectionTitle"></h2>
+            <label class="sr" id="target-text-label" for="target-text-input" data-t="synthSectionTitle"></label>
+            <textarea class="well" id="target-text-input" data-tp="targetTextPlaceholder"></textarea>
+            <div class="under">
+              <div class="chips" id="chips">
+                <button type="button" class="chip" id="sample-ko-btn" data-t="sampleKoBtn"></button>
+                <button type="button" class="chip" id="chip-birthday-btn" data-t="chipBirthday"></button>
+                <button type="button" class="chip" id="chip-narration-btn" data-t="chipNarration"></button>
+                <button type="button" class="chip" id="sample-en-btn" data-t="sampleEnBtn"></button>
               </div>
-              <div class="quick-samples">
-                <label id="target-lang-label" class="sr-only" for="target-lang-select">Language</label>
-                <select id="target-lang-select" class="select-input compact-select" aria-label="Target language">
-                  <option value="auto">Auto (EN / KO)</option>
-                  <option value="English">English</option>
-                  <option value="Korean">Korean</option>
-                  <option value="Chinese">Chinese</option>
-                  <option value="Japanese">Japanese</option>
-                  <option value="German">German</option>
-                  <option value="French">French</option>
-                  <option value="Spanish">Spanish</option>
-                  <option value="Portuguese">Portuguese</option>
-                  <option value="Russian">Russian</option>
-                  <option value="Italian">Italian</option>
-                </select>
-                <button id="sample-en-btn" class="chip-btn" type="button">EN Sample</button>
-                <button id="sample-ko-btn" class="chip-btn" type="button">KO Sample</button>
-              </div>
+              <label class="speak" id="speak-lang" hidden><span data-t="speakLang"></span><select class="in" id="speak-lang-select"></select></label>
+              <span class="len" id="speech-length"></span>
             </div>
-
-            <div class="field">
-              <label id="target-text-label" for="target-text-input">Target Text (English or Korean)</label>
-              <textarea
-                id="target-text-input"
-                class="textarea-input"
-                rows="2"
-                placeholder="Type English or Korean speech to synthesize."
-              ></textarea>
+            <div class="how" role="radiogroup" data-ta="howLabel">
+              <button type="button" class="mode" role="radio" id="mode-m5-btn" data-mode="m5-tts-50m"><strong data-t="modeM5"></strong><span data-t="modeM5Desc"></span><span class="size"></span></button>
+              <button type="button" class="mode" role="radio" id="mode-qwen-btn" data-mode="qwen3-tts-0.6b"><strong data-t="modeQwen"></strong><span data-t="modeQwenDesc"></span><span class="size"></span></button>
+              <button type="button" class="mode" role="radio" id="mode-gsv-btn" data-mode="gpt-sovits-v2proplus"><strong data-t="modeGsv"></strong><span data-t="modeGsvDesc"></span><span class="size"></span></button>
             </div>
-
-            <details class="collapsible" id="advanced-details">
-              <summary id="advanced-summary">Advanced sampling controls</summary>
-              <div class="advanced-grid">
-                <div class="field">
-                  <label id="temp-label" for="temp-input">Temperature</label>
-                  <input id="temp-input" class="text-input mono" type="number" min="0" max="5" step="0.05" value="0.9" />
-                </div>
-                <div class="field">
-                  <label id="topk-label" for="topk-input">Top-K</label>
-                  <input id="topk-input" class="text-input mono" type="number" min="1" max="2048" step="1" value="10" />
-                </div>
-                <div class="field">
-                  <label id="seed-label" for="seed-input">Seed</label>
-                  <input id="seed-input" class="text-input mono" type="number" min="0" step="1" value="42" />
-                </div>
-                <div class="field">
-                  <label id="max-frames-label" for="max-frames-input">Max Frames</label>
-                  <input id="max-frames-input" class="text-input mono" type="number" min="12" max="1200" step="10" value="400" />
-                </div>
-                <div class="field field-checkbox">
-                  <label class="checkbox-label">
-                    <input id="greedy-checkbox" type="checkbox" />
-                    <span id="greedy-label">Greedy argmax</span>
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <div class="synth-actions">
-              <button id="synthesize-btn" class="btn btn-primary btn-lg" type="button" disabled>
-                Synthesize Cloned Speech
-              </button>
-              <button id="cancel-btn" class="btn btn-danger" type="button" disabled>
-                Cancel / Reset
-              </button>
+            <div class="warn" id="heavy-warning" role="region" aria-labelledby="heavy-warning-title" hidden>
+              <strong id="heavy-warning-title" tabindex="-1" data-t="warnTitle"></strong>
+              <p><span id="heavy-warning-download"></span> <span data-t="warnBody"></span></p>
+              <div class="row"><button type="button" class="key" id="heavy-warning-go-btn" data-t="warnGo"></button><button type="button" class="quiet" id="heavy-warning-fast-btn" data-t="warnFast"></button></div>
             </div>
+          </div>
+        </section>
 
-            <div class="stepper" id="stage-stepper" aria-live="polite">
-              <div class="stage-step" id="stage-encoding">
-                <span class="stage-dot"></span>
-                <span id="stage-encoding-label">Encoding reference</span>
-              </div>
-              <div class="stage-step hidden" id="stage-sv">
-                <span class="stage-dot"></span>
-                <span id="stage-sv-label">2. eres2netv2 (SV)</span>
-              </div>
-              <div class="stage-step" id="stage-generating">
-                <span class="stage-dot"></span>
-                <span id="stage-generating-label">Generating tokens</span>
-              </div>
-              <div class="stage-step" id="stage-decoding">
-                <span class="stage-dot"></span>
-                <span id="stage-decoding-label">Decoding 24 kHz audio</span>
-              </div>
+        <!-- 3. Listen -->
+        <section class="step" id="step-3" hidden>
+          <div class="out" id="out-work" hidden>
+            <h2 class="h" id="work-title" tabindex="-1"></h2>
+            <p class="quote" data-quote></p>
+            <div class="cells" id="work-cells" role="progressbar" aria-valuemin="0" aria-valuemax="100" data-ta="progressLabel"></div>
+            <div class="split"><ol class="phases" id="work-phases"></ol><span class="sub time" id="work-detail"></span></div>
+          </div>
+          <div class="out" id="out-done" hidden>
+            <div>
+              <h2 class="h" id="output-section-title" tabindex="-1" data-t="outputSectionTitle"></h2>
+              <p class="sub" id="out-duration-label"></p>
             </div>
-            <p id="synth-status-text" class="synth-status muted">Load the model and reference audio to begin.</p>
-          </section>
-
-          <section class="card" aria-labelledby="output-section-title">
-            <div class="section-head">
-              <div>
-                <span class="step-tag">03</span>
-                <h2 id="output-section-title">Cloned Output &amp; Telemetry</h2>
-              </div>
-              <button id="download-wav-btn" class="btn btn-secondary" type="button" disabled>
-                Download WAV
-              </button>
+            <p class="quote" data-quote></p>
+            <div class="deck">
+              <button type="button" class="big" id="play-output-btn"><svg aria-hidden="true"><use href="#i-play" /></svg></button>
+              <div class="wave" id="out-wave"><span class="sr" id="out-wave-label" data-t="outWaveLabel"></span><canvas id="out-waveform-canvas" aria-hidden="true"></canvas></div>
             </div>
-
-            <div class="waveform-card">
-              <div class="waveform-head">
-                <span id="out-wave-label" class="muted">Output Waveform</span>
-                <span id="out-duration-label" class="mono muted">—</span>
-              </div>
-              <div class="canvas-wrap">
-                <canvas id="out-waveform-canvas" height="72"></canvas>
-              </div>
-              <audio id="out-audio" class="audio-player" controls preload="metadata"></audio>
+            <div class="split">
+              <div class="ab" role="group" data-ta="compareLabel"><button type="button" id="compare-ref-btn" data-t="compareRef"></button><button type="button" id="compare-out-btn" data-t="compareOut"></button></div>
+              <button type="button" class="key" id="download-wav-btn" disabled><span data-t="downloadWavBtn"></span></button>
             </div>
-
-            <dl class="telemetry-grid" id="telemetry-grid">
-              <div class="metric-tile">
-                <dt id="t-label-backend">Backend</dt>
-                <dd id="t-backend" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-source">Shard Source</dt>
-                <dd id="t-source" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-breakdown">Source Breakdown</dt>
-                <dd id="t-breakdown" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-failovers">Failovers</dt>
-                <dd id="t-failovers" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-load">Load</dt>
-                <dd id="t-load" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-cache">Cache / 12Hz Codec</dt>
-                <dd id="t-cache" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-encode">Encode</dt>
-                <dd id="t-encode" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-lm">LM</dt>
-                <dd id="t-lm" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-decode">Decode</dt>
-                <dd id="t-decode" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-rtf">RTF</dt>
-                <dd id="t-rtf" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-mem">Peak WASM</dt>
-                <dd id="t-mem" class="mono">—</dd>
-              </div>
-              <div class="metric-tile">
-                <dt id="t-label-syncs">LM Syncs</dt>
-                <dd id="t-syncs" class="mono">—</dd>
-              </div>
-            </dl>
-          </section>
-        </div>
+            <audio id="out-audio" preload="metadata"></audio>
+          </div>
+          <div class="out" id="out-fail" hidden>
+            <h2 class="h" id="fail-title" tabindex="-1" data-t="failTitle"></h2>
+            <p class="fail-text" id="fail-text" role="alert"></p>
+            <div class="row"><button type="button" class="key" id="retry-btn" data-t="retry"></button><button type="button" class="quiet" id="show-log-btn" data-t="showLog"></button></div>
+          </div>
+          <div class="out" id="out-empty" hidden>
+            <h2 class="h" id="empty-title" tabindex="-1" data-t="emptyTitle"></h2>
+            <p class="sub" data-t="emptyDesc"></p>
+            <div><button type="button" class="key" data-go="2" data-t="writeSentence"></button></div>
+          </div>
+        </section>
       </main>
 
-      <footer class="footer">
-        <span id="footer-note">
-          All audio processing and inference run locally in your browser. Only clone voices you own or have permission to use.
-        </span>
-        <span class="mono muted" id="codec-id-footer">12Hz codec: 836b7b35…</span>
+      <footer class="bar" id="bottom-bar">
+        <p class="note" id="load-privacy-note"></p>
+        <div class="acts">
+          <button type="button" class="quiet" id="back-btn"></button>
+          <button type="button" class="quiet" id="cancel-btn" data-t="cancelBtn" disabled></button>
+          <button type="button" class="key main" id="next-btn" data-t="next"></button>
+          <button type="button" class="key main" id="synthesize-btn" data-t="synthesizeBtn"></button>
+          <button type="button" class="key" id="again-btn" data-t="changeText"></button>
+        </div>
       </footer>
-    </div>
 
+      <div class="shade" id="advanced-shade" hidden></div>
+      <aside class="drawer" id="advanced-drawer" role="dialog" aria-modal="true" aria-labelledby="advanced-title" hidden>
+        <header>
+          <h2 class="h" id="advanced-title" tabindex="-1" data-t="advanced"></h2>
+          <button type="button" class="quiet" id="close-advanced-btn" data-t="close"></button>
+        </header>
+        <div class="tabs" role="tablist" data-ta="advanced">
+          <button type="button" role="tab" id="tab-model" aria-controls="pane-model" data-tab="model" data-t="tabModel"></button>
+          <button type="button" role="tab" id="tab-gen" aria-controls="pane-gen" data-tab="gen" data-t="tabGen"></button>
+          <button type="button" role="tab" id="tab-store" aria-controls="pane-store" data-tab="store" data-t="tabStore"></button>
+          <button type="button" role="tab" id="tab-log" aria-controls="pane-log" data-tab="log" data-t="tabLog"></button>
+        </div>
+
+        <!-- Model & runtime -->
+        <div class="pane" id="pane-model" role="tabpanel" aria-labelledby="tab-model" data-pane="model">
+          <div class="pane-head"><strong id="model-section-title" data-t="modelSectionTitle"></strong><small id="model-section-desc" data-t="modelSectionDesc"></small></div>
+          <div class="models" id="model-grid">
+            <button type="button" id="model-card-m5" data-model-id="m5-tts-50m"><strong>M5-TTS-50M</strong><span id="m5-meta" data-t="m5Meta"></span><em id="m5-status-pill" class="pill"></em></button>
+            <button type="button" id="model-card-qwen3" data-model-id="qwen3-tts-0.6b"><strong>Qwen3-TTS-0.6B</strong><span id="qwen-meta" data-t="qwenMeta"></span><em id="qwen-status-pill" class="pill"></em></button>
+            <button type="button" id="model-card-gptsovits" data-model-id="gpt-sovits-v2proplus"><strong>GPT-SoVITS v2ProPlus</strong><span id="sovits-meta" data-t="sovitsMeta"></span><em id="sovits-status-pill" class="pill"></em></button>
+          </div>
+          <small id="qwen-note" data-t="qwenNote" hidden></small>
+          <small id="sovits-note" data-t="sovitsNote" hidden></small>
+          <div class="f" data-variant-for="m5-tts-50m"><label class="k" id="variant-label" for="variant-select" data-t="variantLabel"></label><select id="variant-select" class="in"></select></div>
+          <div class="f" data-variant-for="qwen3-tts-0.6b" hidden><label class="k" for="qwen-variant-select" data-t="variantLabel"></label><select id="qwen-variant-select" class="in"></select></div>
+          <div class="f" data-variant-for="gpt-sovits-v2proplus" hidden><label class="k" id="sovits-variant-label" for="sovits-variant-select" data-t="variantLabel"></label><select id="sovits-variant-select" class="in"></select></div>
+          <div class="f">
+            <span class="k" data-t="cloneMode"></span>
+            <div class="seg" role="group" data-ta="cloneMode"><button type="button" id="qwen-mode-xvector-btn" data-t="qwenModeXvector"></button><button type="button" id="qwen-mode-icl-btn" data-t="qwenModeIcl"></button></div>
+            <small id="qwen-mode-hint"></small>
+          </div>
+          <div class="f">
+            <label class="k" id="backend-select-label" for="backend-select" data-t="backendSelectLabel"></label>
+            <select id="backend-select" class="in"><option value="auto" data-t="backendAuto"></option><option value="webgpu">WebGPU</option><option value="cpu">CPU (WASM)</option></select>
+            <small id="backend-hint"></small>
+          </div>
+          <div class="f" id="shared-codec-banner">
+            <span class="k" data-t="codecLabel"></span><span id="shared-codec-banner-text"></span>
+            <small><span id="shared-codec-banner-detail"></span> <span id="codec-id-footer"></span></small>
+          </div>
+          <div class="f">
+            <span class="k" data-t="loadLabel"></span>
+            <div class="row"><button type="button" class="key" id="load-model-btn" data-t="loadModelBtn"></button><button type="button" class="quiet" id="unload-model-btn" data-t="unloadBtn"></button><button type="button" class="quiet" id="try-sample-btn" data-t="trySampleBtn"></button></div>
+            <div class="track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="load-progress-track" data-ta="progressLabel"><div id="load-progress-bar" style="width: 0%"></div></div>
+            <small><span id="load-status-text"></span> <span id="load-progress-detail" class="m">0 / 0 shards · 0.0 / 0.0 MiB</span></small>
+            <small id="loader-privacy-copy"></small>
+          </div>
+        </div>
+
+        <!-- Generation -->
+        <div class="pane" id="pane-gen" role="tabpanel" aria-labelledby="tab-gen" data-pane="gen" hidden>
+          <div id="advanced-details" class="group">
+            <strong id="advanced-summary" data-t="advancedSummary"></strong>
+            <div class="nums">
+              <label><span id="temp-label" data-t="tempLabel"></span><input class="in m" id="temp-input" type="number" step="0.05" min="0" max="5" value="0.9" /></label>
+              <label><span id="topk-label" data-t="topKLabel"></span><input class="in m" id="topk-input" type="number" step="1" min="1" max="2048" value="10" /></label>
+              <label><span id="seed-label" data-t="seedLabel"></span><input class="in m" id="seed-input" type="number" step="1" min="0" value="42" /></label>
+              <label><span id="max-frames-label" data-t="maxFramesLabel"></span><input class="in m" id="max-frames-input" type="number" step="1" min="12" max="1200" value="400" /></label>
+            </div>
+            <div class="two">
+              <label><span id="target-lang-label" data-t="targetLangLabel"></span>
+                <select id="target-lang-select" class="in">
+                  <option value="auto" data-t="targetLangAuto"></option>
+                  <option value="English">English</option>
+                  <option value="Korean">한국어 (Korean)</option>
+                  <option value="Chinese">中文 (Chinese)</option>
+                  <option value="Japanese">日本語 (Japanese)</option>
+                  <option value="German">Deutsch (German)</option>
+                  <option value="French">Français (French)</option>
+                  <option value="Spanish">Español (Spanish)</option>
+                  <option value="Portuguese">Português (Portuguese)</option>
+                  <option value="Russian">Русский (Russian)</option>
+                  <option value="Italian">Italiano (Italian)</option>
+                </select>
+              </label>
+              <label class="check"><input type="checkbox" id="greedy-checkbox" /><span id="greedy-label" data-t="greedyLabel"></span></label>
+            </div>
+          </div>
+          <label class="stack"><span id="ref-text-label"></span><textarea class="in" id="ref-text-input" rows="2" data-tp="refTextPlaceholder"></textarea></label>
+          <label class="stack"><span id="preset-label" data-t="presetLabel"></span><select id="ref-preset-select" class="in"></select></label>
+          <div class="f">
+            <span class="k" id="ref-wave-label" data-t="refWaveLabel"></span>
+            <span><span id="ref-format-badge" class="m">24 kHz · Mono</span> <span id="ref-source-info" class="m"></span></span>
+            <label class="check second"><input type="checkbox" id="auto-trim-checkbox" checked /><span id="auto-trim-label" data-t="autoTrimLabel"></span></label>
+          </div>
+          <div class="f">
+            <label class="k" id="sample-url-summary" for="sample-url-input" data-t="sampleUrlSummary"></label>
+            <div class="row tight"><input class="in m" id="sample-url-input" type="text" inputmode="url" placeholder="https://example.com/reference.wav" spellcheck="false" /><button type="button" class="key" id="load-sample-url-btn" data-t="loadUrlBtn"></button></div>
+          </div>
+        </div>
+
+        <!-- Storage & URLs -->
+        <div class="pane" id="pane-store" role="tabpanel" aria-labelledby="tab-store" data-pane="store" hidden>
+          <div class="f">
+            <label class="k" id="storage-select-label" for="storage-select" data-t="storageSelectLabel"></label>
+            <select id="storage-select" class="in"><option value="auto" data-t="storageAuto"></option><option value="cache-api">Cache API</option><option value="indexeddb">IndexedDB</option></select>
+          </div>
+          <ul class="files" id="saved-files" data-ta="savedFiles"></ul>
+          <div class="row"><button type="button" class="key" id="clear-cache-btn"></button><span class="sub small" id="clear-cache-note" role="status"></span></div>
+          <div id="endpoint-settings-details" class="group">
+            <strong id="endpoint-settings-summary" data-t="endpointSettingsSummary"></strong>
+            <label class="stack"><span id="model-base-label" data-t="modelBaseLabel"></span><input class="in m" id="model-base-input" type="text" inputmode="url" spellcheck="false" /></label>
+            <label class="stack"><span id="model-mirror-label" data-t="modelMirrorLabel"></span><input class="in m" id="model-mirror-input" type="text" inputmode="url" spellcheck="false" data-tp="modelMirrorPlaceholder" /></label>
+            <div class="row"><button type="button" class="quiet" id="reset-endpoints-btn" data-t="resetEndpointsBtn"></button><small data-t="failoverHint"></small></div>
+          </div>
+        </div>
+
+        <!-- Telemetry -->
+        <div class="pane" id="pane-log" role="tabpanel" aria-labelledby="tab-log" data-pane="log" hidden>
+          <div class="pills" id="cache-badges"><span id="backend-badge" class="pill"></span><span id="shard-source-badge" class="pill"></span><span id="cache-hit-badge" class="pill"></span><span id="shared-codec-badge" class="pill"></span></div>
+          <div class="f">
+            <span class="k" data-t="stagesLabel"></span>
+            <div class="stepper" id="stage-stepper">
+              <span class="stage-step" id="stage-encoding"><span id="stage-encoding-label"></span></span>
+              <span class="stage-step hidden" id="stage-sv"><span id="stage-sv-label"></span></span>
+              <span class="stage-step" id="stage-generating"><span id="stage-generating-label"></span></span>
+              <span class="stage-step" id="stage-decoding"><span id="stage-decoding-label"></span></span>
+            </div>
+            <small id="synth-status-text" class="m"></small>
+          </div>
+          <dl class="tele" id="telemetry-grid">
+            <div><dt id="t-label-backend" data-t="tBackend"></dt><dd id="t-backend">—</dd></div>
+            <div><dt id="t-label-source" data-t="tSource"></dt><dd id="t-source">—</dd></div>
+            <div><dt id="t-label-breakdown" data-t="tBreakdown"></dt><dd id="t-breakdown">—</dd></div>
+            <div><dt id="t-label-failovers" data-t="tFailovers"></dt><dd id="t-failovers">—</dd></div>
+            <div><dt id="t-label-load" data-t="tLoad"></dt><dd id="t-load">—</dd></div>
+            <div><dt id="t-label-cache" data-t="tCache"></dt><dd id="t-cache">—</dd></div>
+            <div><dt id="t-label-encode" data-t="tEncode"></dt><dd id="t-encode">—</dd></div>
+            <div><dt id="t-label-lm" data-t="tLm"></dt><dd id="t-lm">—</dd></div>
+            <div><dt id="t-label-decode" data-t="tDecode"></dt><dd id="t-decode">—</dd></div>
+            <div><dt id="t-label-rtf" data-t="tRtf"></dt><dd id="t-rtf">—</dd></div>
+            <div><dt id="t-label-mem" data-t="tMem"></dt><dd id="t-mem">—</dd></div>
+            <div><dt id="t-label-syncs" data-t="tSyncs"></dt><dd id="t-syncs">—</dd></div>
+          </dl>
+          <div class="group"><strong data-t="errorLabel"></strong><p id="error-banner" class="raw hidden"></p><p id="no-error" class="sub small" data-t="noError"></p></div>
+          <small id="footer-note" data-t="footerNote"></small>
+          <small id="app-subtitle" data-t="appSubtitle"></small>
+        </div>
+      </aside>
+    </div>
+    <p class="sr" id="live-status" role="status" aria-live="polite"></p>
     <script type="module" src="./src/main.ts"></script>
   </body>
 </html>

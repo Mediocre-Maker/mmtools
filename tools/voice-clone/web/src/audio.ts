@@ -339,206 +339,69 @@ export function decodeOutputWavSamples(wavBytes: Uint8Array): Float32Array<Array
   return parsed ? parsed.samplesMono : new Float32Array(0);
 }
 
-function prepareCanvas(canvas: HTMLCanvasElement): {
-  ctx: CanvasRenderingContext2D;
-  width: number;
-  height: number;
-} | null {
-  if (!canvas.dataset.logicalHeight) {
-    canvas.dataset.logicalHeight = canvas.getAttribute("height") || "88";
+export const PEAK_COUNT = 160;
+
+/** Loudest sample per bucket, scaled so the clip's own peak is 1. */
+export function computePeaks(samples: Float32Array, count = PEAK_COUNT): Float32Array {
+  const peaks = new Float32Array(count);
+  let loudest = 0.05;
+  for (let i = 0; i < count; i++) {
+    const end = Math.floor(((i + 1) * samples.length) / count);
+    let peak = 0;
+    for (let j = Math.floor((i * samples.length) / count); j < end; j++) {
+      peak = Math.max(peak, Math.abs(samples[j]));
+    }
+    peaks[i] = peak;
+    loudest = Math.max(loudest, peak);
   }
-  const rect = canvas.getBoundingClientRect();
-  const cssW = Math.max(240, Math.round(rect.width || canvas.parentElement?.clientWidth || 600));
-  const cssH = Math.max(72, Math.round(Number(canvas.dataset.logicalHeight) || 88));
-  canvas.style.height = `${cssH}px`;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-  }
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    return null;
-  }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, width: cssW, height: cssH };
+  return peaks.map((v) => v / loudest);
 }
 
-export function drawEmptyWaveform(canvas: HTMLCanvasElement, label: string): void {
-  const prep = prepareCanvas(canvas);
-  if (!prep) {
-    return;
-  }
-  const { ctx, width, height } = prep;
-  ctx.fillStyle = "#0b111c";
-  ctx.fillRect(0, 0, width, height);
-
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0, height / 2);
-  ctx.lineTo(width, height / 2);
-  ctx.stroke();
-
-  ctx.fillStyle = "rgba(148, 163, 184, 0.65)";
-  ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(label, width / 2, height / 2 - 12);
+export interface BlockWaveStyle {
+  /** Played part, 0..1. Blocks after it use `rest`. */
+  progress?: number;
+  on: string;
+  rest: string;
+  /** Kept range as fractions of the clip; everything outside is drawn in `cut`. */
+  keep?: [number, number];
+  cut?: string;
 }
 
-export function drawReferenceWaveform(
+const BLOCK = 4;
+const PITCH = 6;
+
+/** Draws peaks as 4 px blocks with 2 px gaps, sized to the canvas's parent box. */
+export function drawBlockWave(
   canvas: HTMLCanvasElement,
-  samples: Float32Array,
-  trimStartSec: number,
-  trimEndSec: number
+  peaks: ArrayLike<number>,
+  style: BlockWaveStyle
 ): void {
-  const prep = prepareCanvas(canvas);
-  if (!prep) {
+  const width = canvas.parentElement?.clientWidth ?? 0;
+  const height = canvas.parentElement?.clientHeight ?? 0;
+  const ctx = canvas.getContext("2d");
+  if (!ctx || width === 0 || height === 0) {
     return;
   }
-  const { ctx, width, height } = prep;
-  ctx.fillStyle = "#0b111c";
-  ctx.fillRect(0, 0, width, height);
-
-  const duration = Math.max(0.001, samples.length / TARGET_SAMPLE_RATE);
-  const xStart = Math.max(0, Math.min(width, (trimStartSec / duration) * width));
-  const xEnd = Math.max(xStart, Math.min(width, (trimEndSec / duration) * width));
-
-  // Center line
-  const mid = height / 2;
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0, mid);
-  ctx.lineTo(width, mid);
-  ctx.stroke();
-
-  // Compute peaks per pixel bucket
-  const step = Math.max(1, Math.floor(samples.length / width));
-  let maxPeak = 0.05;
-  const peaks = new Float32Array(width);
-  for (let x = 0; x < width; x++) {
-    const start = Math.floor((x * samples.length) / width);
-    const end = Math.min(samples.length, start + step);
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const count = Math.floor((width + PITCH - BLOCK) / PITCH);
+  const progress = style.progress ?? 1;
+  for (let i = 0; i < count; i++) {
+    const from = Math.floor((i * peaks.length) / count);
+    const to = Math.max(from + 1, Math.floor(((i + 1) * peaks.length) / count));
     let peak = 0;
-    for (let i = start; i < end; i++) {
-      const abs = Math.abs(samples[i]);
-      if (abs > peak) {
-        peak = abs;
-      }
+    for (let j = from; j < to && j < peaks.length; j++) {
+      peak = Math.max(peak, peaks[j]);
     }
-    peaks[x] = peak;
-    if (peak > maxPeak) {
-      maxPeak = peak;
-    }
+    const barHeight = Math.max(BLOCK, Math.round((peak * height) / BLOCK) * BLOCK);
+    const at = (i + 0.5) / count;
+    const outside = style.keep !== undefined && (at < style.keep[0] || at > style.keep[1]);
+    ctx.fillStyle = outside ? (style.cut ?? style.rest) : at <= progress ? style.on : style.rest;
+    ctx.fillRect(i * PITCH, Math.round((height - barHeight) / 2), BLOCK, barHeight);
   }
-
-  for (let x = 0; x < width; x++) {
-    const norm = Math.min(1, peaks[x] / maxPeak);
-    const barH = Math.max(2, norm * (height - 20));
-    const active = x >= xStart && x <= xEnd;
-    ctx.fillStyle = active ? "#34d399" : "rgba(148, 163, 184, 0.34)";
-    ctx.fillRect(x, mid - barH / 2, 1.5, barH);
-  }
-
-  // Shaded trimmed curtains
-  ctx.fillStyle = "rgba(2, 6, 23, 0.62)";
-  ctx.fillRect(0, 0, xStart, height);
-  ctx.fillRect(xEnd, 0, width - xEnd, height);
-
-  // Active border lines
-  ctx.strokeStyle = "#34d399";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(xStart, 0);
-  ctx.lineTo(xStart, height);
-  ctx.moveTo(xEnd, 0);
-  ctx.lineTo(xEnd, height);
-  ctx.stroke();
-
-  // Handle tabs
-  ctx.fillStyle = "#34d399";
-  ctx.fillRect(Math.max(0, xStart - 3), 0, 6, 14);
-  ctx.fillRect(Math.min(width - 6, xEnd - 3), 0, 6, 14);
-}
-
-export function drawOutputWaveform(canvas: HTMLCanvasElement, samples: Float32Array): void {
-  const prep = prepareCanvas(canvas);
-  if (!prep) {
-    return;
-  }
-  const { ctx, width, height } = prep;
-  ctx.fillStyle = "#0b111c";
-  ctx.fillRect(0, 0, width, height);
-
-  const mid = height / 2;
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0, mid);
-  ctx.lineTo(width, mid);
-  ctx.stroke();
-
-  if (samples.length === 0) {
-    return;
-  }
-
-  const grad = ctx.createLinearGradient(0, 0, width, 0);
-  grad.addColorStop(0, "#38bdf8");
-  grad.addColorStop(0.5, "#60a5fa");
-  grad.addColorStop(1, "#818cf8");
-  ctx.fillStyle = grad;
-
-  const step = Math.max(1, Math.floor(samples.length / width));
-  let maxPeak = 0.05;
-  const peaks = new Float32Array(width);
-  for (let x = 0; x < width; x++) {
-    const start = Math.floor((x * samples.length) / width);
-    const end = Math.min(samples.length, start + step);
-    let peak = 0;
-    for (let i = start; i < end; i++) {
-      const abs = Math.abs(samples[i]);
-      if (abs > peak) {
-        peak = abs;
-      }
-    }
-    peaks[x] = peak;
-    if (peak > maxPeak) {
-      maxPeak = peak;
-    }
-  }
-
-  for (let x = 0; x < width; x++) {
-    const norm = Math.min(1, peaks[x] / maxPeak);
-    const barH = Math.max(2, norm * (height - 18));
-    ctx.fillRect(x, mid - barH / 2, 1.5, barH);
-  }
-}
-
-export function drawLiveMicWaveform(canvas: HTMLCanvasElement, data: Uint8Array): void {
-  const prep = prepareCanvas(canvas);
-  if (!prep) {
-    return;
-  }
-  const { ctx, width, height } = prep;
-  ctx.fillStyle = "#160c14";
-  ctx.fillRect(0, 0, width, height);
-
-  ctx.strokeStyle = "#fb7185";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  const slice = width / data.length;
-  for (let i = 0; i < data.length; i++) {
-    const v = data[i] / 128.0;
-    const y = (v * height) / 2;
-    if (i === 0) {
-      ctx.moveTo(0, y);
-    } else {
-      ctx.lineTo(i * slice, y);
-    }
-  }
-  ctx.stroke();
 }
 
 export class MicRecorder {
@@ -555,8 +418,22 @@ export class MicRecorder {
     return this.recorder !== null && this.recorder.state === "recording";
   }
 
+  /** `onLevel` gets the input peak (0..1) about every frame while recording. */
   async start(
-    canvas: HTMLCanvasElement,
+    onLevel: (peak: number) => void,
+    onElapsedSec: (sec: number) => void
+  ): Promise<void> {
+    try {
+      await this.open(onLevel, onElapsedSec);
+    } catch (err) {
+      // Never leave the microphone light on after a failed start.
+      this.cleanup();
+      throw err;
+    }
+  }
+
+  private async open(
+    onLevel: (peak: number) => void,
     onElapsedSec: (sec: number) => void
   ): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -588,7 +465,11 @@ export class MicRecorder {
         return;
       }
       this.analyser.getByteTimeDomainData(buf);
-      drawLiveMicWaveform(canvas, buf);
+      let peak = 0;
+      for (const v of buf) {
+        peak = Math.max(peak, Math.abs(v - 128) / 128);
+      }
+      onLevel(peak);
       this.rafId = requestAnimationFrame(draw);
     };
     this.rafId = requestAnimationFrame(draw);

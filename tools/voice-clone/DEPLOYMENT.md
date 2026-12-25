@@ -131,7 +131,8 @@ python3 tools/voice-clone/scripts/publish_hf.py \
 
 ```bash
 cd tools/voice-clone/crates/voice-wasm
-wasm-pack build --target web --release
+# The remap keeps local home paths out of panic messages in the public binary.
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" wasm-pack build --target web --release
 
 cd ../../web
 npm ci
@@ -142,9 +143,11 @@ npm run build
 
 Verify `tools/voice-clone/web/dist/`:
 - `index.html` sits at the root and references relative `./` URLs (`./assets/...`).
-- Bundled CC-BY-4.0 sample WAVs sit at `samples/en-sample-ref.wav` and `samples/ko-sample-ref.wav`.
+- Bundled CC-BY-4.0 sample WAVs sit at `samples/en-sample-ref.wav` and `samples/ko-sample-ref.wav`, with four `samples/*-preview-*.mp3` clips next to them.
+- The heading font sits at `fonts/NeoDunggeunmoPro-Regular.woff2` and its license at `licenses.html`.
 - Total size is ~`30–31 MiB` (well below `200 MiB`).
-- Every file extension belongs to the standard static-host allowlist (`html`, `js`, `css`, `wasm`, `wav`, etc.).
+- No local path leaked into the binary: `grep -ac "$HOME" assets/*.wasm` prints `0`.
+- Every file extension belongs to the standard static-host allowlist (`html`, `js`, `css`, `wasm`, `wav`, `mp3`, `woff2`).
 
 ## 7. Failover Verification Checklist
 

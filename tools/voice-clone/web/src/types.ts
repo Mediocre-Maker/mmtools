@@ -180,6 +180,8 @@ export interface LoadProgressEvent {
   overallShardsLoaded: number;
   overallTotalShards: number;
   downloadedBytes: number;
+  /** Bytes of the shard currently being received (unverified, not yet in downloadedBytes). */
+  inflightBytes?: number;
   cachedBytes: number;
   totalBytes: number;
   codecShardsCached?: number;
@@ -210,7 +212,38 @@ export interface ManifestSummary {
   stages?: GsvStageInfo[];
 }
 
+export interface PackageCacheState {
+  cachedShards: number;
+  totalShards: number;
+  cachedBytes: number;
+  totalBytes: number;
+}
+
+/** `null` means the manifest could not be read, so the state is unknown. */
+export interface ShardCacheReport {
+  storageBackend: string;
+  codec: PackageCacheState | null;
+  models: Partial<Record<ModelId, PackageCacheState | null>>;
+}
+
+export interface CacheProbeModel {
+  modelId: ModelId;
+  codecSubPath?: string;
+  lmSubPath: string;
+}
+
 export type WorkerRequest =
+  | {
+      type: "probe_cache";
+      requestId: number;
+      models: CacheProbeModel[];
+      modelBaseUrls: string[];
+      fetchTimeoutMs?: number;
+      storage: StorageOption;
+    }
+  | {
+      type: "cancel_load";
+    }
   | {
       type: "load_bundle";
       modelId: ModelId;
@@ -242,6 +275,8 @@ export type WorkerRequest =
     };
 
 export type WorkerResponse =
+  | { type: "cache_report"; requestId: number; report: ShardCacheReport | null }
+  | { type: "load_cancelled" }
   | { type: "load_progress"; progress: LoadProgressEvent }
   | {
       type: "bundle_loaded";
